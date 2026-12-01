@@ -41,7 +41,7 @@ docker build -f deploy/Dockerfile.camd -t srt-camd:v2 .
 bash scripts/init-v2-node.sh --node-id vps-1 --port 8080 --up
 ```
 
-执行脚本时按提示设置登录密码（至少 8 位），完成后访问 `http://<服务器IP>:8080` 登录（默认用户名 `admin`）。
+执行脚本时按提示设置登录密码（至少 8 位），`--up` 会自动写入 VPS 内核网络优化（32 MB UDP 缓冲上限、网卡收包队列及 `fq + bbr`），放行 UFW 端口并拉起全部 10 路通道与控制台。完成后访问 `http://<服务器IP>:8080` 登录（默认用户名 `admin`）。
 
 ### 3. 更新控制台（不中断转发通道）
 
@@ -107,6 +107,9 @@ docker run -d --name srt-camd --restart unless-stopped --network host \
 ## 常用运维命令
 
 ```bash
+# 对已有 VPS 单独补跑内核网络优化（32 MB UDP 缓冲 + 队列 + FQ/BBR，不中断转发容器）
+sudo bash scripts/init-v2-node.sh --tune-only
+
 # 查看转发容器与控制面运行状态
 docker ps --filter "name=srt-"
 

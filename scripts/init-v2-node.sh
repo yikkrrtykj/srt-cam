@@ -2,6 +2,7 @@
 # Generate a ready-to-run SRT-CAM v2 node config.json for direct IP:port + password access.
 # Safe by default: refuses to overwrite an existing config.json unless --force is passed.
 set -euo pipefail
+export PATH="${PATH}:/usr/sbin:/sbin"
 
 NODE_ID="vps-1"
 DISPLAY_NAME=""
@@ -14,6 +15,10 @@ CLUSTER_TOKEN=""
 OUT_DIR="deploy"
 FORCE=0
 BRING_UP=0
+TUNE_ONLY=0
+NO_TUNE=0
+DRY_RUN=0
+SYSCTL_FILE="${SRT_CAM_SYSCTL_FILE:-/etc/sysctl.d/98-srt-cam.conf}"
 
 usage() {
   cat <<'EOF'
@@ -27,8 +32,12 @@ Usage: bash scripts/init-v2-node.sh [options]
   --password <password>   Login password (prompted if omitted)
   --cluster-token <tok>   Shared cluster token across VPS nodes (random if omitted)
   --out-dir <dir>         Output directory (default: deploy)
-  --up                    Also start all 10 SRT relay channels (srt-cam1..10),
-                          add UFW rules if UFW is active, and launch srt-camd
+  --up                    Apply kernel network tuning, add UFW rules if active,
+                          start all 10 SRT relay channels (srt-cam1..10), and launch srt-camd
+  --tune-only             Only apply VPS kernel network tuning (UDP buffers + FQ/BBR)
+                          without touching configs or running containers
+  --no-tune               Skip kernel sysctl tuning during --up
+  --dry-run               With --tune-only, print target sysctl config without modifying host
   --force                 Overwrite existing config.json
 EOF
 }
@@ -45,11 +54,112 @@ while [[ $# -gt 0 ]]; do
     --cluster-token) CLUSTER_TOKEN="$2"; shift 2 ;;
     --out-dir) OUT_DIR="$2"; shift 2 ;;
     --up) BRING_UP=1; shift ;;
+    --tune-only) TUNE_ONLY=1; shift ;;
+    --no-tune) NO_TUNE=1; shift ;;
+    --dry-run) DRY_RUN=1; shift ;;
     --force) FORCE=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown option: $1" >&2; usage; exit 1 ;;
   esac
 done
+
+run_priv() {
+  if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
+    "$@"
+  elif command -v sudo >/dev/null 2>&1; then
+    sudo "$@"
+  else
+    return 127
+  fi
+}
+
+apply_kernel_tuning() {
+  local strict="${1:-0}"
+  local base_cfg
+  base_cfg=$(cat <<'SYSCTL'
+# srt-cam: kernel network tuning for multi-channel SRT/UDP relay and WAN console
+# Raise socket buffer ceilings so SRT rcvbuf=33554432 takes effect without bloating defaults.
+net.core.rmem_max = 33554432
+net.core.wmem_max = 33554432
+net.core.netdev_max_backlog = 16384
+net.ipv4.udp_rmem_min = 16384
+net.ipv4.udp_wmem_min = 16384
+SYSCTL
+)
+
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    echo "[srt-cam] DRY RUN -> ${SYSCTL_FILE}"
+    printf '%s\n' "$base_cfg"
+    if sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null | grep -qw bbr \
+      || modinfo tcp_bbr >/dev/null 2>&1; then
+      echo "net.core.default_qdisc = fq"
+      echo "net.ipv4.tcp_congestion_control = bbr"
+    else
+      echo "# (tcp_bbr unavailable in current kernel; FQ/BBR skipped)"
+    fi
+    return 0
+  fi
+
+  if [[ "${EUID:-$(id -u)}" -ne 0 ]] && ! command -v sudo >/dev/null 2>&1; then
+    if [[ "$strict" -eq 1 ]]; then
+      echo "[srt-cam] 错误：应用内核网络优化需要 root 权限，请使用 sudo bash scripts/init-v2-node.sh --tune-only" >&2
+      return 1
+    fi
+    echo "[srt-cam] 提示：当前非 root 且未安装 sudo，跳过内核网络优化（可稍后以 root 执行 bash scripts/init-v2-node.sh --tune-only）。"
+    return 0
+  fi
+
+  echo "[srt-cam] 正在应用 VPS 内核网络优化 (${SYSCTL_FILE})..."
+  local full_cfg="$base_cfg"
+  local bbr_enabled=0
+
+  run_priv modprobe sch_fq 2>/dev/null || true
+  run_priv modprobe tcp_bbr 2>/dev/null || true
+  run_priv sysctl -w net.ipv4.tcp_congestion_control=bbr >/dev/null 2>&1 || true
+  if [[ "$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || true)" == "bbr" ]]; then
+    run_priv sysctl -w net.core.default_qdisc=fq >/dev/null 2>&1 || true
+    if [[ "$(sysctl -n net.core.default_qdisc 2>/dev/null || true)" == "fq" ]]; then
+      full_cfg+=$'\nnet.core.default_qdisc = fq\nnet.ipv4.tcp_congestion_control = bbr'
+      bbr_enabled=1
+    fi
+  fi
+
+  if ! run_priv mkdir -p "$(dirname "$SYSCTL_FILE")" \
+    || ! printf '%s\n' "$full_cfg" | run_priv tee "$SYSCTL_FILE" >/dev/null \
+    || ! run_priv sysctl -p "$SYSCTL_FILE" >/dev/null; then
+    if [[ "$strict" -eq 1 ]]; then
+      echo "[srt-cam] 错误：写入或加载 ${SYSCTL_FILE} 失败（部分容器化 VPS 如 OpenVZ/LXC 不允许修改宿主机 sysctl）。" >&2
+      return 1
+    fi
+    echo "[srt-cam] 警告：无法写入/加载 ${SYSCTL_FILE}，将继续启动服务。"
+    return 0
+  fi
+
+  local cur_rmem cur_wmem cur_backlog cur_qdisc cur_cc
+  cur_rmem="$(sysctl -n net.core.rmem_max 2>/dev/null || echo '-')"
+  cur_wmem="$(sysctl -n net.core.wmem_max 2>/dev/null || echo '-')"
+  cur_backlog="$(sysctl -n net.core.netdev_max_backlog 2>/dev/null || echo '-')"
+  cur_qdisc="$(sysctl -n net.core.default_qdisc 2>/dev/null || echo '-')"
+  cur_cc="$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo '-')"
+  echo "[srt-cam] 内核网络优化已生效：rmem_max=${cur_rmem}, wmem_max=${cur_wmem}, netdev_max_backlog=${cur_backlog}, qdisc=${cur_qdisc}, tcp_cc=${cur_cc}"
+  if [[ "$cur_rmem" =~ ^[0-9]+$ && "$cur_rmem" -lt 33554432 ]]; then
+    echo "[srt-cam] 提示：当前内核未允许调高 rmem_max（仍为 ${cur_rmem}），请确认使用 root 权限且非受限容器内核。" >&2
+    if [[ "$strict" -eq 1 ]]; then
+      return 1
+    fi
+  fi
+  if [[ "$bbr_enabled" -ne 1 ]]; then
+    echo "[srt-cam] 提示：当前内核未提供 tcp_bbr 模块，已跳过 BBR，仅应用 UDP 缓冲与队列优化。"
+  fi
+}
+
+if [[ "$TUNE_ONLY" -eq 1 ]]; then
+  apply_kernel_tuning 1
+  if [[ "$DRY_RUN" -ne 1 ]]; then
+    echo "[srt-cam] 说明：不中断现有转发容器；新建 TCP 连接与新建立的 SRT 通道将立即使用新内核参数。"
+  fi
+  exit 0
+fi
 
 if [[ -z "$DISPLAY_NAME" ]]; then
   DISPLAY_NAME="$NODE_ID"
@@ -165,15 +275,18 @@ else
 fi
 
 if [[ "$BRING_UP" -eq 1 ]]; then
-  if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q '^Status: active'; then
+  if [[ "$NO_TUNE" -ne 1 ]]; then
+    apply_kernel_tuning 0
+  fi
+  if command -v ufw >/dev/null 2>&1 && run_priv ufw status 2>/dev/null | grep -q '^Status: active'; then
     echo "[srt-cam] UFW 已启用，自动放行 10 路 SRT 端口 (UDP 20001:20010, 21001:21010) 及控制端口 (TCP ${LISTEN_PORT})"
-    ufw allow 20001:20010/udp >/dev/null
-    ufw allow 21001:21010/udp >/dev/null
-    ufw allow "${LISTEN_PORT}/tcp" >/dev/null
+    run_priv ufw allow 20001:20010/udp >/dev/null
+    run_priv ufw allow 21001:21010/udp >/dev/null
+    run_priv ufw allow "${LISTEN_PORT}/tcp" >/dev/null
   fi
   echo "[srt-cam] 启动全部 10 路 SRT 中转通道 (srt-cam1..10)..."
   docker compose -f deploy/docker-compose.v2.yml up -d --build
-  mkdir -p /var/lib/srt-cam
+  run_priv mkdir -p /var/lib/srt-cam 2>/dev/null || mkdir -p /var/lib/srt-cam
   docker rm -f srt-camd >/dev/null 2>&1 || true
   docker run -d --name srt-camd --restart unless-stopped --network host \
     -v /var/run/docker.sock:/var/run/docker.sock \
@@ -191,6 +304,9 @@ cat <<EOF
   - Cluster Token: ${CLUSTER_TOKEN}  (多台 VPS 互通时填相同 Token)
 
 如需手动启动 10 路中转通道与控制台（或直接加 --up 参数一键拉起）：
+  # 0. 应用 VPS 内核网络优化 (32MB UDP 缓冲上限 + 队列 + FQ/BBR)
+  sudo bash scripts/init-v2-node.sh --tune-only
+
   # 1. 启动全部 10 路 SRT 中转容器 (推流 UDP 20001-20010 / 拉流 UDP 21001-21010)
   docker compose -f deploy/docker-compose.v2.yml up -d --build
 
