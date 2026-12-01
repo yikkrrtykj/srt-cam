@@ -132,3 +132,28 @@ func TestTSFPSMeterMeasuresExactAndVariableRates(t *testing.T) {
 		t.Fatalf("stale FPS = %.2f, want 0", stale)
 	}
 }
+
+func TestTSFPSMeterClampsBufferBurstFlush(t *testing.T) {
+	var meter tsFPSMeter
+	const (
+		pmtPID   uint16 = 0x1000
+		videoPID uint16 = 0x0100
+		audioPID uint16 = 0x0101
+	)
+	nowNS := int64(2_000_000_000_000)
+	meter.Observe(append(buildPATPacket(pmtPID), buildPMTPacket(pmtPID, videoPID, audioPID)...), nowNS)
+
+	// Simulate SRT buffer flushing 60 frames of 60fps video (PTS step 1500 = 16.67ms)
+	// in just 500ms wall time (~8.33ms per frame = 120 fps arrival rate).
+	// PTS clamping must keep reported FPS at ~60.0 instead of spiking to 120.
+	var pts uint64 = 90000
+	for i := 0; i < 65; i++ {
+		nowNS += 8_333_333
+		pts += 1500
+		meter.Observe(buildPESPacket(videoPID, 0xE0, pts), nowNS)
+	}
+	got := meter.FPS(nowNS)
+	if math.Abs(got-60.0) > 0.2 {
+		t.Fatalf("burst-flush FPS = %.2f, want ~60.00 (must not spike to 120)", got)
+	}
+}

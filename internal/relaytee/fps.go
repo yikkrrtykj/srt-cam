@@ -14,7 +14,18 @@ const (
 	fpsMinWindow     = int64(500 * time.Millisecond)
 	fpsGapReset      = int64(2 * time.Second)
 	fpsStaleDuration = int64(3 * time.Second)
+
+	ptsModulus       = uint64(1) << 33
+	ptsHalfModulus   = uint64(1) << 32
+	ptsBurstMarginNS = int64(120 * time.Millisecond)
+	ptsMaxSpanNS     = int64(10 * time.Second)
 )
+
+type frameMark struct {
+	wallNS int64
+	pts    uint64
+	hasPTS bool
+}
 
 // tsFPSMeter inspects forwarded MPEG-TS datagrams inline with zero allocations and zero locks
 // on the live forwarding path, counting real video PES frames over a 2-second sliding window.
@@ -25,7 +36,7 @@ type tsFPSMeter struct {
 	hasLastPTS bool
 	lastPTS    uint64
 
-	ring      [fpsRingSize]int64
+	ring      [fpsRingSize]frameMark
 	ringHead  int
 	ringCount int
 
@@ -107,16 +118,19 @@ func (m *tsFPSMeter) inspectPacket(pkt []byte, nowNS int64) {
 			m.videoPID = pid
 		}
 		if pid == m.videoPID {
+			var pts uint64
+			hasPTS := false
 			// Deduplicate multi-slice PES packets sharing the same 33-bit PTS
 			if len(pay) >= 14 && (pay[7]&0x80) != 0 {
-				pts := parsePTS(pay[9:14])
+				pts = parsePTS(pay[9:14])
+				hasPTS = true
 				if m.hasLastPTS && pts == m.lastPTS {
 					return
 				}
 				m.hasLastPTS = true
 				m.lastPTS = pts
 			}
-			m.recordFrame(nowNS)
+			m.recordFrame(nowNS, pts, hasPTS)
 		}
 	}
 }
@@ -184,10 +198,10 @@ func (m *tsFPSMeter) parsePMT(pay []byte) {
 	}
 }
 
-func (m *tsFPSMeter) recordFrame(nowNS int64) {
+func (m *tsFPSMeter) recordFrame(nowNS int64, pts uint64, hasPTS bool) {
 	if m.ringCount > 0 {
 		prevIdx := (m.ringHead - 1 + fpsRingSize) % fpsRingSize
-		prevNS := m.ring[prevIdx]
+		prevNS := m.ring[prevIdx].wallNS
 		if nowNS < prevNS {
 			nowNS = prevNS
 		} else if nowNS-prevNS > fpsGapReset {
@@ -195,7 +209,7 @@ func (m *tsFPSMeter) recordFrame(nowNS int64) {
 		}
 	}
 
-	m.ring[m.ringHead] = nowNS
+	m.ring[m.ringHead] = frameMark{wallNS: nowNS, pts: pts, hasPTS: hasPTS}
 	m.ringHead = (m.ringHead + 1) % fpsRingSize
 	if m.ringCount < fpsRingSize {
 		m.ringCount++
@@ -206,14 +220,41 @@ func (m *tsFPSMeter) recordFrame(nowNS int64) {
 	}
 
 	// Walk backwards to find the smallest span >= 2s (or oldest sample if >= 500ms).
+	// Also track 90kHz PTS span across the window so buffer burst-flushes on reconnect
+	// cannot report inflated >nominal FPS (e.g. 112 fps on a 60 fps feed).
 	bestSteps := 0
 	var bestDT int64
+	var bestPTSSpanNS int64
+	hasBasePTS := hasPTS
+	basePTS := pts
+	var minPTSOff, maxPTSOff int64
+
 	for steps := 1; steps < m.ringCount; steps++ {
 		idx := (m.ringHead - 1 - steps + fpsRingSize) % fpsRingSize
-		dt := nowNS - m.ring[idx]
+		mark := m.ring[idx]
+		if mark.hasPTS {
+			if !hasBasePTS {
+				hasBasePTS = true
+				basePTS = mark.pts
+			} else {
+				off := signedPTSDiff(mark.pts, basePTS)
+				if off < minPTSOff {
+					minPTSOff = off
+				}
+				if off > maxPTSOff {
+					maxPTSOff = off
+				}
+			}
+		}
+		dt := nowNS - mark.wallNS
 		if dt >= fpsMinWindow {
 			bestSteps = steps
 			bestDT = dt
+			if hasBasePTS && maxPTSOff > minPTSOff {
+				bestPTSSpanNS = (maxPTSOff - minPTSOff) * 100_000 / 9
+			} else {
+				bestPTSSpanNS = 0
+			}
 			if dt >= fpsTargetWindow {
 				break
 			}
@@ -223,13 +264,27 @@ func (m *tsFPSMeter) recordFrame(nowNS int64) {
 		return
 	}
 
-	fps := float64(bestSteps) / (float64(bestDT) / 1e9)
+	effDT := bestDT
+	// Only clamp genuine burst-flushes exceeding B-frame reorder depth (~120ms).
+	if bestPTSSpanNS > bestDT+ptsBurstMarginNS && bestPTSSpanNS <= ptsMaxSpanNS {
+		effDT = bestPTSSpanNS
+	}
+
+	fps := float64(bestSteps) / (float64(effDT) / 1e9)
 	if fps < 1.0 || fps > 240.0 {
 		return
 	}
 	fps = math.Round(fps*100) / 100
 	m.fpsBits.Store(math.Float64bits(fps))
 	m.lastFrameNS.Store(nowNS)
+}
+
+func signedPTSDiff(a, b uint64) int64 {
+	d := (a - b) & (ptsModulus - 1)
+	if d >= ptsHalfModulus {
+		return int64(d) - int64(ptsModulus)
+	}
+	return int64(d)
 }
 
 func isVideoStreamType(st byte) bool {
