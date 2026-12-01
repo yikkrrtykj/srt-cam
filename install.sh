@@ -129,12 +129,28 @@ else
 fi
 "${COMPOSE[@]}" version >/dev/null 2>&1 || fail 'Docker Compose verification failed.'
 
-log 'Applying maximum kernel socket buffers (existing defaults are left untouched).'
+log 'Applying kernel network tuning (32MB socket buffer ceilings, NIC backlog, and FQ/BBR if supported).'
 cat > "$SYSCTL_FILE" <<'SYSCTL'
-# srt-cam: SRT receive/send buffer ceiling; do not globally reserve these sizes.
+# srt-cam: kernel network tuning for multi-channel SRT/UDP relay and WAN console
+# Raise socket buffer ceilings so SRT rcvbuf=33554432 takes effect without bloating defaults.
 net.core.rmem_max = 33554432
 net.core.wmem_max = 33554432
+net.core.netdev_max_backlog = 16384
+net.ipv4.udp_rmem_min = 16384
+net.ipv4.udp_wmem_min = 16384
 SYSCTL
+modprobe sch_fq 2>/dev/null || true
+modprobe tcp_bbr 2>/dev/null || true
+sysctl -w net.ipv4.tcp_congestion_control=bbr >/dev/null 2>&1 || true
+if [[ "$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || true)" == "bbr" ]]; then
+  sysctl -w net.core.default_qdisc=fq >/dev/null 2>&1 || true
+  if [[ "$(sysctl -n net.core.default_qdisc 2>/dev/null || true)" == "fq" ]]; then
+    cat >> "$SYSCTL_FILE" <<'SYSCTL_BBR'
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+SYSCTL_BBR
+  fi
+fi
 sysctl -p "$SYSCTL_FILE"
 
 log 'Copying relay configuration and building local image.'
