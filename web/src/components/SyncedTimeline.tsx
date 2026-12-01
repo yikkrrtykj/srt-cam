@@ -81,7 +81,7 @@ function calcFpsAxisBounds(samplesList: ChannelSample[][]): { min: number; max: 
     return { min: 0, max: 60 };
   }
   if (hasZero || maxV - minV >= 12) {
-    return { min: 0, max: Math.ceil((maxV + 4) / 5) * 5 };
+    return { min: 0, max: Math.ceil((maxV + 6) / 15) * 15 };
   }
   const pad = maxV - minV < 3 ? 3 : 4;
   return {
@@ -352,16 +352,16 @@ export const SyncedTimeline = forwardRef<SyncedTimelineHandle, Props>(function S
           min: fpsBounds.min,
           max: fpsBounds.max,
           splitLine: { lineStyle: { color: splitLineColor } },
-          axisLabel: { fontSize: 10.5, color: labelColor },
-          nameTextStyle: { color: labelColor },
+          axisLabel: { fontSize: 10.5, color: "#38BDF8" },
+          nameTextStyle: { color: "#38BDF8" },
         },
         {
           type: "value",
           name: "Mb/s",
           min: 0,
           splitLine: { show: false },
-          axisLabel: { fontSize: 10.5, color: labelColor },
-          nameTextStyle: { color: labelColor },
+          axisLabel: { fontSize: 10.5, color: "#2DD4BF" },
+          nameTextStyle: { color: "#2DD4BF" },
         },
       ],
       series: l2Series,

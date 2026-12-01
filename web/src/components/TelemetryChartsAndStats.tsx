@@ -107,7 +107,7 @@ function calcFpsAxisBounds(samples: ChannelSample[]): { min: number; max: number
     return { min: 0, max: 60 };
   }
   if (hasZero || maxV - minV >= 12) {
-    return { min: 0, max: Math.ceil((maxV + 4) / 5) * 5 };
+    return { min: 0, max: Math.ceil((maxV + 6) / 15) * 15 };
   }
   const pad = maxV - minV < 3 ? 3 : 4;
   return {
@@ -156,15 +156,12 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
   const [showRecvBuf, setShowRecvBuf] = useState(true);
 
   const [showRate, setShowRate] = useState(true);
+  const [showFps, setShowFps] = useState(true);
   const [showRetrans, setShowRetrans] = useState(true);
   const [showDropped, setShowDropped] = useState(true);
 
-  const [showFps, setShowFps] = useState(true);
-  const [showFpsRate, setShowFpsRate] = useState(true);
-
   const leftChartRef = useRef<HTMLDivElement>(null);
   const rightChartRef = useRef<HTMLDivElement>(null);
-  const fpsChartRef = useRef<HTMLDivElement>(null);
 
   const safeIdx = legIdx < group.legs.length ? legIdx : 0;
   const activeLeg = group.legs[safeIdx];
@@ -202,15 +199,12 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
   useEffect(() => {
     const leftEl = leftChartRef.current;
     const rightEl = rightChartRef.current;
-    const fpsEl = !isPass && layout === "wide" ? fpsChartRef.current : null;
     if (!leftEl || !rightEl || !timeline || !activeLegHistory) return;
 
     const cLeft = echarts.init(leftEl);
     const cRight = echarts.init(rightEl);
-    const cFps = fpsEl ? echarts.init(fpsEl) : null;
     cLeft.group = REALTIME_SYNC_GROUP;
     cRight.group = REALTIME_SYNC_GROUP;
-    if (cFps) cFps.group = REALTIME_SYNC_GROUP;
     echarts.connect(REALTIME_SYNC_GROUP);
 
     const splitColor = "rgba(255,255,255,0.045)";
@@ -317,10 +311,13 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
     cLeft.setOption({
       animation: false,
       tooltip: tooltipStyle,
-      grid: { left: 38, right: 12, top: 12, bottom: 20 },
+      grid: { left: 44, right: 12, top: 22, bottom: 20 },
       xAxis,
       yAxis: {
         type: "value",
+        name: isPass ? "包" : "ms",
+        nameGap: 6,
+        nameTextStyle: { color: labelColor, fontSize: 10 },
         min: 0,
         ...(isPass ? { max: (v: { max: number }) => Math.max(v.max, 10), minInterval: 1 } : {}),
         splitLine: { lineStyle: { color: splitColor } },
@@ -329,7 +326,7 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
       series: leftSeries,
     });
 
-    // Chart 2: Bandwidth & Retransmit (Mb/s) + Dropped (pkt)
+    // Chart 2: Bitrate (Mb/s), Live Video FPS (fps), Retransmit (Mb/s), Dropped (pkt)
     const rightSeries: echarts.SeriesOption[] = [];
     if (showRate) {
       rightSeries.push({
@@ -340,6 +337,17 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
         lineStyle: { width: 1.8, color: COLOR_TEAL },
         areaStyle: { color: "rgba(45, 212, 191, 0.08)" },
         data: toSeries(samples, gapThresholdSec, (s) => Number(s.src_mbps.toFixed(2))),
+      });
+    }
+    if (!isPass && showFps) {
+      rightSeries.push({
+        name: "实时帧率 (fps)",
+        type: "line",
+        yAxisIndex: 1,
+        showSymbol: false,
+        itemStyle: { color: COLOR_CYAN },
+        lineStyle: { width: 1.6, color: COLOR_CYAN },
+        data: toSeries(samples, gapThresholdSec, (s) => fpsSeriesPoint(s)),
       });
     }
     if (showRetrans) {
@@ -356,101 +364,87 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
       rightSeries.push({
         name: "未恢复弃包 (包)",
         type: "bar",
-        yAxisIndex: 1,
+        yAxisIndex: isPass ? 1 : 2,
         barMaxWidth: 5,
-        itemStyle: { color: COLOR_CRIMSON },
+        itemStyle: { color: "rgba(239, 68, 68, 0.85)" },
         data: toSeries(samples, gapThresholdSec, (s) =>
           isPass ? s.src_dropped : s.src_dropped + s.dst_dropped
         ),
       });
     }
 
-    cRight.setOption({
-      animation: false,
-      tooltip: tooltipStyle,
-      grid: { left: 38, right: 30, top: 12, bottom: 20 },
-      xAxis,
-      yAxis: [
-        {
-          type: "value",
-          min: 0,
-          splitLine: { lineStyle: { color: splitColor } },
-          axisLabel: { color: labelColor, fontSize: 10 },
-        },
-        {
-          type: "value",
-          min: 0,
-          max: (v: { max: number }) => Math.max(v.max, 10),
-          minInterval: 1,
-          splitLine: { show: false },
-          axisLabel: { color: labelColor, fontSize: 10 },
-        },
-      ],
-      series: rightSeries,
-    });
-
-    if (cFps) {
-      const fpsSeries: echarts.SeriesOption[] = [];
-      if (showFps) {
-        fpsSeries.push({
-          name: "实时帧率 (fps)",
-          type: "line",
-          showSymbol: false,
-          itemStyle: { color: COLOR_CYAN },
-          lineStyle: { width: 1.8, color: COLOR_CYAN },
-          areaStyle: { color: "rgba(56, 189, 248, 0.08)" },
-          data: toSeries(samples, gapThresholdSec, (s) => fpsSeriesPoint(s)),
-        });
-      }
-      if (showFpsRate) {
-        fpsSeries.push({
-          name: "实时码率 (Mb/s)",
-          type: "line",
-          yAxisIndex: 1,
-          showSymbol: false,
-          itemStyle: { color: COLOR_TEAL },
-          lineStyle: { width: 1.4, type: "dashed", color: COLOR_TEAL },
-          data: toSeries(samples, gapThresholdSec, (s) => Number(s.src_mbps.toFixed(2))),
-        });
-      }
-      const fpsBounds = calcFpsAxisBounds(samples);
-      cFps.setOption({
-        animation: false,
-        tooltip: tooltipStyle,
-        grid: { left: 38, right: 34, top: 12, bottom: 20 },
-        xAxis,
-        yAxis: [
+    const fpsBounds = calcFpsAxisBounds(samples);
+    const rightYAxis: echarts.YAXisComponentOption[] = isPass
+      ? [
           {
             type: "value",
-            min: fpsBounds.min,
-            max: fpsBounds.max,
+            name: "Mb/s",
+            nameGap: 6,
+            nameTextStyle: { color: COLOR_TEAL, fontSize: 10 },
+            min: 0,
             splitLine: { lineStyle: { color: splitColor } },
-            axisLabel: { color: labelColor, fontSize: 10 },
+            axisLabel: { color: COLOR_TEAL, fontSize: 10 },
           },
           {
             type: "value",
+            name: "包",
+            nameGap: 6,
+            nameTextStyle: { color: labelColor, fontSize: 10 },
             min: 0,
+            max: (v: { max: number }) => Math.max(v.max, 10),
+            minInterval: 1,
             splitLine: { show: false },
             axisLabel: { color: labelColor, fontSize: 10 },
           },
-        ],
-        series: fpsSeries,
-      });
-    }
+        ]
+      : [
+          {
+            type: "value",
+            name: "Mb/s",
+            nameGap: 6,
+            nameTextStyle: { color: COLOR_TEAL, fontSize: 10 },
+            min: 0,
+            splitLine: { lineStyle: { color: splitColor } },
+            axisLabel: { color: COLOR_TEAL, fontSize: 10 },
+          },
+          {
+            type: "value",
+            name: "fps",
+            nameGap: 6,
+            nameTextStyle: { color: COLOR_CYAN, fontSize: 10 },
+            min: fpsBounds.min,
+            max: fpsBounds.max,
+            splitLine: { show: false },
+            axisLabel: { color: COLOR_CYAN, fontSize: 10 },
+          },
+          {
+            type: "value",
+            show: false,
+            min: 0,
+            max: (v: { max: number }) => Math.max(v.max, 10),
+            minInterval: 1,
+          },
+        ];
+
+    cRight.setOption({
+      animation: false,
+      tooltip: tooltipStyle,
+      grid: { left: 40, right: isPass ? 46 : 40, top: 22, bottom: 20 },
+      xAxis,
+      yAxis: rightYAxis,
+      series: rightSeries,
+    });
 
     const ro = new ResizeObserver(() => {
       cLeft.resize();
       cRight.resize();
-      cFps?.resize();
     });
     ro.observe(leftEl);
     ro.observe(rightEl);
-    if (fpsEl) ro.observe(fpsEl);
     return () => {
       ro.disconnect();
       cLeft.dispose();
       cRight.dispose();
-      cFps?.dispose();
     };
   }, [
     timeline,
@@ -463,10 +457,9 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
     showLatency,
     showRecvBuf,
     showRate,
+    showFps,
     showRetrans,
     showDropped,
-    showFps,
-    showFpsRate,
   ]);
 
   if (!activeLeg) return null;
@@ -615,9 +608,12 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
 
           <div className="rounded-md border border-[#1E222B] bg-[#0D0F12] p-2.5">
             <div className="flex flex-wrap items-center justify-between gap-1 mb-1">
-              <span className="text-[11.5px] font-medium text-[#C8CFD9]">码率与重传 · Mb/s</span>
+              <span className="text-[11.5px] font-medium text-[#C8CFD9]">
+                {isPass ? "码率与重传 · Mb/s" : "码率、帧率与丢包"}
+              </span>
               <div className="flex flex-wrap items-center gap-1">
                 {legendBtn(showRate, COLOR_TEAL, "码率", () => setShowRate((v) => !v))}
+                {!isPass && legendBtn(showFps, COLOR_CYAN, "帧率", () => setShowFps((v) => !v))}
                 {legendBtn(showRetrans, COLOR_AMBER, "重传", () => setShowRetrans((v) => !v))}
                 {legendBtn(showDropped, COLOR_CRIMSON, "弃包", () => setShowDropped((v) => !v))}
               </div>
@@ -790,9 +786,12 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
           {/* Right Chart */}
           <div className="p-4">
             <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
-              <span className="text-[12px] font-medium text-[#D7DCE4]">码率与重传丢包 · Mb/s</span>
+              <span className="text-[12px] font-medium text-[#D7DCE4]">
+                {isPass ? "码率与重传丢包 · Mb/s" : "码率、帧率与丢包"}
+              </span>
               <div className="flex flex-wrap items-center gap-1">
                 {legendBtn(showRate, COLOR_TEAL, "实时码率", () => setShowRate((v) => !v))}
+                {!isPass && legendBtn(showFps, COLOR_CYAN, "实时帧率", () => setShowFps((v) => !v))}
                 {legendBtn(showRetrans, COLOR_AMBER, "重传带宽", () => setShowRetrans((v) => !v))}
                 {legendBtn(showDropped, COLOR_CRIMSON, "未恢复弃包", () => setShowDropped((v) => !v))}
               </div>
@@ -800,20 +799,6 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
             <div ref={rightChartRef} className="w-full h-[210px]" />
           </div>
         </div>
-
-        {/* Full-width FPS & Bitrate Correlation Chart (Mode A) */}
-        {!isPass && (
-          <div className="border-t border-[#1E222B] p-4">
-            <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
-              <span className="text-[12px] font-medium text-[#D7DCE4]">帧率与码率 · fps / Mb/s</span>
-              <div className="flex flex-wrap items-center gap-1">
-                {legendBtn(showFps, COLOR_CYAN, "实时帧率", () => setShowFps((v) => !v))}
-                {legendBtn(showFpsRate, COLOR_TEAL, "实时码率", () => setShowFpsRate((v) => !v))}
-              </div>
-            </div>
-            <div ref={fpsChartRef} className="w-full h-[168px]" />
-          </div>
-        )}
       </div>
 
       {/* Full Dual-Column Source & Destination Telemetry Tables (Borderless Hairline Style) */}
