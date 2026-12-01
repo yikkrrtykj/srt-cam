@@ -89,33 +89,6 @@ function fpsSeriesPoint(s: ChannelSample): number | null {
   return 0;
 }
 
-function calcFpsAxisBounds(samples: ChannelSample[]): { min: number; max: number } {
-  let minV = Infinity;
-  let maxV = 0;
-  let hasZero = false;
-  for (const s of samples) {
-    const v = fpsSeriesPoint(s);
-    if (v === null) continue;
-    if (v === 0) {
-      hasZero = true;
-      continue;
-    }
-    if (v < minV) minV = v;
-    if (v > maxV) maxV = v;
-  }
-  if (!Number.isFinite(minV) || maxV <= 0) {
-    return { min: 0, max: 60 };
-  }
-  if (hasZero || maxV - minV >= 12) {
-    return { min: 0, max: Math.ceil((maxV + 6) / 15) * 15 };
-  }
-  const pad = maxV - minV < 3 ? 3 : 4;
-  return {
-    min: Math.max(0, Math.floor(minV - pad)),
-    max: Math.ceil(maxV + pad),
-  };
-}
-
 function legRetransMbps(mbps: number, pkts: number, retrans: number, dtSec: number): number {
   if (retrans <= 0) return 0;
   if (pkts > 0 && mbps > 0) {
@@ -129,6 +102,62 @@ function calcRetransMbps(s: ChannelSample, isPass: boolean, dtSec: number): numb
   if (isPass) return Number(srcVal.toFixed(3));
   const dstVal = legRetransMbps(s.dst_mbps, s.dst_packets ?? 0, s.dst_retrans, dtSec);
   return Number((srcVal + dstVal).toFixed(3));
+}
+
+function calcRateAndFpsAxes(
+  samples: ChannelSample[],
+  isPass: boolean
+): {
+  rateMax: number;
+  rateInterval: number;
+  fpsMin: number;
+  fpsMax: number;
+  fpsInterval: number;
+} {
+  let maxRate = 0;
+  let maxFps = 0;
+  for (let i = 0; i < samples.length; i++) {
+    const s = samples[i];
+    if (s.src_mbps > maxRate) maxRate = s.src_mbps;
+    const dt = i > 0 ? Math.max(s.ts - samples[i - 1].ts, 2) : 2;
+    const r = calcRetransMbps(s, isPass, dt);
+    if (r > maxRate) maxRate = r;
+    const f = s.video_fps ?? 0;
+    if (f > maxFps) maxFps = f;
+  }
+
+  let rateMax = 12;
+  let splits = 6;
+  if (maxRate <= 11.8) {
+    rateMax = 12;
+    splits = 6; // 0, 2, 4, 6, 8, 10, 12 -> 60 fps aligns with 10 Mb/s
+  } else if (maxRate <= 14.8) {
+    rateMax = 15;
+    splits = 5; // 0, 3, 6, 9, 12, 15    -> 60 fps aligns with 12 Mb/s
+  } else if (maxRate <= 17.8) {
+    rateMax = 18;
+    splits = 6;
+  } else if (maxRate <= 23.5) {
+    rateMax = 24;
+    splits = 6;
+  } else {
+    rateMax = Math.ceil((maxRate * 1.05) / 6) * 6;
+    splits = 6;
+  }
+
+  const fpsStep = splits === 5 ? 15 : 12;
+  let fpsMax = fpsStep * splits; // 75 (5 splits) or 72 (6 splits)
+  if (maxFps > fpsMax - 2) {
+    fpsMax = Math.ceil((maxFps + 4) / splits) * splits;
+  }
+
+  return {
+    rateMax,
+    rateInterval: rateMax / splits,
+    fpsMin: 0,
+    fpsMax,
+    fpsInterval: fpsMax / splits,
+  };
 }
 
 function calcMinMaxPositive(samples: ChannelSample[], pick: (s: ChannelSample) => number): [number, number] | null {
@@ -335,7 +364,7 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
         showSymbol: false,
         itemStyle: { color: COLOR_TEAL },
         lineStyle: { width: 1.8, color: COLOR_TEAL },
-        areaStyle: { color: "rgba(45, 212, 191, 0.08)" },
+        areaStyle: { color: "rgba(45, 212, 191, 0.10)" },
         data: toSeries(samples, gapThresholdSec, (s) => Number(s.src_mbps.toFixed(2))),
       });
     }
@@ -346,7 +375,7 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
         yAxisIndex: 1,
         showSymbol: false,
         itemStyle: { color: COLOR_CYAN },
-        lineStyle: { width: 1.6, color: COLOR_CYAN },
+        lineStyle: { width: 1.4, type: "dashed", color: COLOR_CYAN },
         data: toSeries(samples, gapThresholdSec, (s) => fpsSeriesPoint(s)),
       });
     }
@@ -373,7 +402,7 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
       });
     }
 
-    const fpsBounds = calcFpsAxisBounds(samples);
+    const axes = calcRateAndFpsAxes(samples, isPass);
     const rightYAxis: echarts.YAXisComponentOption[] = isPass
       ? [
           {
@@ -382,6 +411,8 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
             nameGap: 6,
             nameTextStyle: { color: COLOR_TEAL, fontSize: 10 },
             min: 0,
+            max: axes.rateMax,
+            interval: axes.rateInterval,
             splitLine: { lineStyle: { color: splitColor } },
             axisLabel: { color: COLOR_TEAL, fontSize: 10 },
           },
@@ -404,6 +435,8 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
             nameGap: 6,
             nameTextStyle: { color: COLOR_TEAL, fontSize: 10 },
             min: 0,
+            max: axes.rateMax,
+            interval: axes.rateInterval,
             splitLine: { lineStyle: { color: splitColor } },
             axisLabel: { color: COLOR_TEAL, fontSize: 10 },
           },
@@ -412,8 +445,9 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
             name: "fps",
             nameGap: 6,
             nameTextStyle: { color: COLOR_CYAN, fontSize: 10 },
-            min: fpsBounds.min,
-            max: fpsBounds.max,
+            min: axes.fpsMin,
+            max: axes.fpsMax,
+            interval: axes.fpsInterval,
             splitLine: { show: false },
             axisLabel: { color: COLOR_CYAN, fontSize: 10 },
           },

@@ -90,11 +90,11 @@ func TestTSFPSMeterMeasuresExactAndVariableRates(t *testing.T) {
 	pmt := buildPMTPacket(pmtPID, videoPID, audioPID)
 	meter.Observe(append(append([]byte{}, pat...), pmt...), nowNS)
 
-	// 1. Feed 180 frames at 59.94 fps (16,683,333 ns per frame) alongside audio packets
-	var pts uint64 = 90000
-	for i := 0; i < 180; i++ {
+	// 1. Feed 210 frames at 59.94 fps (16,683,333 ns per frame; exact 90kHz step = 1501.5) alongside audio packets
+	var ptsBase uint64 = 90000
+	for i := 0; i < 210; i++ {
 		nowNS += 16_683_333
-		pts += 1501 // ~1/59.94s in 90kHz ticks
+		pts := ptsBase + uint64(i*3003/2)
 		dgram := append(buildPESPacket(videoPID, 0xE0, pts), buildPESPacket(audioPID, 0xC0, pts)...)
 		// Duplicate-PTS slice must NOT double-count
 		dgram = append(dgram, buildPESPacket(videoPID, 0xE0, pts)...)
@@ -105,8 +105,9 @@ func TestTSFPSMeterMeasuresExactAndVariableRates(t *testing.T) {
 		t.Fatalf("59.94 fps stream measured %.2f, want ~59.94", got5994)
 	}
 
-	// 2. Shift encoder to 60.00 fps for 2.5 seconds -> meter tracks shift to 60.00
-	for i := 0; i < 150; i++ {
+	// 2. Shift encoder to 60.00 fps for 3.5 seconds -> meter tracks shift to 60.00
+	pts := ptsBase + uint64(210*3003/2)
+	for i := 0; i < 210; i++ {
 		nowNS += 16_666_667
 		pts += 1500
 		meter.Observe(buildPESPacket(videoPID, 0xE0, pts), nowNS)
@@ -116,8 +117,8 @@ func TestTSFPSMeterMeasuresExactAndVariableRates(t *testing.T) {
 		t.Fatalf("60 fps stream measured %.2f, want ~60.00", got60)
 	}
 
-	// 3. Shift to 50.00 fps -> tracks drop cleanly
-	for i := 0; i < 120; i++ {
+	// 3. Shift to 50.00 fps for 3.5 seconds -> tracks drop cleanly
+	for i := 0; i < 180; i++ {
 		nowNS += 20_000_000
 		pts += 1800
 		meter.Observe(buildPESPacket(videoPID, 0xE0, pts), nowNS)
@@ -143,9 +144,8 @@ func TestTSFPSMeterClampsBufferBurstFlush(t *testing.T) {
 	nowNS := int64(2_000_000_000_000)
 	meter.Observe(append(buildPATPacket(pmtPID), buildPMTPacket(pmtPID, videoPID, audioPID)...), nowNS)
 
-	// Simulate SRT buffer flushing 60 frames of 60fps video (PTS step 1500 = 16.67ms)
-	// in just 500ms wall time (~8.33ms per frame = 120 fps arrival rate).
-	// PTS clamping must keep reported FPS at ~60.0 instead of spiking to 120.
+	// Simulate SRT buffer flushing 65 frames of 60fps video (PTS step 1500 = 16.67ms)
+	// in ~540ms wall time (~8.33ms per frame = 120 fps arrival rate).
 	var pts uint64 = 90000
 	for i := 0; i < 65; i++ {
 		nowNS += 8_333_333
@@ -155,5 +155,50 @@ func TestTSFPSMeterClampsBufferBurstFlush(t *testing.T) {
 	got := meter.FPS(nowNS)
 	if math.Abs(got-60.0) > 0.2 {
 		t.Fatalf("burst-flush FPS = %.2f, want ~60.00 (must not spike to 120)", got)
+	}
+}
+
+func TestTSFPSMeterStableUnderJitterAndBFramesAndDetectsDrops(t *testing.T) {
+	var meter tsFPSMeter
+	const (
+		pmtPID   uint16 = 0x1000
+		videoPID uint16 = 0x0100
+		audioPID uint16 = 0x0101
+	)
+	baseNS := int64(3_000_000_000_000)
+	meter.Observe(append(buildPATPacket(pmtPID), buildPMTPacket(pmtPID, videoPID, audioPID)...), baseNS)
+
+	// 1. 59.94 fps with 2 B-frames (decode order: P(k+2), B(k), B(k+1)) + +/-45ms TSBPD arrival jitter
+	var lastNS int64
+	for gop := 0; gop < 75; gop++ { // 225 frames (~3.75s)
+		order := [3]int{gop*3 + 2, gop * 3, gop*3 + 1}
+		for j, frameIdx := range order {
+			seq := gop*3 + j
+			// Heavy +/-45ms arrival jitter simulating 230-450ms WAN RTT swings
+			jitterNS := int64(((seq%7)-3)*15) * int64(time.Millisecond)
+			lastNS = baseNS + int64(seq)*16_683_333 + jitterNS
+			pts := uint64(90000) + uint64(frameIdx*3003/2)
+			meter.Observe(buildPESPacket(videoPID, 0xE0, pts), lastNS)
+		}
+	}
+	gotSteady := meter.FPS(lastNS)
+	if math.Abs(gotSteady-59.94) > 0.05 {
+		t.Fatalf("jittered B-frame 59.94 fps measured %.2f, want ~59.94", gotSteady)
+	}
+
+	// 2. Drop 1 out of every 5 frames (20% real packet loss -> ~47.95 fps delivered)
+	var meterDrop tsFPSMeter
+	meterDrop.Observe(append(buildPATPacket(pmtPID), buildPMTPacket(pmtPID, videoPID, audioPID)...), baseNS)
+	for i := 0; i < 240; i++ {
+		if i%5 == 2 {
+			continue // dropped frame
+		}
+		lastNS = baseNS + int64(i)*16_683_333
+		pts := uint64(90000) + uint64(i*3003/2)
+		meterDrop.Observe(buildPESPacket(videoPID, 0xE0, pts), lastNS)
+	}
+	gotDropped := meterDrop.FPS(lastNS)
+	if gotDropped < 46.5 || gotDropped > 49.5 {
+		t.Fatalf("20%% dropped 59.94 fps measured %.2f, want ~47.95", gotDropped)
 	}
 }

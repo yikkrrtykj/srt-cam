@@ -10,15 +10,17 @@ const (
 	tsPacketSize     = 188
 	tsSyncByte       = 0x47
 	fpsRingSize      = 512
-	fpsTargetWindow  = int64(2 * time.Second)
+	fpsTargetWindow  = int64(3 * time.Second)
 	fpsMinWindow     = int64(500 * time.Millisecond)
 	fpsGapReset      = int64(2 * time.Second)
 	fpsStaleDuration = int64(3 * time.Second)
 
 	ptsModulus       = uint64(1) << 33
 	ptsHalfModulus   = uint64(1) << 32
+	ptsReorderMargin = 6 // covers up to 5-frame B-frame reorder depth with zero boundary bias
 	ptsBurstMarginNS = int64(120 * time.Millisecond)
-	ptsMaxSpanNS     = int64(10 * time.Second)
+	ptsMinSpanNS     = int64(400 * time.Millisecond)
+	ptsMaxSpanNS     = int64(12 * time.Second)
 )
 
 type frameMark struct {
@@ -28,7 +30,7 @@ type frameMark struct {
 }
 
 // tsFPSMeter inspects forwarded MPEG-TS datagrams inline with zero allocations and zero locks
-// on the live forwarding path, counting real video PES frames over a 2-second sliding window.
+// on the live forwarding path, counting real video PES frames over a 3-second sliding window.
 // Only one goroutine (forwardLoop) calls Observe; readers call FPS concurrently via atomics.
 type tsFPSMeter struct {
 	pmtPID     uint16
@@ -219,9 +221,7 @@ func (m *tsFPSMeter) recordFrame(nowNS int64, pts uint64, hasPTS bool) {
 		return
 	}
 
-	// Walk backwards to find the smallest span >= 2s (or oldest sample if >= 500ms).
-	// Also track 90kHz PTS span across the window so buffer burst-flushes on reconnect
-	// cannot report inflated >nominal FPS (e.g. 112 fps on a 60 fps feed).
+	// Walk backwards to find the smallest span >= 3s (or oldest sample if >= 500ms).
 	bestSteps := 0
 	var bestDT int64
 	var bestPTSSpanNS int64
@@ -264,13 +264,96 @@ func (m *tsFPSMeter) recordFrame(nowNS int64, pts uint64, hasPTS bool) {
 		return
 	}
 
+	// Prefer B-frame-safe PTS-timed FPS when enough PTS-bearing frames are in the window:
+	// immune to SRT TSBPD clock-drift arrival jitter (+/-40ms) and reconnect burst-flushes,
+	// while still tracking exact real frame drops and encoder cadence shifts (59 / 59.94 / 60).
+	if fps, ok := m.measurePTSWindowFPS(bestSteps+1, bestDT); ok {
+		m.publishFPS(fps, nowNS)
+		return
+	}
+
 	effDT := bestDT
-	// Only clamp genuine burst-flushes exceeding B-frame reorder depth (~120ms).
+	// Wall-clock fallback (for streams without PTS or during initial <18-frame warm-up):
+	// clamp genuine buffer burst-flushes exceeding B-frame reorder depth (~120ms).
 	if bestPTSSpanNS > bestDT+ptsBurstMarginNS && bestPTSSpanNS <= ptsMaxSpanNS {
 		effDT = bestPTSSpanNS
 	}
 
 	fps := float64(bestSteps) / (float64(effDT) / 1e9)
+	m.publishFPS(fps, nowNS)
+}
+
+func (m *tsFPSMeter) measurePTSWindowFPS(count int, wallDT int64) (float64, bool) {
+	if count < 2*ptsReorderMargin+6 {
+		return 0, false
+	}
+	oldestOffset := count - 1
+	markAt := func(k int) frameMark {
+		idx := (m.ringHead - 1 - (oldestOffset - k) + fpsRingSize) % fpsRingSize
+		return m.ring[idx]
+	}
+
+	first := markAt(0)
+	if !first.hasPTS {
+		return 0, false
+	}
+	basePTS := first.pts
+
+	// loOff = max PTS in the oldest ptsReorderMargin frames; hiOff = min PTS in the newest ptsReorderMargin frames.
+	// Every frame with loOff < pts <= hiOff is guaranteed to have arrived within this window regardless of B-frame order.
+	var loOff int64
+	for k := 0; k < ptsReorderMargin; k++ {
+		mk := markAt(k)
+		if !mk.hasPTS {
+			return 0, false
+		}
+		off := signedPTSDiff(mk.pts, basePTS)
+		if k == 0 || off > loOff {
+			loOff = off
+		}
+	}
+	var hiOff int64
+	for k := count - ptsReorderMargin; k < count; k++ {
+		mk := markAt(k)
+		if !mk.hasPTS {
+			return 0, false
+		}
+		off := signedPTSDiff(mk.pts, basePTS)
+		if k == count-ptsReorderMargin || off < hiOff {
+			hiOff = off
+		}
+	}
+	if hiOff <= loOff {
+		return 0, false
+	}
+
+	ptsSpanNS := (hiOff - loOff) * 100_000 / 9
+	if ptsSpanNS < ptsMinSpanNS || ptsSpanNS > ptsMaxSpanNS {
+		return 0, false
+	}
+	// If wall clock far outran PTS span (e.g. non-realtime slow feed), fall back to wall-clock.
+	if wallDT > ptsSpanNS*2 {
+		return 0, false
+	}
+
+	inRange := 0
+	for k := 0; k < count; k++ {
+		mk := markAt(k)
+		if !mk.hasPTS {
+			return 0, false
+		}
+		off := signedPTSDiff(mk.pts, basePTS)
+		if off > loOff && off <= hiOff {
+			inRange++
+		}
+	}
+	if inRange < 4 {
+		return 0, false
+	}
+	return float64(inRange) / (float64(ptsSpanNS) / 1e9), true
+}
+
+func (m *tsFPSMeter) publishFPS(fps float64, nowNS int64) {
 	if fps < 1.0 || fps > 240.0 {
 		return
 	}

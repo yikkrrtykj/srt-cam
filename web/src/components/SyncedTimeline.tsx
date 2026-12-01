@@ -292,6 +292,16 @@ export const SyncedTimeline = forwardRef<SyncedTimelineHandle, Props>(function S
     const fpsSampleLists: ChannelSample[][] = [];
     if (primaryLeg) {
       const isPass = primaryLeg.leg.mode === "udp-passthrough";
+      l2Series.push({
+        name: `${legLabel(primaryLeg)} 推流 Mb/s`,
+        type: "line",
+        yAxisIndex: 1,
+        showSymbol: false,
+        itemStyle: { color: "#2DD4BF" },
+        lineStyle: { width: 1.8, color: "#2DD4BF" },
+        areaStyle: { color: "rgba(45, 212, 191, 0.08)" },
+        data: toTimeSeries(primaryLeg.samples, gapThresholdSec, (s) => Number(s.src_mbps.toFixed(2))),
+      });
       if (!isPass) {
         fpsSampleLists.push(primaryLeg.samples);
         l2Series.push({
@@ -299,23 +309,22 @@ export const SyncedTimeline = forwardRef<SyncedTimelineHandle, Props>(function S
           type: "line",
           showSymbol: false,
           itemStyle: { color: "#38BDF8" },
-          lineStyle: { width: 1.8, color: "#38BDF8" },
-          areaStyle: { color: "rgba(56, 189, 248, 0.08)" },
+          lineStyle: { width: 1.5, type: "dashed", color: "#38BDF8" },
           data: toTimeSeries(primaryLeg.samples, gapThresholdSec, fpsSeriesPoint),
         });
       }
-      l2Series.push({
-        name: `${legLabel(primaryLeg)} 推流 Mb/s`,
-        type: "line",
-        yAxisIndex: 1,
-        showSymbol: false,
-        itemStyle: { color: "#2DD4BF" },
-        lineStyle: { width: 1.5, type: "dashed", color: "#2DD4BF" },
-        data: toTimeSeries(primaryLeg.samples, gapThresholdSec, (s) => Number(s.src_mbps.toFixed(2))),
-      });
     }
     if (backupLeg) {
       const isPass = backupLeg.leg.mode === "udp-passthrough";
+      l2Series.push({
+        name: `${legLabel(backupLeg)} 推流 Mb/s`,
+        type: "line",
+        yAxisIndex: 1,
+        showSymbol: false,
+        itemStyle: { color: "#4ADE80" },
+        lineStyle: { width: 1.6, color: "#4ADE80" },
+        data: toTimeSeries(backupLeg.samples, gapThresholdSec, (s) => Number(s.src_mbps.toFixed(2))),
+      });
       if (!isPass) {
         fpsSampleLists.push(backupLeg.samples);
         l2Series.push({
@@ -323,19 +332,10 @@ export const SyncedTimeline = forwardRef<SyncedTimelineHandle, Props>(function S
           type: "line",
           showSymbol: false,
           itemStyle: { color: "#22C55E" },
-          lineStyle: { width: 1.5, color: "#22C55E" },
+          lineStyle: { width: 1.4, type: "dashed", color: "#22C55E" },
           data: toTimeSeries(backupLeg.samples, gapThresholdSec, fpsSeriesPoint),
         });
       }
-      l2Series.push({
-        name: `${legLabel(backupLeg)} 推流 Mb/s`,
-        type: "line",
-        yAxisIndex: 1,
-        showSymbol: false,
-        itemStyle: { color: "#4ADE80" },
-        lineStyle: { width: 1.3, type: "dashed", color: "#4ADE80" },
-        data: toTimeSeries(backupLeg.samples, gapThresholdSec, (s) => Number(s.src_mbps.toFixed(2))),
-      });
     }
     const fpsBounds = calcFpsAxisBounds(fpsSampleLists);
 
