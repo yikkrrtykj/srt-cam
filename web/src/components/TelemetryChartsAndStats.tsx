@@ -17,6 +17,7 @@ import {
   formatUptime,
   getCachedTimeline,
   resolveNodeHost,
+  setCachedTimeline,
 } from "@/api";
 import { cn } from "@/lib/utils";
 import { copyToClipboard } from "@/lib/clipboard";
@@ -194,17 +195,20 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
 
   const leftChartRef = useRef<HTMLDivElement>(null);
   const rightChartRef = useRef<HTMLDivElement>(null);
+  const leftInstRef = useRef<echarts.ECharts | null>(null);
+  const rightInstRef = useRef<echarts.ECharts | null>(null);
 
   const safeIdx = legIdx < group.legs.length ? legIdx : 0;
   const activeLeg = group.legs[safeIdx];
   const isPass = activeLeg?.mode === "udp-passthrough";
 
+  // Initial history load + light 60s SQLite reconciliation; live 2s ticks come from SSE below.
   useEffect(() => {
     let active = true;
     let inFlight = false;
     let currentCtrl: AbortController | null = null;
     let nextTimer: number | null = null;
-    const pollMs = windowSec >= 6 * 3600 ? 15000 : 5000;
+    const pollMs = windowSec >= 6 * 3600 ? 120000 : 60000;
 
     const cached = getCachedTimeline(group.id, windowSec);
     setTimeline((prev) => cached ?? (prev?.group.id === group.id ? prev : null));
@@ -240,6 +244,51 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
     };
   }, [group.id, windowSec]);
 
+  // Append incoming 2s live SSE samples directly into the loaded timeline window
+  // so charts stay live without hammering /api/v1/timeline every 5s over slow WAN links.
+  useEffect(() => {
+    if (!activeLeg || activeLeg.sample.ts <= 0) return;
+    const liveTS = activeLeg.sample.ts;
+    setTimeline((prev) => {
+      if (!prev || prev.group.id !== group.id) return prev;
+      let changed = false;
+      const nextTo = Math.max(prev.to_ts, liveTS);
+      const nextFrom = Math.max(prev.from_ts, nextTo - windowSec);
+      const nextLegs = prev.legs.map((lt) => {
+        const liveLeg = group.legs.find(
+          (l) => l.node_id === lt.leg.node_id && l.channel_id === lt.leg.channel_id
+        );
+        if (!liveLeg || liveLeg.sample.ts <= 0) return lt;
+        const ls = liveLeg.sample;
+        const last = lt.samples[lt.samples.length - 1];
+        if (last && ls.ts <= last.ts) return lt;
+        changed = true;
+        const trimmed = lt.samples.filter((pt) => pt.ts >= nextFrom - 10);
+        trimmed.push(ls);
+        return { ...lt, samples: trimmed };
+      });
+      if (!changed) return prev;
+      const next: GroupTimelineResponse = {
+        ...prev,
+        from_ts: nextFrom,
+        to_ts: nextTo,
+        live_group: group,
+        legs: nextLegs,
+      };
+      setCachedTimeline(group.id, windowSec, next);
+      return next;
+    });
+  }, [group, activeLeg, windowSec]);
+
+  useEffect(() => {
+    return () => {
+      leftInstRef.current?.dispose();
+      rightInstRef.current?.dispose();
+      leftInstRef.current = null;
+      rightInstRef.current = null;
+    };
+  }, []);
+
   const activeLegHistory = useMemo(() => {
     if (!timeline || !activeLeg) return null;
     return (
@@ -252,10 +301,24 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
   useEffect(() => {
     const leftEl = leftChartRef.current;
     const rightEl = rightChartRef.current;
-    if (!leftEl || !rightEl || !timeline || !activeLegHistory) return;
+    if (!leftEl || !rightEl || !timeline || !activeLegHistory) {
+      leftInstRef.current?.clear();
+      rightInstRef.current?.clear();
+      return;
+    }
 
-    const cLeft = echarts.init(leftEl);
-    const cRight = echarts.init(rightEl);
+    if (leftInstRef.current && leftInstRef.current.getDom() !== leftEl) {
+      leftInstRef.current.dispose();
+      leftInstRef.current = null;
+    }
+    if (rightInstRef.current && rightInstRef.current.getDom() !== rightEl) {
+      rightInstRef.current.dispose();
+      rightInstRef.current = null;
+    }
+    const cLeft = leftInstRef.current ?? echarts.init(leftEl);
+    const cRight = rightInstRef.current ?? echarts.init(rightEl);
+    leftInstRef.current = cLeft;
+    rightInstRef.current = cRight;
     cLeft.group = REALTIME_SYNC_GROUP;
     cRight.group = REALTIME_SYNC_GROUP;
     echarts.connect(REALTIME_SYNC_GROUP);
@@ -298,6 +361,7 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
 
     // Chart 1: Delay & Buffer (ms)
     const leftSeries: echarts.SeriesOption[] = [];
+    let leftHasPositive = false;
     if (!isPass) {
       if (showLatency) {
         leftSeries.push({
@@ -306,7 +370,10 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
           showSymbol: false,
           itemStyle: { color: COLOR_AMBER },
           lineStyle: { width: 1.5, color: COLOR_AMBER },
-          data: toSeries(samples, gapThresholdSec, (s) => Number(s.src_tsbpd_ms.toFixed(0))),
+          data: toSeries(samples, gapThresholdSec, (s) => {
+            if (s.src_tsbpd_ms > 0) leftHasPositive = true;
+            return Number(s.src_tsbpd_ms.toFixed(0));
+          }),
         });
       }
       if (showRecvBuf) {
@@ -316,7 +383,11 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
           showSymbol: false,
           itemStyle: { color: COLOR_TEAL },
           lineStyle: { width: 1.5, color: COLOR_TEAL },
-          data: toSeries(samples, gapThresholdSec, (s) => Number((s.src_buf_ms ?? 0).toFixed(1))),
+          data: toSeries(samples, gapThresholdSec, (s) => {
+            const v = s.src_buf_ms ?? 0;
+            if (v > 0) leftHasPositive = true;
+            return Number(v.toFixed(1));
+          }),
         });
       }
       if (showRtt) {
@@ -326,7 +397,10 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
           showSymbol: false,
           itemStyle: { color: COLOR_WHITE },
           lineStyle: { width: 1.7, color: COLOR_WHITE },
-          data: toSeries(samples, gapThresholdSec, (s) => Number(s.src_rtt_ms.toFixed(1))),
+          data: toSeries(samples, gapThresholdSec, (s) => {
+            if (s.src_rtt_ms > 0) leftHasPositive = true;
+            return Number(s.src_rtt_ms.toFixed(1));
+          }),
         });
       }
       if (showDstRtt) {
@@ -336,7 +410,10 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
           showSymbol: false,
           itemStyle: { color: COLOR_CYAN },
           lineStyle: { width: 1.3, type: "dashed", color: COLOR_CYAN },
-          data: toSeries(samples, gapThresholdSec, (s) => Number(s.dst_rtt_ms.toFixed(1))),
+          data: toSeries(samples, gapThresholdSec, (s) => {
+            if (s.dst_rtt_ms > 0) leftHasPositive = true;
+            return Number(s.dst_rtt_ms.toFixed(1));
+          }),
         });
       }
     } else {
@@ -361,23 +438,31 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
       }
     }
 
-    cLeft.setOption({
-      animation: false,
-      tooltip: tooltipStyle,
-      grid: { left: 44, right: 12, top: 22, bottom: 20 },
-      xAxis,
-      yAxis: {
-        type: "value",
-        name: isPass ? "包" : "ms",
-        nameGap: 6,
-        nameTextStyle: { color: labelColor, fontSize: 10 },
-        min: 0,
-        ...(isPass ? { max: (v: { max: number }) => Math.max(v.max, 10), minInterval: 1 } : {}),
-        splitLine: { lineStyle: { color: splitColor } },
-        axisLabel: { color: labelColor, fontSize: 10 },
+    cLeft.setOption(
+      {
+        animation: false,
+        tooltip: tooltipStyle,
+        grid: { left: 44, right: 12, top: 22, bottom: 20 },
+        xAxis,
+        yAxis: {
+          type: "value",
+          name: isPass ? "包" : "ms",
+          nameGap: 6,
+          nameTextStyle: { color: labelColor, fontSize: 10 },
+          min: 0,
+          minInterval: 1,
+          ...(isPass
+            ? { max: (v: { max: number }) => Math.max(v.max, 10) }
+            : !leftHasPositive
+            ? { max: 100 }
+            : {}),
+          splitLine: { lineStyle: { color: splitColor } },
+          axisLabel: { color: labelColor, fontSize: 10 },
+        },
+        series: leftSeries,
       },
-      series: leftSeries,
-    });
+      { notMerge: true }
+    );
 
     // Chart 2: Bitrate (Mb/s), Live Video FPS (fps), Retransmit (Mb/s), Dropped (pkt)
     const rightSeries: echarts.SeriesOption[] = [];
@@ -388,7 +473,7 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
         showSymbol: false,
         itemStyle: { color: COLOR_TEAL },
         lineStyle: { width: 1.8, color: COLOR_TEAL },
-        areaStyle: { color: "rgba(45, 212, 191, 0.10)" },
+        areaStyle: { color: "rgba(45, 212, 191, 0.12)" },
         data: toSeries(samples, gapThresholdSec, (s) => Number(s.src_mbps.toFixed(2))),
       });
     }
@@ -484,14 +569,17 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
           },
         ];
 
-    cRight.setOption({
-      animation: false,
-      tooltip: tooltipStyle,
-      grid: { left: 40, right: isPass ? 46 : 40, top: 22, bottom: 20 },
-      xAxis,
-      yAxis: rightYAxis,
-      series: rightSeries,
-    });
+    cRight.setOption(
+      {
+        animation: false,
+        tooltip: tooltipStyle,
+        grid: { left: 40, right: isPass ? 46 : 40, top: 22, bottom: 20 },
+        xAxis,
+        yAxis: rightYAxis,
+        series: rightSeries,
+      },
+      { notMerge: true }
+    );
 
     const ro = new ResizeObserver(() => {
       cLeft.resize();
@@ -501,8 +589,6 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
     ro.observe(rightEl);
     return () => {
       ro.disconnect();
-      cLeft.dispose();
-      cRight.dispose();
     };
   }, [
     timeline,

@@ -45,6 +45,14 @@ export function getCachedTimeline(
   return hit.data;
 }
 
+export function setCachedTimeline(
+  groupId: string,
+  spanSec: number,
+  data: GroupTimelineResponse
+): void {
+  timelineCache.set(`${groupId}:${spanSec}`, { data, fetchedAt: Date.now() });
+}
+
 export const api = {
   authStatus: () => reqJSON<AuthStatus>("/api/v1/auth/status"),
   login: (username: string, password: string) =>

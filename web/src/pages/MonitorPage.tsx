@@ -303,12 +303,15 @@ export function MonitorPage({
     setViewMode("workbench");
   }
 
+  const highRttMs = overview.high_rtt_ms && overview.high_rtt_ms > 0 ? overview.high_rtt_ms : 250;
+
   // Fullscreen evidence snapshot mode
   if (cleanView && activeGroup) {
     return (
       <div className="p-4 max-w-[1600px] mx-auto">
         <DiagnosisPanel
           group={activeGroup}
+          highRttMs={highRttMs}
           cleanView
           onToggleCleanView={onToggleCleanView}
           onRestartLeg={(leg) =>
@@ -818,6 +821,7 @@ export function MonitorPage({
                 {subTab === "diagnosis" && (
                   <DiagnosisPanel
                     group={activeGroup}
+                    highRttMs={highRttMs}
                     cleanView={false}
                     onToggleCleanView={onToggleCleanView}
                     onRestartLeg={(leg) =>
@@ -1044,7 +1048,7 @@ export function MonitorPage({
                           label="时延"
                           value={rttText}
                           tone={
-                            flowing && s && s.src_rtt_ms >= 250
+                            flowing && s && s.src_rtt_ms >= highRttMs
                               ? "warn"
                               : flowing
                               ? "active"

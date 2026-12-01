@@ -33,10 +33,31 @@ function parseHash(): { tab: NavTab; groupId: string; openDiagnosis: boolean } {
   return { tab: "monitor", groupId: "", openDiagnosis: false };
 }
 
+interface BootData {
+  auth?: AuthStatus;
+  overview?: OverviewResponse;
+}
+
+function readBootData(): BootData | null {
+  try {
+    const el = document.getElementById("__srt_cam_boot__");
+    if (!el || !el.textContent) return null;
+    const parsed = JSON.parse(el.textContent) as BootData;
+    el.remove();
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+const INITIAL_BOOT = readBootData();
+
 export function App() {
   const initial = parseHash();
-  const [auth, setAuth] = useState<AuthStatus | null>(null);
-  const [overview, setOverview] = useState<OverviewResponse | null>(null);
+  const [auth, setAuth] = useState<AuthStatus | null>(() => INITIAL_BOOT?.auth ?? null);
+  const [overview, setOverview] = useState<OverviewResponse | null>(
+    () => INITIAL_BOOT?.overview ?? null
+  );
   const [sseLive, setSseLive] = useState(false);
   const [tab, setTab] = useState<NavTab>(initial.tab);
   const [selectedGroupId, setSelectedGroupId] = useState<string>(initial.groupId);
@@ -53,7 +74,7 @@ export function App() {
   const [editHub, setEditHub] = useState("");
   const [savingSites, setSavingSites] = useState(false);
 
-  const overviewLoadedRef = useRef(false);
+  const overviewLoadedRef = useRef(Boolean(INITIAL_BOOT?.overview));
 
   const loadOverview = useCallback(async () => {
     try {
@@ -67,18 +88,20 @@ export function App() {
 
   useEffect(() => {
     let active = true;
-    api.authStatus().then((st) => {
-      if (active) setAuth(st);
-    }).catch(() => {});
-    // Speculatively fetch overview in parallel so already-logged-in sessions save a full RTT
-    api.overview().then((ov) => {
-      if (active) {
-        overviewLoadedRef.current = true;
-        setOverview(ov);
-      }
-    }).catch(() => {
-      // Expected 401 before login; ignored until authenticated
-    });
+    if (!INITIAL_BOOT?.auth) {
+      api.authStatus().then((st) => {
+        if (active) setAuth(st);
+      }).catch(() => {});
+      // Speculatively fetch overview in parallel when not hydrated via server bootstrap
+      api.overview().then((ov) => {
+        if (active) {
+          overviewLoadedRef.current = true;
+          setOverview(ov);
+        }
+      }).catch(() => {
+        // Expected 401 before login; ignored until authenticated
+      });
+    }
     const onHash = () => {
       const parsed = parseHash();
       setTab(parsed.tab);

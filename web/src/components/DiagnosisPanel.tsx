@@ -12,6 +12,7 @@ import { cn } from "@/lib/utils";
 
 interface Props {
   group: SignalGroupLiveView;
+  highRttMs?: number;
   cleanView: boolean;
   onToggleCleanView: (on: boolean) => void;
   onRestartLeg: (leg: LegLiveView) => void;
@@ -27,7 +28,7 @@ const PRESETS = [
   { label: "7天", sec: 7 * 86400 },
 ];
 
-export function DiagnosisPanel({ group, cleanView, onToggleCleanView, onRestartLeg }: Props) {
+export function DiagnosisPanel({ group, highRttMs, cleanView, onToggleCleanView, onRestartLeg }: Props) {
   const [rangeSec, setRangeSec] = useState(5 * 60);
   const [customFrom, setCustomFrom] = useState("");
   const [customTo, setCustomTo] = useState("");
@@ -214,6 +215,7 @@ export function DiagnosisPanel({ group, cleanView, onToggleCleanView, onRestartL
       <SignalHealthPanel
         group={data?.live_group ?? group}
         legStats={legWindowStats}
+        highRttMs={data?.high_rtt_ms ?? highRttMs}
         onRestartLeg={cleanView ? undefined : onRestartLeg}
       />
 

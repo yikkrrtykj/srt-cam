@@ -158,6 +158,7 @@ export interface OverviewResponse {
   sites: { venue: string; hub: string };
   node_id: string;
   demo_mode: boolean;
+  high_rtt_ms?: number;
   updated_at: number;
   nodes: NodeLiveStatus[];
   groups: SignalGroupLiveView[];
@@ -191,6 +192,7 @@ export interface GroupTimelineResponse {
   event_name: string;
   from_ts: number;
   to_ts: number;
+  high_rtt_ms?: number;
   group: SignalGroupConfig;
   direction_label: string;
   live_group: SignalGroupLiveView;
