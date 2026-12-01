@@ -437,7 +437,7 @@ func (s *Server) Handler() http.Handler {
 		mux.Handle("/", s.spaHandler(s.staticFS))
 	}
 
-	return securityHeaders(mux)
+	return securityHeaders(gzipMiddleware(mux))
 }
 
 func (s *Server) withAuth(next func(http.ResponseWriter, *http.Request, string)) http.HandlerFunc {
@@ -1557,10 +1557,20 @@ func (s *Server) spaHandler(assets fs.FS) http.Handler {
 	fileServer := http.FileServer(http.FS(sub))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		clean := strings.TrimPrefix(path.Clean(r.URL.Path), "/")
+		if clean == "favicon.ico" {
+			w.Header().Set("Cache-Control", "public, max-age=86400")
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
 		if clean == "" {
 			clean = "index.html"
 		}
 		if _, err := fs.Stat(sub, clean); err == nil {
+			if strings.HasPrefix(clean, "assets/") {
+				w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+			} else if clean == "index.html" {
+				w.Header().Set("Cache-Control", "no-cache")
+			}
 			fileServer.ServeHTTP(w, r)
 			return
 		}
@@ -1571,6 +1581,7 @@ func (s *Server) spaHandler(assets fs.FS) http.Handler {
 			return
 		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-cache")
 		_, _ = w.Write(indexBytes)
 	})
 }

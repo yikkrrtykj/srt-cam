@@ -2,11 +2,15 @@ package web
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+	"testing/fstest"
 
 	"github.com/yikkrrtykj/srt-cam/internal/auth"
 	"github.com/yikkrrtykj/srt-cam/internal/cluster"
@@ -378,6 +382,94 @@ func TestAPIAuthOverviewRestartAndEventSheet(t *testing.T) {
 	}
 	if len(powerOps) != 2 || powerOps[0] != "stop:srt-cam1" || powerOps[1] != "start:srt-cam1" {
 		t.Fatalf("unexpected powerOps: %+v", powerOps)
+	}
+}
+
+func TestGzipAndStaticCaching(t *testing.T) {
+	cfg := config.DefaultNodeConfig()
+	cfg.NodeID = "vps-1"
+	st, err := storage.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	evStore, err := config.NewEventStore("", cfg.NodeID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	authMgr := auth.NewManager(cfg.Auth, "")
+	clusterMgr := cluster.NewManager(cfg)
+
+	assets := fstest.MapFS{
+		"dist/index.html":        &fstest.MapFile{Data: []byte("<html><body>SRT-CAM</body></html>")},
+		"dist/assets/app-123.js": &fstest.MapFile{Data: []byte(strings.Repeat("console.log('hello');", 200))},
+	}
+	srv := NewServer(cfg, evStore, st, authMgr, clusterMgr, nil, nil, assets)
+	handler := srv.Handler()
+
+	// 1. JSON API compressed with gzip
+	reqAPI := httptest.NewRequest(http.MethodGet, "/api/v1/auth/status", nil)
+	reqAPI.Header.Set("Accept-Encoding", "gzip")
+	recAPI := httptest.NewRecorder()
+	handler.ServeHTTP(recAPI, reqAPI)
+	if recAPI.Code != http.StatusOK || recAPI.Header().Get("Content-Encoding") != "gzip" {
+		t.Fatalf("auth/status gzip failed: code=%d enc=%q", recAPI.Code, recAPI.Header().Get("Content-Encoding"))
+	}
+	gr, err := gzip.NewReader(recAPI.Body)
+	if err != nil {
+		t.Fatalf("gzip reader: %v", err)
+	}
+	plain, err := io.ReadAll(gr)
+	_ = gr.Close()
+	if err != nil || !strings.Contains(string(plain), `"node_id":"vps-1"`) {
+		t.Fatalf("unexpected gunzipped API body: %q err=%v", string(plain), err)
+	}
+
+	// 2. Hashed /assets/* file gets immutable cache + gzip
+	reqJS := httptest.NewRequest(http.MethodGet, "/assets/app-123.js", nil)
+	reqJS.Header.Set("Accept-Encoding", "gzip")
+	recJS := httptest.NewRecorder()
+	handler.ServeHTTP(recJS, reqJS)
+	if recJS.Code != http.StatusOK || recJS.Header().Get("Content-Encoding") != "gzip" {
+		t.Fatalf("assets gzip failed: code=%d enc=%q", recJS.Code, recJS.Header().Get("Content-Encoding"))
+	}
+	if cc := recJS.Header().Get("Cache-Control"); !strings.Contains(cc, "immutable") {
+		t.Fatalf("assets Cache-Control = %q, want immutable", cc)
+	}
+
+	// 3. /favicon.ico returns 204 without gzip body
+	reqFav := httptest.NewRequest(http.MethodGet, "/favicon.ico", nil)
+	reqFav.Header.Set("Accept-Encoding", "gzip")
+	recFav := httptest.NewRecorder()
+	handler.ServeHTTP(recFav, reqFav)
+	if recFav.Code != http.StatusNoContent || recFav.Header().Get("Content-Encoding") != "" || recFav.Body.Len() != 0 {
+		t.Fatalf("favicon = code=%d enc=%q len=%d, want 204 empty", recFav.Code, recFav.Header().Get("Content-Encoding"), recFav.Body.Len())
+	}
+
+	// 4. Thumbnail endpoint bypasses gzip cleanly
+	srv.SetThumbnailFunc(func(channelID string) ([]byte, string, bool) {
+		return []byte{0xff, 0xd8, 0xff, 0xe0}, "image/jpeg", true
+	})
+	reqThumb := httptest.NewRequest(http.MethodGet, "/api/v1/channels/vps-1/srt-cam1/thumbnail", nil)
+	reqThumb.Header.Set("Accept-Encoding", "gzip")
+	recThumb := httptest.NewRecorder()
+	handler.ServeHTTP(recThumb, reqThumb)
+	if recThumb.Code != http.StatusOK || recThumb.Header().Get("Content-Encoding") != "" {
+		t.Fatalf("thumbnail should bypass gzip: code=%d enc=%q", recThumb.Code, recThumb.Header().Get("Content-Encoding"))
+	}
+
+	// 5. SSE endpoint bypasses gzip, supports http.Flusher, and immediately sends initial overview
+	sseCtx, sseCancel := context.WithCancel(context.Background())
+	sseCancel()
+	reqSSE := httptest.NewRequest(http.MethodGet, "/api/v1/stream", nil).WithContext(sseCtx)
+	reqSSE.Header.Set("Accept-Encoding", "gzip")
+	recSSE := httptest.NewRecorder()
+	handler.ServeHTTP(recSSE, reqSSE)
+	if recSSE.Code != http.StatusOK || recSSE.Header().Get("Content-Encoding") != "" ||
+		!strings.HasPrefix(recSSE.Header().Get("Content-Type"), "text/event-stream") ||
+		!strings.Contains(recSSE.Body.String(), "event: overview") {
+		t.Fatalf("SSE stream failed: code=%d enc=%q ct=%q body=%q",
+			recSSE.Code, recSSE.Header().Get("Content-Encoding"), recSSE.Header().Get("Content-Type"), recSSE.Body.String())
 	}
 }
 

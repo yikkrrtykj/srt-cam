@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { LogOut, Pencil, Radio } from "lucide-react";
 import { Toaster, toast } from "sonner";
 import type { AuthStatus, OverviewResponse } from "@/types";
@@ -53,9 +53,12 @@ export function App() {
   const [editHub, setEditHub] = useState("");
   const [savingSites, setSavingSites] = useState(false);
 
+  const overviewLoadedRef = useRef(false);
+
   const loadOverview = useCallback(async () => {
     try {
       const ov = await api.overview();
+      overviewLoadedRef.current = true;
       setOverview(ov);
     } catch {
       // handled via SSE/auth
@@ -63,7 +66,19 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    api.authStatus().then(setAuth).catch(() => {});
+    let active = true;
+    api.authStatus().then((st) => {
+      if (active) setAuth(st);
+    }).catch(() => {});
+    // Speculatively fetch overview in parallel so already-logged-in sessions save a full RTT
+    api.overview().then((ov) => {
+      if (active) {
+        overviewLoadedRef.current = true;
+        setOverview(ov);
+      }
+    }).catch(() => {
+      // Expected 401 before login; ignored until authenticated
+    });
     const onHash = () => {
       const parsed = parseHash();
       setTab(parsed.tab);
@@ -71,7 +86,10 @@ export function App() {
       if (parsed.openDiagnosis) setMonitorSubTab("diagnosis");
     };
     window.addEventListener("hashchange", onHash);
-    return () => window.removeEventListener("hashchange", onHash);
+    return () => {
+      active = false;
+      window.removeEventListener("hashchange", onHash);
+    };
   }, []);
 
   useEffect(() => {
@@ -109,12 +127,15 @@ export function App() {
 
   useEffect(() => {
     if (!auth?.authenticated) return;
-    void loadOverview();
+    if (!overviewLoadedRef.current) {
+      void loadOverview();
+    }
 
     const es = new EventSource("/api/v1/stream", { withCredentials: true });
     es.addEventListener("overview", (ev) => {
       try {
         const parsed = JSON.parse((ev as MessageEvent).data) as OverviewResponse;
+        overviewLoadedRef.current = true;
         setOverview(parsed);
         setSseLive(true);
       } catch {
@@ -170,6 +191,7 @@ export function App() {
 
   async function handleLogout() {
     await api.logout();
+    overviewLoadedRef.current = false;
     setOverview(null);
     setAuth((prev) => (prev ? { ...prev, authenticated: false, username: "" } : prev));
   }

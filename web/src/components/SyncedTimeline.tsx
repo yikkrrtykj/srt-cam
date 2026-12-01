@@ -308,8 +308,8 @@ export const SyncedTimeline = forwardRef<SyncedTimelineHandle, Props>(function S
           name: `${legLabel(primaryLeg)} 帧率 fps`,
           type: "line",
           showSymbol: false,
-          itemStyle: { color: "#38BDF8" },
-          lineStyle: { width: 1.5, type: "dashed", color: "#38BDF8" },
+          itemStyle: { color: "#F1F3F6" },
+          lineStyle: { width: 1.5, type: "dashed", color: "#F1F3F6" },
           data: toTimeSeries(primaryLeg.samples, gapThresholdSec, fpsSeriesPoint),
         });
       }
@@ -331,8 +331,8 @@ export const SyncedTimeline = forwardRef<SyncedTimelineHandle, Props>(function S
           name: `${legLabel(backupLeg)} 帧率 fps`,
           type: "line",
           showSymbol: false,
-          itemStyle: { color: "#22C55E" },
-          lineStyle: { width: 1.4, type: "dashed", color: "#22C55E" },
+          itemStyle: { color: "#F59E0B" },
+          lineStyle: { width: 1.4, type: "dashed", color: "#F59E0B" },
           data: toTimeSeries(backupLeg.samples, gapThresholdSec, fpsSeriesPoint),
         });
       }
@@ -352,8 +352,8 @@ export const SyncedTimeline = forwardRef<SyncedTimelineHandle, Props>(function S
           min: fpsBounds.min,
           max: fpsBounds.max,
           splitLine: { lineStyle: { color: splitLineColor } },
-          axisLabel: { fontSize: 10.5, color: "#38BDF8" },
-          nameTextStyle: { color: "#38BDF8" },
+          axisLabel: { fontSize: 10.5, color: "#E6E9EF" },
+          nameTextStyle: { color: "#E6E9EF" },
         },
         {
           type: "value",
