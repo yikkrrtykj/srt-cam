@@ -40,8 +40,8 @@ const COLOR_WHITE = "#E6E9EF";
 const COLOR_CYAN = "#38BDF8";
 const COLOR_TEAL = "#2DD4BF";
 const COLOR_AMBER = "#F59E0B";
-const COLOR_SLATE = "#64748B";
 const COLOR_CRIMSON = "#EF4444";
+const REALTIME_SYNC_GROUP = "srt-cam-realtime-sync";
 
 function srcStatusText(leg: LegLiveView): { label: string; cls: string } {
   if (!leg.node_online) return { label: "服务器离线", cls: "text-[#F87171]" };
@@ -68,7 +68,7 @@ function dstStatusText(leg: LegLiveView): { label: string; cls: string } {
 function toSeries<T extends { ts: number }>(
   items: T[],
   gapThresholdSec: number,
-  pick: (item: T, dtSec: number) => number
+  pick: (item: T, dtSec: number) => number | null
 ): Array<[number, number | null]> {
   const out: Array<[number, number | null]> = [];
   for (let i = 0; i < items.length; i++) {
@@ -80,6 +80,40 @@ function toSeries<T extends { ts: number }>(
     out.push([cur.ts * 1000, pick(cur, dtSec)]);
   }
   return out;
+}
+
+function fpsSeriesPoint(s: ChannelSample): number | null {
+  const fps = s.video_fps ?? 0;
+  if (fps > 0) return Number(fps.toFixed(2));
+  if (s.src_connected && s.src_mbps >= 0.1) return null;
+  return 0;
+}
+
+function calcFpsAxisBounds(samples: ChannelSample[]): { min: number; max: number } {
+  let minV = Infinity;
+  let maxV = 0;
+  let hasZero = false;
+  for (const s of samples) {
+    const v = fpsSeriesPoint(s);
+    if (v === null) continue;
+    if (v === 0) {
+      hasZero = true;
+      continue;
+    }
+    if (v < minV) minV = v;
+    if (v > maxV) maxV = v;
+  }
+  if (!Number.isFinite(minV) || maxV <= 0) {
+    return { min: 0, max: 60 };
+  }
+  if (hasZero || maxV - minV >= 12) {
+    return { min: 0, max: Math.ceil((maxV + 4) / 5) * 5 };
+  }
+  const pad = maxV - minV < 3 ? 3 : 4;
+  return {
+    min: Math.max(0, Math.floor(minV - pad)),
+    max: Math.ceil(maxV + pad),
+  };
 }
 
 function legRetransMbps(mbps: number, pkts: number, retrans: number, dtSec: number): number {
@@ -123,11 +157,14 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
 
   const [showRate, setShowRate] = useState(true);
   const [showRetrans, setShowRetrans] = useState(true);
-  const [showLinkBw, setShowLinkBw] = useState(false);
   const [showDropped, setShowDropped] = useState(true);
+
+  const [showFps, setShowFps] = useState(true);
+  const [showFpsRate, setShowFpsRate] = useState(true);
 
   const leftChartRef = useRef<HTMLDivElement>(null);
   const rightChartRef = useRef<HTMLDivElement>(null);
+  const fpsChartRef = useRef<HTMLDivElement>(null);
 
   const safeIdx = legIdx < group.legs.length ? legIdx : 0;
   const activeLeg = group.legs[safeIdx];
@@ -165,10 +202,16 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
   useEffect(() => {
     const leftEl = leftChartRef.current;
     const rightEl = rightChartRef.current;
+    const fpsEl = !isPass && layout === "wide" ? fpsChartRef.current : null;
     if (!leftEl || !rightEl || !timeline || !activeLegHistory) return;
 
     const cLeft = echarts.init(leftEl);
     const cRight = echarts.init(rightEl);
+    const cFps = fpsEl ? echarts.init(fpsEl) : null;
+    cLeft.group = REALTIME_SYNC_GROUP;
+    cRight.group = REALTIME_SYNC_GROUP;
+    if (cFps) cFps.group = REALTIME_SYNC_GROUP;
+    echarts.connect(REALTIME_SYNC_GROUP);
 
     const splitColor = "rgba(255,255,255,0.045)";
     const axisColor = "#232730";
@@ -309,16 +352,6 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
         data: toSeries(samples, gapThresholdSec, (s, dt) => calcRetransMbps(s, isPass, dt)),
       });
     }
-    if (!isPass && showLinkBw) {
-      rightSeries.push({
-        name: "预估链路带宽 (Mb/s)",
-        type: "line",
-        showSymbol: false,
-        itemStyle: { color: COLOR_SLATE },
-        lineStyle: { width: 1.3, type: "dashed", color: COLOR_SLATE },
-        data: toSeries(samples, gapThresholdSec, (s) => Number((s.src_link_bw_mbps ?? 0).toFixed(1))),
-      });
-    }
     if (showDropped) {
       rightSeries.push({
         name: "未恢复弃包 (包)",
@@ -356,16 +389,68 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
       series: rightSeries,
     });
 
+    if (cFps) {
+      const fpsSeries: echarts.SeriesOption[] = [];
+      if (showFps) {
+        fpsSeries.push({
+          name: "实时帧率 (fps)",
+          type: "line",
+          showSymbol: false,
+          itemStyle: { color: COLOR_CYAN },
+          lineStyle: { width: 1.8, color: COLOR_CYAN },
+          areaStyle: { color: "rgba(56, 189, 248, 0.08)" },
+          data: toSeries(samples, gapThresholdSec, (s) => fpsSeriesPoint(s)),
+        });
+      }
+      if (showFpsRate) {
+        fpsSeries.push({
+          name: "实时码率 (Mb/s)",
+          type: "line",
+          yAxisIndex: 1,
+          showSymbol: false,
+          itemStyle: { color: COLOR_TEAL },
+          lineStyle: { width: 1.4, type: "dashed", color: COLOR_TEAL },
+          data: toSeries(samples, gapThresholdSec, (s) => Number(s.src_mbps.toFixed(2))),
+        });
+      }
+      const fpsBounds = calcFpsAxisBounds(samples);
+      cFps.setOption({
+        animation: false,
+        tooltip: tooltipStyle,
+        grid: { left: 38, right: 34, top: 12, bottom: 20 },
+        xAxis,
+        yAxis: [
+          {
+            type: "value",
+            min: fpsBounds.min,
+            max: fpsBounds.max,
+            splitLine: { lineStyle: { color: splitColor } },
+            axisLabel: { color: labelColor, fontSize: 10 },
+          },
+          {
+            type: "value",
+            min: 0,
+            splitLine: { show: false },
+            axisLabel: { color: labelColor, fontSize: 10 },
+          },
+        ],
+        series: fpsSeries,
+      });
+    }
+
     const ro = new ResizeObserver(() => {
       cLeft.resize();
       cRight.resize();
+      cFps?.resize();
     });
     ro.observe(leftEl);
     ro.observe(rightEl);
+    if (fpsEl) ro.observe(fpsEl);
     return () => {
       ro.disconnect();
       cLeft.dispose();
       cRight.dispose();
+      cFps?.dispose();
     };
   }, [
     timeline,
@@ -379,8 +464,9 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
     showRecvBuf,
     showRate,
     showRetrans,
-    showLinkBw,
     showDropped,
+    showFps,
+    showFpsRate,
   ]);
 
   if (!activeLeg) return null;
@@ -427,9 +513,6 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
 
   const srcFlowing = activeLeg.node_online && s.src_mbps >= 0.1;
   const dstFlowing = activeLeg.node_online && s.dst_mbps >= 0.1;
-  const linkBwMbps = s.src_link_bw_mbps ?? 0;
-  const maxBwMbps = s.src_max_bw_mbps ?? 0;
-  const dstLinkBwMbps = s.dst_link_bw_mbps ?? 0;
 
   const hasTSBPD = !isPass && s.src_tsbpd_ms > 0;
   const marginPct = hasTSBPD ? Math.round(((s.src_rtt_ms * 4) / s.src_tsbpd_ms) * 100) : 0;
@@ -711,13 +794,26 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
               <div className="flex flex-wrap items-center gap-1">
                 {legendBtn(showRate, COLOR_TEAL, "实时码率", () => setShowRate((v) => !v))}
                 {legendBtn(showRetrans, COLOR_AMBER, "重传带宽", () => setShowRetrans((v) => !v))}
-                {!isPass && legendBtn(showLinkBw, COLOR_SLATE, "预估链路带宽", () => setShowLinkBw((v) => !v))}
                 {legendBtn(showDropped, COLOR_CRIMSON, "未恢复弃包", () => setShowDropped((v) => !v))}
               </div>
             </div>
             <div ref={rightChartRef} className="w-full h-[210px]" />
           </div>
         </div>
+
+        {/* Full-width FPS & Bitrate Correlation Chart (Mode A) */}
+        {!isPass && (
+          <div className="border-t border-[#1E222B] p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+              <span className="text-[12px] font-medium text-[#D7DCE4]">帧率与码率 · fps / Mb/s</span>
+              <div className="flex flex-wrap items-center gap-1">
+                {legendBtn(showFps, COLOR_CYAN, "实时帧率", () => setShowFps((v) => !v))}
+                {legendBtn(showFpsRate, COLOR_TEAL, "实时码率", () => setShowFpsRate((v) => !v))}
+              </div>
+            </div>
+            <div ref={fpsChartRef} className="w-full h-[168px]" />
+          </div>
+        )}
       </div>
 
       {/* Full Dual-Column Source & Destination Telemetry Tables (Borderless Hairline Style) */}
@@ -744,12 +840,6 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
             </StatRow>
             {!isPass && (
               <>
-                <StatRow label="链路带宽 / 上限">
-                  <span className="tabular text-[#E6E9EF]">
-                    {linkBwMbps > 0 ? `${linkBwMbps.toFixed(1)} Mb/s` : "-"}
-                    {maxBwMbps > 0 && <span className="ml-1 text-[#757E8F]">/ {maxBwMbps.toFixed(0)}</span>}
-                  </span>
-                </StatRow>
                 <StatRow label="入站时延 RTT">
                   <span className="tabular text-[#E6E9EF]">
                     {s.src_rtt_ms > 0 ? `${s.src_rtt_ms.toFixed(0)} ms` : "-"}
@@ -836,11 +926,6 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
             </StatRow>
             {!isPass ? (
               <>
-                <StatRow label="出站预估带宽">
-                  <span className="tabular text-[#E6E9EF]">
-                    {dstLinkBwMbps > 0 ? `${dstLinkBwMbps.toFixed(1)} Mb/s` : "-"}
-                  </span>
-                </StatRow>
                 <StatRow label="出站时延 RTT">
                   <span className="tabular text-[#E6E9EF]">
                     {s.dst_rtt_ms > 0 ? `${s.dst_rtt_ms.toFixed(0)} ms` : "-"}

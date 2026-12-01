@@ -62,8 +62,8 @@ func NewManager(cfg config.AuthConfig, clusterToken string) *Manager {
 
 // HashPassword produces a bcrypt hash for storing in config.json.
 func HashPassword(plain string) (string, error) {
-	if len(plain) < 6 {
-		return "", errors.New("password must be at least 6 characters")
+	if len(plain) < 8 {
+		return "", errors.New("password must be at least 8 characters")
 	}
 	b, err := bcrypt.GenerateFromPassword([]byte(plain), bcrypt.DefaultCost)
 	if err != nil {

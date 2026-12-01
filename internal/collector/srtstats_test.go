@@ -2,6 +2,7 @@ package collector
 
 import (
 	"encoding/binary"
+	"strconv"
 	"testing"
 	"time"
 )
@@ -116,5 +117,41 @@ Udp: 123456 2 7 987654 19 3 0
 	inErr, rcvErr, sndErr := ParseUDPSNMP(sample)
 	if inErr != 7 || rcvErr != 19 || sndErr != 3 {
 		t.Fatalf("ParseUDPSNMP = (%d,%d,%d), want (7,19,3)", inErr, rcvErr, sndErr)
+	}
+}
+
+func TestParseSRTLogsAveragesBurstyIntervals(t *testing.T) {
+	// Simulate an ~8.8 Mb/s SRT stream with -stats:250 (~330,000 B per report) where
+	// WAN/I-frame bursts make individual 250-packet intervals report 15-21 Mb/s.
+	// 10 intervals totaling 3,300,000 bytes over exactly 3.00 seconds = 8.80 Mb/s.
+	base := time.Date(2026, 11, 28, 17, 16, 50, 0, time.UTC)
+	offsetsMS := []int{0, 140, 620, 770, 1210, 1360, 1820, 1970, 2410, 2870, 3000}
+	mbitRates := []float64{8.5, 18.8, 5.5, 17.6, 6.0, 17.6, 5.7, 17.6, 6.0, 5.7, 20.3}
+	var logs string
+	for i, off := range offsetsMS {
+		ts := base.Add(time.Duration(off) * time.Millisecond).Format(time.RFC3339Nano)
+		logs += ts + ` {"sid":101,"link":{"rtt":190},"recv":{"packets":250,"bytes":330000,"msBuf":989,"msTsbPdDelay":1000,"mbitRate":` +
+			strconv.FormatFloat(mbitRates[i], 'f', 1, 64) + `},"send":{"packets":0}}` + "\n"
+	}
+
+	got := ParseSRTLogs(logs, base.Add(4*time.Second), 30*time.Second)
+	// Exact byte-averaged rate = 10 * 330,000 * 8 / 3.0 / 1e6 = 8.80 Mb/s (NOT 20.3 Mb/s!)
+	if got.SrcMbps < 8.7 || got.SrcMbps > 8.9 {
+		t.Fatalf("SrcMbps = %.3f, want ~8.80 (must not spike to last line 20.3)", got.SrcMbps)
+	}
+}
+
+func TestParseSRTLogsBitrateResetsOnSIDChange(t *testing.T) {
+	base := time.Date(2026, 11, 28, 17, 17, 0, 0, time.UTC)
+	logs := "" +
+		base.Format(time.RFC3339Nano) + ` {"sid":101,"link":{"rtt":190},"recv":{"packets":250,"bytes":330000,"mbitRate":8.5},"send":{"packets":0}}` + "\n" +
+		// 10s later, new session SID 202 starts with 3 reports spanning 1.0s (2 * 500,000 B / 1.0s = 8.0 Mb/s)
+		base.Add(10*time.Second).Format(time.RFC3339Nano) + ` {"sid":202,"link":{"rtt":190},"recv":{"packets":250,"bytes":500000,"mbitRate":12.0},"send":{"packets":0}}` + "\n" +
+		base.Add(10500*time.Millisecond).Format(time.RFC3339Nano) + ` {"sid":202,"link":{"rtt":190},"recv":{"packets":250,"bytes":500000,"mbitRate":8.0},"send":{"packets":0}}` + "\n" +
+		base.Add(11*time.Second).Format(time.RFC3339Nano) + ` {"sid":202,"link":{"rtt":190},"recv":{"packets":250,"bytes":500000,"mbitRate":8.0},"send":{"packets":0}}` + "\n"
+
+	got := ParseSRTLogs(logs, base.Add(12*time.Second), 30*time.Second)
+	if got.SrcMbps < 7.9 || got.SrcMbps > 8.1 {
+		t.Fatalf("SrcMbps after SID change = %.3f, want ~8.00", got.SrcMbps)
 	}
 }

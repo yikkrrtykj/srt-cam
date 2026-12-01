@@ -166,6 +166,8 @@ func ParseSRTLogsWithCursors(
 	hasSrcConnCursor := !cur.SrcConnTS.IsZero()
 	hasDstConnCursor := !cur.DstConnTS.IsZero()
 	var initSrcConns, initDstConns int64
+	var srcPoints, dstPoints []statsPoint
+	var lastSrcSID, lastDstSID int64
 
 	for _, rawLine := range strings.Split(logText, "\n") {
 		line := strings.TrimSpace(rawLine)
@@ -191,6 +193,15 @@ func ParseSRTLogsWithCursors(
 				}
 				switch {
 				case s.Recv.Packets > s.Send.Packets:
+					if s.SID != 0 && lastSrcSID != 0 && s.SID != lastSrcSID {
+						srcPoints = srcPoints[:0]
+					}
+					if s.SID != 0 {
+						lastSrcSID = s.SID
+					}
+					if !ts.IsZero() {
+						srcPoints = append(srcPoints, statsPoint{ts: ts, bytes: s.Recv.Bytes})
+					}
 					res.HasNativeStats = true
 					res.SrcMbps = s.Recv.MbitRate
 					res.SrcRTTMs = s.Link.RTT
@@ -219,6 +230,15 @@ func ParseSRTLogsWithCursors(
 						res.SrcBytes = s.Recv.Bytes
 					}
 				case s.Send.Packets > s.Recv.Packets:
+					if s.SID != 0 && lastDstSID != 0 && s.SID != lastDstSID {
+						dstPoints = dstPoints[:0]
+					}
+					if s.SID != 0 {
+						lastDstSID = s.SID
+					}
+					if !ts.IsZero() {
+						dstPoints = append(dstPoints, statsPoint{ts: ts, bytes: s.Send.Bytes})
+					}
 					res.HasNativeStats = true
 					res.DstMbps = s.Send.MbitRate
 					res.DstRTTMs = s.Link.RTT
@@ -270,6 +290,8 @@ func ParseSRTLogsWithCursors(
 			res.SrcMbps = 0
 			res.SrcRTTMs = 0
 			res.SrcBufMs = 0
+			srcPoints = srcPoints[:0]
+			lastSrcSID = 0
 		} else if strings.Contains(lower, "accepted srt target connection") || strings.Contains(lower, "srt target connected") {
 			res.DstConnected = true
 			if !ts.IsZero() {
@@ -291,6 +313,8 @@ func ParseSRTLogsWithCursors(
 			res.DstMbps = 0
 			res.DstRTTMs = 0
 			res.DstBufMs = 0
+			dstPoints = dstPoints[:0]
+			lastDstSID = 0
 		}
 
 		// Only apply text-fallback drop hint when line is newer than cursor
@@ -311,6 +335,19 @@ func ParseSRTLogsWithCursors(
 	}
 	if !hasDstConnCursor && initDstConns > 1 {
 		res.DstReconnects = initDstConns - 1
+	}
+
+	// Compute time-weighted byte-averaged bitrate over the trailing ~3s window so
+	// packet-count-triggered (-stats:250) microbursts never inflate displayed bitrate.
+	if res.SrcConnected {
+		if avgMbps, ok := computeWindowMbps(srcPoints, 3*time.Second, 12*time.Second); ok {
+			res.SrcMbps = avgMbps
+		}
+	}
+	if res.DstConnected {
+		if avgMbps, ok := computeWindowMbps(dstPoints, 3*time.Second, 12*time.Second); ok {
+			res.DstMbps = avgMbps
+		}
 	}
 
 	// If native stats were emitted earlier but have gone silent beyond staleAfter,
@@ -363,4 +400,48 @@ func classifyIPMedium(ipStr string, hasLO, hasWAN *bool) {
 	} else {
 		*hasWAN = true
 	}
+}
+
+type statsPoint struct {
+	ts    time.Time
+	bytes int64
+}
+
+// computeWindowMbps computes time-weighted bitrate (Mb/s) across contiguous SRT stats lines
+// spanning at least targetWindow. Because each report's bytes field covers traffic received
+// since the prior report, summing bytes[anchor+1..n-1] over (ts[n-1] - ts[anchor]) yields
+// the true average bitrate immune to packet-count (-stats:250) microburst spikes.
+func computeWindowMbps(pts []statsPoint, targetWindow, maxGap time.Duration) (float64, bool) {
+	n := len(pts)
+	if n < 2 {
+		return 0, false
+	}
+	endTS := pts[n-1].ts
+	if endTS.IsZero() {
+		return 0, false
+	}
+	var sumBytes int64
+	anchor := -1
+	for i := n - 1; i >= 1; i-- {
+		if pts[i].bytes <= 0 || pts[i-1].ts.IsZero() {
+			break
+		}
+		gap := pts[i].ts.Sub(pts[i-1].ts)
+		if gap < 0 || gap > maxGap {
+			break
+		}
+		sumBytes += pts[i].bytes
+		anchor = i - 1
+		if endTS.Sub(pts[anchor].ts) >= targetWindow {
+			break
+		}
+	}
+	if anchor < 0 || sumBytes <= 0 {
+		return 0, false
+	}
+	elapsed := endTS.Sub(pts[anchor].ts)
+	if elapsed < 500*time.Millisecond {
+		return 0, false
+	}
+	return float64(sumBytes) * 8.0 / elapsed.Seconds() / 1e6, true
 }

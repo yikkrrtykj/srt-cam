@@ -41,7 +41,7 @@ docker build -f deploy/Dockerfile.camd -t srt-camd:v2 .
 bash scripts/init-v2-node.sh --node-id vps-1 --port 8080 --up
 ```
 
-执行脚本时按提示设置登录密码，完成后访问 `http://<服务器IP>:8080` 登录（默认用户名 `admin`）。
+执行脚本时按提示设置登录密码（至少 8 位），完成后访问 `http://<服务器IP>:8080` 登录（默认用户名 `admin`）。
 
 ### 3. 更新控制台（不中断转发通道）
 

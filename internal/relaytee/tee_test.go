@@ -132,3 +132,74 @@ func TestTeeForwardsLosslessAndServesOnDemandTS(t *testing.T) {
 		t.Fatalf("HTTP /ts bytes mismatch")
 	}
 }
+
+func TestTeeHealthReportsLiveVideoFPS(t *testing.T) {
+	egressAddr, err := net.ResolveUDPAddr("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	egressRecv, err := net.ListenUDP("udp", egressAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer egressRecv.Close()
+
+	tee, err := New(Config{
+		ListenAddr: "127.0.0.1:0",
+		EgressAddr: egressRecv.LocalAddr().String(),
+		HTTPAddr:   "127.0.0.1:0",
+		BufBytes:   1 << 20,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := tee.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Drain egress packets in background
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			if _, _, err := egressRecv.ReadFromUDP(buf); err != nil {
+				return
+			}
+		}
+	}()
+
+	sender, err := net.Dial("udp", tee.BoundUDPAddr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sender.Close()
+
+	const (
+		pmtPID   uint16 = 0x1000
+		videoPID uint16 = 0x0100
+		audioPID uint16 = 0x0101
+	)
+	_, _ = sender.Write(append(buildPATPacket(pmtPID), buildPMTPacket(pmtPID, videoPID, audioPID)...))
+
+	// Send 30 frames spaced ~20ms apart (~50 fps, ~600ms total > 500ms min window)
+	ticker := time.NewTicker(20 * time.Millisecond)
+	defer ticker.Stop()
+	for i := 0; i < 32; i++ {
+		<-ticker.C
+		_, _ = sender.Write(buildPESPacket(videoPID, 0xE0, uint64(90000+i*1800)))
+	}
+
+	resp, err := http.Get("http://" + tee.BoundHTTPAddr() + "/healthz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var h HealthSnapshot
+	if err := json.NewDecoder(resp.Body).Decode(&h); err != nil {
+		t.Fatal(err)
+	}
+	if !h.Flowing || h.VideoFPS < 35 || h.VideoFPS > 65 {
+		t.Fatalf("expected live VideoFPS near 50, got %+v", h)
+	}
+}
