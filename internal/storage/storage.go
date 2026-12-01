@@ -95,6 +95,7 @@ CREATE TABLE IF NOT EXISTS channel_samples (
 	path_medium TEXT NOT NULL,
 	has_native_stats INTEGER NOT NULL,
 	encrypted INTEGER NOT NULL,
+	video_fps REAL NOT NULL DEFAULT 0,
 	fault_code TEXT NOT NULL,
 	fault_layer TEXT NOT NULL,
 	fault_summary TEXT NOT NULL
@@ -172,6 +173,7 @@ CREATE INDEX IF NOT EXISTS idx_audit_logs_ts
 		`ALTER TABLE channel_samples ADD COLUMN dst_buf_ms REAL NOT NULL DEFAULT 0`,
 		`ALTER TABLE channel_samples ADD COLUMN dst_max_bw_mbps REAL NOT NULL DEFAULT 0`,
 		`ALTER TABLE channel_samples ADD COLUMN dst_reconnects INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE channel_samples ADD COLUMN video_fps REAL NOT NULL DEFAULT 0`,
 	} {
 		_, _ = s.db.Exec(stmt)
 	}
@@ -214,12 +216,12 @@ INSERT INTO channel_samples (
 	ts, node_id, channel_id, mode, process_state, restart_count, uptime_sec,
 	src_connected, src_mbps, src_rtt_ms, src_packets, src_lost, src_retrans, src_dropped, src_belated, src_bytes, src_buf_ms, src_tsbpd_ms, src_link_bw_mbps, src_max_bw_mbps, src_reconnects, src_peer_ip,
 	dst_connected, dst_mbps, dst_rtt_ms, dst_packets, dst_lost, dst_retrans, dst_dropped, dst_nak_count, dst_bytes, dst_buf_ms, dst_link_bw_mbps, dst_max_bw_mbps, dst_reconnects, dst_peer_ip,
-	path_medium, has_native_stats, encrypted, fault_code, fault_layer, fault_summary
+	path_medium, has_native_stats, encrypted, video_fps, fault_code, fault_layer, fault_summary
 ) VALUES (
 	?, ?, ?, ?, ?, ?, ?,
 	?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
 	?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-	?, ?, ?, ?, ?, ?
+	?, ?, ?, ?, ?, ?, ?
 )`)
 		if err != nil {
 			return err
@@ -232,7 +234,7 @@ INSERT INTO channel_samples (
 				c.ProcessState, c.RestartCount, c.UptimeSec,
 				boolToInt(c.SrcConnected), c.SrcMbps, c.SrcRTTMs, c.SrcPackets, c.SrcLost, c.SrcRetrans, c.SrcDropped, c.SrcBelated, c.SrcBytes, c.SrcBufMs, c.SrcTSBPDMs, c.SrcLinkBWMbps, c.SrcMaxBWMbps, c.SrcReconnects, c.SrcPeerIP,
 				boolToInt(c.DstConnected), c.DstMbps, c.DstRTTMs, c.DstPackets, c.DstLost, c.DstRetrans, c.DstDropped, c.DstNAKCount, c.DstBytes, c.DstBufMs, c.DstLinkBWMbps, c.DstMaxBWMbps, c.DstReconnects, c.DstPeerIP,
-				c.PathMedium, boolToInt(c.HasNativeStats), boolToInt(c.Encrypted),
+				c.PathMedium, boolToInt(c.HasNativeStats), boolToInt(c.Encrypted), c.VideoFPS,
 				string(c.FaultCode), c.FaultLayer, c.FaultSummary,
 			)
 			if err != nil {
@@ -269,7 +271,7 @@ func (s *Store) QueryChannelTimeline(ctx context.Context, nodeID, channelID stri
 SELECT ts, node_id, channel_id, mode, process_state, restart_count, uptime_sec,
 	src_connected, src_mbps, src_rtt_ms, src_packets, src_lost, src_retrans, src_dropped, src_belated, src_bytes, src_buf_ms, src_tsbpd_ms, src_link_bw_mbps, src_max_bw_mbps, src_reconnects, src_peer_ip,
 	dst_connected, dst_mbps, dst_rtt_ms, dst_packets, dst_lost, dst_retrans, dst_dropped, dst_nak_count, dst_bytes, dst_buf_ms, dst_link_bw_mbps, dst_max_bw_mbps, dst_reconnects, dst_peer_ip,
-	path_medium, has_native_stats, encrypted, fault_code, fault_layer, fault_summary
+	path_medium, has_native_stats, encrypted, video_fps, fault_code, fault_layer, fault_summary
 FROM channel_samples
 WHERE node_id = ? AND channel_id = ? AND ts >= ? AND ts <= ?
 ORDER BY ts ASC`, nodeID, channelID, fromTS, toTS)
@@ -280,7 +282,7 @@ SELECT
 	node_id, channel_id, MAX(mode), MAX(process_state), MAX(restart_count), MAX(uptime_sec),
 	MIN(src_connected), AVG(src_mbps), MAX(src_rtt_ms), SUM(src_packets), SUM(src_lost), SUM(src_retrans), SUM(src_dropped), SUM(src_belated), SUM(src_bytes), MAX(src_buf_ms), MAX(src_tsbpd_ms), AVG(src_link_bw_mbps), AVG(src_max_bw_mbps), SUM(src_reconnects), MAX(src_peer_ip),
 	MIN(dst_connected), AVG(dst_mbps), MAX(dst_rtt_ms), SUM(dst_packets), SUM(dst_lost), SUM(dst_retrans), SUM(dst_dropped), SUM(dst_nak_count), SUM(dst_bytes), MAX(dst_buf_ms), AVG(dst_link_bw_mbps), AVG(dst_max_bw_mbps), SUM(dst_reconnects), MAX(dst_peer_ip),
-	MAX(path_medium), MAX(has_native_stats), MAX(encrypted),
+	MAX(path_medium), MAX(has_native_stats), MAX(encrypted), COALESCE(AVG(NULLIF(video_fps, 0)), 0),
 	MAX(CASE WHEN fault_code != 'HEALTHY' AND fault_code != 'IDLE_EXPECTED_OFF' THEN fault_code ELSE '' END),
 	MAX(CASE WHEN fault_layer != 'none' THEN fault_layer ELSE '' END),
 	MAX(CASE WHEN fault_code != 'HEALTHY' AND fault_code != 'IDLE_EXPECTED_OFF' THEN fault_summary ELSE '' END)
@@ -303,7 +305,7 @@ ORDER BY bucket_ts ASC`, bucket, bucket, nodeID, channelID, fromTS, toTS)
 			&c.Timestamp, &c.NodeID, &c.ChannelID, &modeStr, &c.ProcessState, &c.RestartCount, &c.UptimeSec,
 			&srcConn, &c.SrcMbps, &c.SrcRTTMs, &c.SrcPackets, &c.SrcLost, &c.SrcRetrans, &c.SrcDropped, &c.SrcBelated, &c.SrcBytes, &c.SrcBufMs, &c.SrcTSBPDMs, &c.SrcLinkBWMbps, &c.SrcMaxBWMbps, &c.SrcReconnects, &c.SrcPeerIP,
 			&dstConn, &c.DstMbps, &c.DstRTTMs, &c.DstPackets, &c.DstLost, &c.DstRetrans, &c.DstDropped, &c.DstNAKCount, &c.DstBytes, &c.DstBufMs, &c.DstLinkBWMbps, &c.DstMaxBWMbps, &c.DstReconnects, &c.DstPeerIP,
-			&c.PathMedium, &hasStats, &enc, &fcStr, &c.FaultLayer, &c.FaultSummary,
+			&c.PathMedium, &hasStats, &enc, &c.VideoFPS, &fcStr, &c.FaultLayer, &c.FaultSummary,
 		)
 		if err != nil {
 			return nil, err

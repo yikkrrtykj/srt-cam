@@ -562,7 +562,7 @@ func (s *Server) handleTimeline(w http.ResponseWriter, r *http.Request, _ string
 	groupID := r.PathValue("groupID")
 	now := time.Now().Unix()
 	toTS := parseInt64Query(r, "to", now)
-	fromTS := parseInt64Query(r, "from", toTS-1800) // default last 30 min
+	fromTS := parseInt64Query(r, "from", toTS-300) // default last 5 min
 	if fromTS >= toTS {
 		fromTS = toTS - 300
 	}
@@ -1282,7 +1282,7 @@ func (s *Server) handlePeerTimeline(w http.ResponseWriter, r *http.Request) {
 	channelID := r.URL.Query().Get("channel_id")
 	now := time.Now().Unix()
 	toTS := parseInt64Query(r, "to", now)
-	fromTS := parseInt64Query(r, "from", toTS-1800)
+	fromTS := parseInt64Query(r, "from", toTS-300)
 
 	chs, err := s.store.QueryChannelTimeline(r.Context(), s.cfg.NodeID, channelID, fromTS, toTS, 900)
 	if err != nil {

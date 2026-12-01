@@ -65,3 +65,12 @@ func TestLoginSessionAndBruteForceLockout(t *testing.T) {
 		t.Fatalf("expected valid cluster token")
 	}
 }
+
+func TestHashPasswordMinLength(t *testing.T) {
+	if _, err := HashPassword("1234567"); err == nil {
+		t.Fatalf("expected 7-character password to be rejected")
+	}
+	if hash, err := HashPassword("12345678"); err != nil || hash == "" {
+		t.Fatalf("expected 8-character password to succeed, got hash=%q err=%v", hash, err)
+	}
+}

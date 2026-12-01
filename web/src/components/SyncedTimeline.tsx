@@ -41,7 +41,7 @@ function legLabel(lt: LegTimeline): string {
 function toTimeSeries<T extends { ts: number }>(
   items: T[],
   gapThresholdSec: number,
-  pick: (item: T) => number
+  pick: (item: T) => number | null
 ): Array<[number, number | null]> {
   const out: Array<[number, number | null]> = [];
   for (let i = 0; i < items.length; i++) {
@@ -52,6 +52,42 @@ function toTimeSeries<T extends { ts: number }>(
     out.push([cur.ts * 1000, pick(cur)]);
   }
   return out;
+}
+
+function fpsSeriesPoint(s: ChannelSample): number | null {
+  const fps = s.video_fps ?? 0;
+  if (fps > 0) return Number(fps.toFixed(2));
+  if (s.src_connected && s.src_mbps >= 0.1) return null;
+  return 0;
+}
+
+function calcFpsAxisBounds(samplesList: ChannelSample[][]): { min: number; max: number } {
+  let minV = Infinity;
+  let maxV = 0;
+  let hasZero = false;
+  for (const samples of samplesList) {
+    for (const s of samples) {
+      const v = fpsSeriesPoint(s);
+      if (v === null) continue;
+      if (v === 0) {
+        hasZero = true;
+        continue;
+      }
+      if (v < minV) minV = v;
+      if (v > maxV) maxV = v;
+    }
+  }
+  if (!Number.isFinite(minV) || maxV <= 0) {
+    return { min: 0, max: 60 };
+  }
+  if (hasZero || maxV - minV >= 12) {
+    return { min: 0, max: Math.ceil((maxV + 4) / 5) * 5 };
+  }
+  const pad = maxV - minV < 3 ? 3 : 4;
+  return {
+    min: Math.max(0, Math.floor(minV - pad)),
+    max: Math.ceil(maxV + pad),
+  };
 }
 
 function nearestSample(samples: ChannelSample[], targetSec: number): ChannelSample | undefined {
@@ -251,48 +287,57 @@ export const SyncedTimeline = forwardRef<SyncedTimelineHandle, Props>(function S
       series: l1Series,
     });
 
-    // Layer 2: Gateway Server Health
+    // Layer 2: Live Video FPS & Bitrate Correlation
     const l2Series: echarts.SeriesOption[] = [];
+    const fpsSampleLists: ChannelSample[][] = [];
     if (primaryLeg) {
-      l2Series.push(
-        {
-          name: `${primaryLeg.leg.node_id} CPU%`,
+      const isPass = primaryLeg.leg.mode === "udp-passthrough";
+      if (!isPass) {
+        fpsSampleLists.push(primaryLeg.samples);
+        l2Series.push({
+          name: `${legLabel(primaryLeg)} 帧率 fps`,
           type: "line",
           showSymbol: false,
-          itemStyle: { color: "#94A3B8" },
-          lineStyle: { width: 1.5, color: "#94A3B8" },
-          data: toTimeSeries(primaryLeg.host, gapThresholdSec, (h) => Number(h.cpu_percent.toFixed(1))),
-        },
-        {
-          name: `${primaryLeg.leg.node_id} 通道重启`,
-          type: "line",
-          step: "end",
-          yAxisIndex: 1,
-          showSymbol: false,
-          itemStyle: { color: "#22C55E" },
-          lineStyle: { width: 1.8, color: "#22C55E" },
-          data: toTimeSeries(primaryLeg.samples, gapThresholdSec, (s) => s.restart_count),
-        },
-        {
-          name: `${primaryLeg.leg.node_id} 系统缓冲丢包`,
-          type: "bar",
-          yAxisIndex: 1,
-          barMaxWidth: 7,
-          itemStyle: { color: "#EF4444" },
-          data: toTimeSeries(primaryLeg.host, gapThresholdSec, (h) => h.udp_rcvbuf_errors),
-        }
-      );
-    }
-    if (backupLeg) {
+          itemStyle: { color: "#38BDF8" },
+          lineStyle: { width: 1.8, color: "#38BDF8" },
+          areaStyle: { color: "rgba(56, 189, 248, 0.08)" },
+          data: toTimeSeries(primaryLeg.samples, gapThresholdSec, fpsSeriesPoint),
+        });
+      }
       l2Series.push({
-        name: `${backupLeg.leg.node_id} CPU%`,
+        name: `${legLabel(primaryLeg)} 推流 Mb/s`,
         type: "line",
+        yAxisIndex: 1,
         showSymbol: false,
-        itemStyle: { color: "#22C55E" },
-        lineStyle: { width: 1.3, type: "dashed", color: "#22C55E" },
-        data: toTimeSeries(backupLeg.host, gapThresholdSec, (h) => Number(h.cpu_percent.toFixed(1))),
+        itemStyle: { color: "#2DD4BF" },
+        lineStyle: { width: 1.5, type: "dashed", color: "#2DD4BF" },
+        data: toTimeSeries(primaryLeg.samples, gapThresholdSec, (s) => Number(s.src_mbps.toFixed(2))),
       });
     }
+    if (backupLeg) {
+      const isPass = backupLeg.leg.mode === "udp-passthrough";
+      if (!isPass) {
+        fpsSampleLists.push(backupLeg.samples);
+        l2Series.push({
+          name: `${legLabel(backupLeg)} 帧率 fps`,
+          type: "line",
+          showSymbol: false,
+          itemStyle: { color: "#22C55E" },
+          lineStyle: { width: 1.5, color: "#22C55E" },
+          data: toTimeSeries(backupLeg.samples, gapThresholdSec, fpsSeriesPoint),
+        });
+      }
+      l2Series.push({
+        name: `${legLabel(backupLeg)} 推流 Mb/s`,
+        type: "line",
+        yAxisIndex: 1,
+        showSymbol: false,
+        itemStyle: { color: "#4ADE80" },
+        lineStyle: { width: 1.3, type: "dashed", color: "#4ADE80" },
+        data: toTimeSeries(backupLeg.samples, gapThresholdSec, (s) => Number(s.src_mbps.toFixed(2))),
+      });
+    }
+    const fpsBounds = calcFpsAxisBounds(fpsSampleLists);
 
     instances[1].setOption({
       animation: false,
@@ -301,8 +346,23 @@ export const SyncedTimeline = forwardRef<SyncedTimelineHandle, Props>(function S
       grid: baseGrid,
       xAxis: commonTimeAxis,
       yAxis: [
-        { type: "value", name: "CPU%", min: 0, max: 100, splitLine: { lineStyle: { color: splitLineColor } }, axisLabel: { fontSize: 10.5, color: labelColor }, nameTextStyle: { color: labelColor } },
-        { type: "value", name: "次 / 包", min: 0, max: (v: { max: number }) => Math.max(v.max, 5), minInterval: 1, splitLine: { show: false }, axisLabel: { fontSize: 10.5, color: labelColor }, nameTextStyle: { color: labelColor } },
+        {
+          type: "value",
+          name: "fps",
+          min: fpsBounds.min,
+          max: fpsBounds.max,
+          splitLine: { lineStyle: { color: splitLineColor } },
+          axisLabel: { fontSize: 10.5, color: labelColor },
+          nameTextStyle: { color: labelColor },
+        },
+        {
+          type: "value",
+          name: "Mb/s",
+          min: 0,
+          splitLine: { show: false },
+          axisLabel: { fontSize: 10.5, color: labelColor },
+          nameTextStyle: { color: labelColor },
+        },
       ],
       series: l2Series,
     });
@@ -467,9 +527,15 @@ export const SyncedTimeline = forwardRef<SyncedTimelineHandle, Props>(function S
     };
   }, [data, showBackupOverlay, cleanView]);
 
+  const primaryIsPass = data.legs[0]?.leg.mode === "udp-passthrough";
   const layers = [
     { ref: layer1Ref, name: "推流段 · 发端 → 中转服务器", meta: "码率 / 往返时延 / 重传与弃包", h: 156 },
-    { ref: layer2Ref, name: "中转服务器负载", meta: "CPU 占用 / 通道重启 / 系统缓冲丢包", h: 132 },
+    {
+      ref: layer2Ref,
+      name: "帧率与码率联动",
+      meta: primaryIsPass ? "加密透传不解析视频帧率 · 推流码率 Mb/s" : "实时帧率 fps / 推流码率 Mb/s",
+      h: 148,
+    },
     { ref: layer3Ref, name: "拉流段 · 中转服务器 → 收端", meta: "码率 / 往返时延 / 重传与弃包", h: 156 },
     { ref: layer4Ref, name: "整路信号状态", meta: "正常 / 波动 / 中断 · 主备同轴对比", h: cleanView ? 124 : 156 },
   ];

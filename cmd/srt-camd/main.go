@@ -217,10 +217,15 @@ func runCycle(
 	previewMgr.SyncEventSheet(cfg.NodeID, sheet)
 	localStatus, samples := col.CollectOnce(ctx, sheet)
 	if !cfg.DemoMode {
-		for cid, sample := range localStatus.Channels {
+		for i := range samples {
+			cid := samples[i].ChannelID
+			sample := samples[i]
 			if sample.Mode == model.ModeSRTRelay && sample.SrcConnected && sample.SrcMbps >= 0.1 {
 				if meta, ok := previewMgr.VideoMeta(cid, 35*time.Second); ok {
-					sample.VideoFPS = meta.FPS
+					// Prefer live TS-measured FPS from srt-relayd /healthz; fall back to ffmpeg probe FPS.
+					if sample.VideoFPS <= 0 && meta.FPS > 0 {
+						sample.VideoFPS = meta.FPS
+					}
 					sample.VideoResolution = meta.Resolution
 					sample.VideoCodec = meta.Codec
 					sample.AudioCodec = meta.AudioCodec
@@ -229,6 +234,7 @@ func runCycle(
 					sample.AudioChannels = meta.AudioChannels
 					sample.AudioTracks = meta.AudioTracks
 					sample.AudioDetail = meta.AudioDetail
+					samples[i] = sample
 					localStatus.Channels[cid] = sample
 				}
 			}
@@ -327,6 +333,20 @@ func seedDemoHistory(ctx context.Context, store *storage.Store, cfg config.NodeC
 						s.DstLinkBWMbps = 43.0 + 3.5*math.Cos(t/55.0+float64(idx))
 						s.SrcMaxBWMbps = 1000
 						s.DstMaxBWMbps = 1000
+						if idx%2 == 0 {
+							// Simulate subtle 59 / 59.94 / 60 fps encoder cadence shifts for demo chart clarity
+							phase := (ts / 60) % 5
+							switch phase {
+							case 1:
+								s.VideoFPS = 60.0
+							case 3:
+								s.VideoFPS = 59.0
+							default:
+								s.VideoFPS = 59.94
+							}
+						} else {
+							s.VideoFPS = 50.0
+						}
 					}
 
 					if grp.ID == "id-pgm" {

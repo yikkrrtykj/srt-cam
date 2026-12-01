@@ -28,7 +28,7 @@ const PRESETS = [
 ];
 
 export function DiagnosisPanel({ group, cleanView, onToggleCleanView, onRestartLeg }: Props) {
-  const [rangeSec, setRangeSec] = useState(30 * 60);
+  const [rangeSec, setRangeSec] = useState(5 * 60);
   const [customFrom, setCustomFrom] = useState("");
   const [customTo, setCustomTo] = useState("");
   const [showBackupOverlay, setShowBackupOverlay] = useState(true);

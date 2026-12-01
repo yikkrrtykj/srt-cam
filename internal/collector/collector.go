@@ -13,14 +13,16 @@ import (
 	"github.com/yikkrrtykj/srt-cam/internal/diagnosis"
 	"github.com/yikkrrtykj/srt-cam/internal/model"
 	"github.com/yikkrrtykj/srt-cam/internal/passthrough"
+	"github.com/yikkrrtykj/srt-cam/internal/relaytee"
 )
 
 // Collector gathers local host metrics, Mode A Docker/SRT stats, and Mode B srt-passd stats.
 type Collector struct {
-	cfg        config.NodeConfig
-	docker     *DockerClient
-	host       *HostCollector
-	httpClient *http.Client
+	cfg         config.NodeConfig
+	docker      *DockerClient
+	host        *HostCollector
+	httpClient  *http.Client
+	relayClient *http.Client
 
 	mu            sync.Mutex
 	prevRestarts  map[string]int
@@ -38,6 +40,7 @@ func New(cfg config.NodeConfig) *Collector {
 		docker:        NewDockerClient(cfg.DockerSocket),
 		host:          NewHostCollector(cfg.NodeID),
 		httpClient:    &http.Client{Timeout: 2 * time.Second},
+		relayClient:   &http.Client{Timeout: 250 * time.Millisecond},
 		prevRestarts:  make(map[string]int),
 		cursors:       make(map[string]ParseCursors),
 		lastSrcPeerIP: make(map[string]string),
@@ -428,7 +431,42 @@ func (c *Collector) collectRelay(
 		sample.PathMedium = "WAN"
 	}
 
+	if info.Running && sample.SrcConnected && sample.SrcMbps >= 0.1 {
+		if fps := c.fetchRelayFPS(ctx, leg.InPort); fps > 0 {
+			sample.VideoFPS = fps
+		}
+	}
+
 	return sample
+}
+
+func (c *Collector) fetchRelayFPS(ctx context.Context, inPort int) float64 {
+	if !((inPort >= 20001 && inPort <= 20100) || (inPort >= 21111 && inPort <= 21200)) {
+		return 0
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+	defer cancel()
+	url := fmt.Sprintf("http://127.0.0.1:%d/healthz", inPort+8000)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, url, nil)
+	if err != nil {
+		return 0
+	}
+	resp, err := c.relayClient.Do(req)
+	if err != nil {
+		return 0
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return 0
+	}
+	var snap relaytee.HealthSnapshot
+	if err := json.NewDecoder(resp.Body).Decode(&snap); err != nil {
+		return 0
+	}
+	if !snap.Flowing || snap.VideoFPS <= 0 {
+		return 0
+	}
+	return snap.VideoFPS
 }
 
 func (c *Collector) collectPassthrough(ctx context.Context, now time.Time, cid string, pt config.PassTarget) model.ChannelSample {

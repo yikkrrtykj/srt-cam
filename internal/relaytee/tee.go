@@ -24,11 +24,12 @@ type Config struct {
 
 // HealthSnapshot is returned by GET /healthz so srt-camd can check flow state before spawning ffmpeg.
 type HealthSnapshot struct {
-	OK      bool   `json:"ok"`
-	Flowing bool   `json:"flowing"`
-	Packets uint64 `json:"packets"`
-	Bytes   uint64 `json:"bytes"`
-	Viewers int32  `json:"viewers"`
+	OK       bool    `json:"ok"`
+	Flowing  bool    `json:"flowing"`
+	Packets  uint64  `json:"packets"`
+	Bytes    uint64  `json:"bytes"`
+	Viewers  int32   `json:"viewers"`
+	VideoFPS float64 `json:"video_fps,omitempty"`
 }
 
 // Tee forwards raw MPEG-TS UDP datagrams from ingest to egress with zero allocations when idle,
@@ -45,6 +46,7 @@ type Tee struct {
 	bytes          atomic.Uint64
 	lastPacketUnix atomic.Int64
 	viewerCount    atomic.Int32
+	fpsMeter       tsFPSMeter
 
 	subMu sync.RWMutex
 	subs  map[chan []byte]struct{}
@@ -101,11 +103,12 @@ func (t *Tee) IsFlowing() bool {
 // Health returns a lightweight atomic telemetry snapshot.
 func (t *Tee) Health() HealthSnapshot {
 	return HealthSnapshot{
-		OK:      true,
-		Flowing: t.IsFlowing(),
-		Packets: t.packets.Load(),
-		Bytes:   t.bytes.Load(),
-		Viewers: t.viewerCount.Load(),
+		OK:       true,
+		Flowing:  t.IsFlowing(),
+		Packets:  t.packets.Load(),
+		Bytes:    t.bytes.Load(),
+		Viewers:  t.viewerCount.Load(),
+		VideoFPS: t.fpsMeter.FPS(time.Now().UnixNano()),
 	}
 }
 
@@ -185,9 +188,11 @@ func (t *Tee) forwardLoop(ctx context.Context) {
 		// Primary live broadcast path: always write immediately, zero locking.
 		_, _ = t.egressConn.Write(payload)
 
+		now := time.Now()
 		t.packets.Add(1)
 		t.bytes.Add(uint64(n))
-		t.lastPacketUnix.Store(time.Now().Unix())
+		t.lastPacketUnix.Store(now.Unix())
+		t.fpsMeter.Observe(payload, now.UnixNano())
 
 		// Zero-allocation fast path when no preview thumbnail grabber is connected.
 		if t.viewerCount.Load() == 0 {

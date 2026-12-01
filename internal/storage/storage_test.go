@@ -54,6 +54,7 @@ func TestStoreInsertQueryAndPrune(t *testing.T) {
 			DstReconnects:  0,
 			PathMedium:     "WAN",
 			HasNativeStats: true,
+			VideoFPS:       59.94,
 			FaultCode:      model.FaultHealthy,
 			FaultLayer:     "none",
 		}
@@ -69,7 +70,7 @@ func TestStoreInsertQueryAndPrune(t *testing.T) {
 	if len(got) != 10 {
 		t.Fatalf("got %d samples, want 10", len(got))
 	}
-	if got[0].SrcPackets != 250 || got[0].SrcLinkBWMbps != 48.5 || got[0].SrcBufMs != 185.0 || got[0].SrcBytes != 340000 || got[0].SrcBelated != 1 || got[0].SrcMaxBWMbps != 100.0 || got[0].SrcReconnects != 1 || got[0].DstBufMs != 12.5 || got[0].DstBytes != 339000 {
+	if got[0].SrcPackets != 250 || got[0].SrcLinkBWMbps != 48.5 || got[0].SrcBufMs != 185.0 || got[0].SrcBytes != 340000 || got[0].SrcBelated != 1 || got[0].SrcMaxBWMbps != 100.0 || got[0].SrcReconnects != 1 || got[0].DstBufMs != 12.5 || got[0].DstBytes != 339000 || got[0].VideoFPS != 59.94 {
 		t.Fatalf("unexpected extended metrics round-trip: %+v", got[0])
 	}
 

@@ -64,12 +64,16 @@ if [[ -f "$CONFIG_FILE" && "$FORCE" -ne 1 ]]; then
 fi
 
 if [[ -z "$PASSWORD" ]]; then
-  read -r -s -p "设置监控登录密码 (${USERNAME}): " PASSWORD
+  read -r -s -p "设置监控登录密码 (${USERNAME}，至少 8 位): " PASSWORD
   echo
   if [[ -z "$PASSWORD" ]]; then
     echo "错误：密码不能为空。" >&2
     exit 1
   fi
+fi
+if [[ ${#PASSWORD} -lt 8 ]]; then
+  echo "错误：密码长度至少需要 8 位。" >&2
+  exit 1
 fi
 
 gen_hex() {
