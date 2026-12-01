@@ -18,10 +18,10 @@ const SYNC_GROUP = "srt-cam-4layer-sync";
 function faultSeverityScore(code: string): number {
   switch (code) {
     case "HEALTHY":
-      return 0;
     case "IDLE_EXPECTED_OFF":
+    case "STREAM_STOPPED":
     case "NO_NATIVE_STATS":
-      return 0.5;
+      return 0;
     case "TUNNEL_LO_WARNING":
     case "UPSTREAM_DEGRADED":
     case "DOWNSTREAM_DEGRADED":
@@ -217,7 +217,7 @@ export const SyncedTimeline = forwardRef<SyncedTimelineHandle, Props>(function S
       trigger: "axis" as const,
       confine: true,
       appendToBody: true,
-      axisPointer: { type: "cross" as const, lineStyle: { color: "#4E5768", type: "dashed" as const } },
+      axisPointer: { type: "line" as const, lineStyle: { color: "#4E5768", type: "dashed" as const } },
       backgroundColor: "rgba(17, 19, 24, 0.96)",
       borderColor: "#2C3240",
       textStyle: { color: "#F1F3F6", fontSize: 12 },
@@ -281,8 +281,8 @@ export const SyncedTimeline = forwardRef<SyncedTimelineHandle, Props>(function S
       grid: baseGrid,
       xAxis: commonTimeAxis,
       yAxis: [
-        { type: "value", name: "Mb/s", min: 0, splitLine: { lineStyle: { color: splitLineColor } }, axisLabel: { fontSize: 10.5, color: labelColor }, nameTextStyle: { color: labelColor } },
-        { type: "value", name: "ms / 包", min: 0, max: (v: { max: number }) => Math.max(v.max, 10), splitLine: { show: false }, axisLabel: { fontSize: 10.5, color: labelColor }, nameTextStyle: { color: labelColor } },
+        { type: "value", name: "Mb/s", min: 0, minInterval: 1, splitLine: { lineStyle: { color: splitLineColor } }, axisLabel: { fontSize: 10.5, color: labelColor }, nameTextStyle: { color: labelColor } },
+        { type: "value", name: "ms / 包", min: 0, minInterval: 1, max: (v: { max: number }) => Math.max(v.max, 10), splitLine: { show: false }, axisLabel: { fontSize: 10.5, color: labelColor }, nameTextStyle: { color: labelColor } },
       ],
       series: l1Series,
     });
@@ -426,8 +426,8 @@ export const SyncedTimeline = forwardRef<SyncedTimelineHandle, Props>(function S
       grid: baseGrid,
       xAxis: commonTimeAxis,
       yAxis: [
-        { type: "value", name: "Mb/s", min: 0, splitLine: { lineStyle: { color: splitLineColor } }, axisLabel: { fontSize: 10.5, color: labelColor }, nameTextStyle: { color: labelColor } },
-        { type: "value", name: "ms / 包", min: 0, max: (v: { max: number }) => Math.max(v.max, 10), splitLine: { show: false }, axisLabel: { fontSize: 10.5, color: labelColor }, nameTextStyle: { color: labelColor } },
+        { type: "value", name: "Mb/s", min: 0, minInterval: 1, splitLine: { lineStyle: { color: splitLineColor } }, axisLabel: { fontSize: 10.5, color: labelColor }, nameTextStyle: { color: labelColor } },
+        { type: "value", name: "ms / 包", min: 0, minInterval: 1, max: (v: { max: number }) => Math.max(v.max, 10), splitLine: { show: false }, axisLabel: { fontSize: 10.5, color: labelColor }, nameTextStyle: { color: labelColor } },
       ],
       series: l3Series,
     });
@@ -493,6 +493,7 @@ export const SyncedTimeline = forwardRef<SyncedTimelineHandle, Props>(function S
         min: 0,
         max: 2,
         interval: 1,
+        minInterval: 1,
         axisLabel: {
           fontSize: 10.5,
           color: labelColor,

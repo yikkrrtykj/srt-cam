@@ -14,6 +14,7 @@ export interface LegWindowStats {
 interface Props {
   group: SignalGroupLiveView;
   legStats?: Record<string, LegWindowStats>;
+  highRttMs?: number;
   onRestartLeg?: (leg: LegLiveView) => void;
 }
 
@@ -44,7 +45,10 @@ function textTone(tone: BroadcastTone): string {
   return "text-[#98A1B0]";
 }
 
-export function SignalHealthPanel({ group, legStats, onRestartLeg }: Props) {
+export function SignalHealthPanel({ group, legStats, highRttMs, onRestartLeg }: Props) {
+  const rttThreshold = highRttMs && highRttMs > 0 ? Math.round(highRttMs) : 250;
+  const rttWarnThreshold = Math.round(rttThreshold * 0.75);
+
   return (
     <div className="space-y-3">
       {group.legs.map((leg) => {
@@ -66,9 +70,15 @@ export function SignalHealthPanel({ group, legStats, onRestartLeg }: Props) {
         const marginLevel: "ok" | "warn" | "crit" | "idle" =
           !hasTSBPD || !srcFlowing ? "idle" : marginPct > 100 ? "crit" : marginPct >= 75 ? "warn" : "ok";
 
-        const dstRttPct = Math.min(100, Math.round((s.dst_rtt_ms / 250) * 100));
+        const dstRttPct = Math.min(100, Math.round((s.dst_rtt_ms / rttThreshold) * 100));
         const dstRttLevel: "ok" | "warn" | "crit" | "idle" =
-          !dstFlowing || s.dst_rtt_ms <= 0 ? "idle" : s.dst_rtt_ms >= 250 ? "crit" : s.dst_rtt_ms >= 100 ? "warn" : "ok";
+          !dstFlowing || s.dst_rtt_ms <= 0
+            ? "idle"
+            : s.dst_rtt_ms >= rttThreshold
+            ? "crit"
+            : s.dst_rtt_ms >= rttWarnThreshold
+            ? "warn"
+            : "ok";
 
         const srcBadge = connBadge(s.src_connected, s.src_mbps);
         const dstBadge = connBadge(s.dst_connected, s.dst_mbps, s.fault_code === "DOWNSTREAM_OFFLINE");
@@ -256,7 +266,7 @@ export function SignalHealthPanel({ group, legStats, onRestartLeg }: Props) {
                   <>
                     <div className="space-y-1">
                       <div className="flex items-center justify-between text-[11px]">
-                        <span className="text-[#7C8596]">拉流时延 (告警参考 250ms)</span>
+                        <span className="text-[#7C8596]">拉流时延 (告警阈值 {rttThreshold}ms)</span>
                         <span className={cn("tabular", textTone(dstRttLevel))}>
                           {s.dst_rtt_ms > 0 ? `${s.dst_rtt_ms.toFixed(0)} ms` : "-"}
                         </span>

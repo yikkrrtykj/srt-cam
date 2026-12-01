@@ -471,5 +471,53 @@ func TestGzipAndStaticCaching(t *testing.T) {
 		t.Fatalf("SSE stream failed: code=%d enc=%q ct=%q body=%q",
 			recSSE.Code, recSSE.Header().Get("Content-Encoding"), recSSE.Header().Get("Content-Type"), recSSE.Body.String())
 	}
+
+	// 6. GET / inlines bootstrap JSON (auth + overview + high_rtt_ms) with private no-store and Server-Timing
+	local := model.NodeLiveStatus{NodeID: cfg.NodeID, DisplayName: cfg.DisplayName, Online: true}
+	cfg.Thresholds.HighRTTMs = 380
+	srvWithRTT := NewServer(cfg, evStore, st, authMgr, clusterMgr, nil, nil, assets)
+	srvWithRTT.UpdateSnapshot(local, map[string]model.NodeLiveStatus{cfg.NodeID: local}, evStore.Get())
+	reqRoot := httptest.NewRequest(http.MethodGet, "/", nil)
+	reqRoot.Header.Set("Accept-Encoding", "gzip")
+	recRoot := httptest.NewRecorder()
+	srvWithRTT.Handler().ServeHTTP(recRoot, reqRoot)
+	if recRoot.Code != http.StatusOK || recRoot.Header().Get("Content-Encoding") != "gzip" {
+		t.Fatalf("GET / failed: code=%d enc=%q", recRoot.Code, recRoot.Header().Get("Content-Encoding"))
+	}
+	if !strings.Contains(recRoot.Header().Get("Cache-Control"), "no-store") || recRoot.Header().Get("Server-Timing") == "" {
+		t.Fatalf("GET / headers missing no-store or Server-Timing: cc=%q st=%q",
+			recRoot.Header().Get("Cache-Control"), recRoot.Header().Get("Server-Timing"))
+	}
+	grRoot, err := gzip.NewReader(recRoot.Body)
+	if err != nil {
+		t.Fatalf("gunzip root: %v", err)
+	}
+	rootHTML, _ := io.ReadAll(grRoot)
+	_ = grRoot.Close()
+	htmlStr := string(rootHTML)
+	if !strings.Contains(htmlStr, `id="__srt_cam_boot__"`) || !strings.Contains(htmlStr, `"high_rtt_ms":380`) {
+		t.Fatalf("GET / missing bootstrap payload or high_rtt_ms: %s", htmlStr)
+	}
+
+	// 7. When auth is enabled and request has no session cookie, GET / MUST NOT leak overview
+	hash, err := auth.HashPassword("test-pass-123")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgAuth := cfg
+	cfgAuth.Auth.Username = "admin"
+	cfgAuth.Auth.PasswordHash = hash
+	cfgAuth.Auth.SessionSecret = "0123456789abcdef0123456789abcdef"
+	srvAuth := NewServer(cfgAuth, evStore, st, auth.NewManager(cfgAuth.Auth, ""), clusterMgr, nil, nil, assets)
+	srvAuth.UpdateSnapshot(local, map[string]model.NodeLiveStatus{cfgAuth.NodeID: local}, evStore.Get())
+	recUnauth := httptest.NewRecorder()
+	srvAuth.Handler().ServeHTTP(recUnauth, httptest.NewRequest(http.MethodGet, "/", nil))
+	if recUnauth.Code != http.StatusOK {
+		t.Fatalf("unauthenticated GET / = %d, want 200", recUnauth.Code)
+	}
+	unauthHTML := recUnauth.Body.String()
+	if !strings.Contains(unauthHTML, `"authenticated":false`) || strings.Contains(unauthHTML, `"overview"`) {
+		t.Fatalf("unauthenticated GET / leaked overview or missed auth state: %s", unauthHTML)
+	}
 }
 

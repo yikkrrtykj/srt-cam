@@ -35,6 +35,7 @@ type OverviewResponse struct {
 	Sites     config.SitesConfig          `json:"sites"`
 	NodeID    string                      `json:"node_id"`
 	DemoMode  bool                        `json:"demo_mode"`
+	HighRTTMs float64                     `json:"high_rtt_ms"`
 	UpdatedAt int64                       `json:"updated_at"`
 	Nodes     []model.NodeLiveStatus      `json:"nodes"`
 	Groups    []model.SignalGroupLiveView `json:"groups"`
@@ -54,6 +55,7 @@ type GroupTimelineResponse struct {
 	EventName      string                   `json:"event_name"`
 	FromTS         int64                    `json:"from_ts"`
 	ToTS           int64                    `json:"to_ts"`
+	HighRTTMs      float64                  `json:"high_rtt_ms"`
 	Group          config.SignalGroupConfig `json:"group"`
 	DirectionLabel string                   `json:"direction_label"`
 	LiveGroup      model.SignalGroupLiveView `json:"live_group"`
@@ -276,17 +278,21 @@ func (s *Server) UpdateSnapshot(local model.NodeLiveStatus, allNodes map[string]
 		return nodes[i].NodeID < nodes[j].NodeID
 	})
 
+	s.mu.Lock()
+	highRTT := s.cfg.Thresholds.HighRTTMs
+	if highRTT <= 0 {
+		highRTT = 250
+	}
 	ov := OverviewResponse{
 		EventName: sheet.EventName,
 		Sites:     sheet.Sites,
 		NodeID:    s.cfg.NodeID,
 		DemoMode:  s.cfg.DemoMode,
+		HighRTTMs: highRTT,
 		UpdatedAt: time.Now().Unix(),
 		Nodes:     nodes,
 		Groups:    groups,
 	}
-
-	s.mu.Lock()
 	s.local = local
 	s.overview = ov
 	s.mu.Unlock()
@@ -461,16 +467,31 @@ func (s *Server) withClusterAuth(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
+func (s *Server) authStatusPayload(r *http.Request) (map[string]any, bool) {
 	user, ok := s.authMgr.AuthenticatedUser(r)
-	writeJSON(w, http.StatusOK, map[string]any{
+	s.mu.RLock()
+	displayName := s.cfg.DisplayName
+	s.mu.RUnlock()
+	return map[string]any{
 		"auth_enabled":  s.authMgr.IsAuthEnabled(),
 		"authenticated": ok,
 		"username":      user,
 		"demo_mode":     s.cfg.DemoMode,
 		"node_id":       s.cfg.NodeID,
-		"display_name":  s.cfg.DisplayName,
-	})
+		"display_name":  displayName,
+	}, ok
+}
+
+func setServerTiming(w http.ResponseWriter, start time.Time) {
+	durMs := float64(time.Since(start).Microseconds()) / 1000.0
+	w.Header().Set("Server-Timing", fmt.Sprintf("app;dur=%.2f", durMs))
+}
+
+func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
+	payload, _ := s.authStatusPayload(r)
+	setServerTiming(w, start)
+	writeJSON(w, http.StatusOK, payload)
 }
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
@@ -496,9 +517,11 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request, _ string) {
+	start := time.Now()
 	s.mu.RLock()
 	ov := s.overview
 	s.mu.RUnlock()
+	setServerTiming(w, start)
 	writeJSON(w, http.StatusOK, ov)
 }
 
@@ -559,6 +582,7 @@ func (s *Server) broadcastSSE(payload []byte) {
 }
 
 func (s *Server) handleTimeline(w http.ResponseWriter, r *http.Request, _ string) {
+	start := time.Now()
 	groupID := r.PathValue("groupID")
 	now := time.Now().Unix()
 	toTS := parseInt64Query(r, "to", now)
@@ -589,10 +613,11 @@ func (s *Server) handleTimeline(w http.ResponseWriter, r *http.Request, _ string
 			break
 		}
 	}
-	s.mu.RUnlock()
-
-	s.mu.RLock()
 	localDisplayName := s.cfg.DisplayName
+	highRTT := s.cfg.Thresholds.HighRTTMs
+	if highRTT <= 0 {
+		highRTT = 250
+	}
 	peersCopy := make([]config.PeerNodeConfig, len(s.cfg.Peers))
 	copy(peersCopy, s.cfg.Peers)
 	s.mu.RUnlock()
@@ -643,10 +668,12 @@ func (s *Server) handleTimeline(w http.ResponseWriter, r *http.Request, _ string
 		evs = []model.FaultEvent{}
 	}
 
+	setServerTiming(w, start)
 	writeJSON(w, http.StatusOK, GroupTimelineResponse{
 		EventName:      sheet.EventName,
 		FromTS:         fromTS,
 		ToTS:           toTS,
+		HighRTTMs:      highRTT,
 		Group:          *target,
 		DirectionLabel: sheet.DirectionLabel(target.Direction),
 		LiveGroup:      liveGrp,
@@ -1009,9 +1036,13 @@ func (s *Server) handlePutAlertConfig(w http.ResponseWriter, r *http.Request, us
 	s.mu.Lock()
 	s.cfg.Feishu = nextFeishu
 	s.cfg.Thresholds = nextTh
+	if nextTh.HighRTTMs > 0 {
+		s.overview.HighRTTMs = nextTh.HighRTTMs
+	}
 	s.testFeishu = NewFeishuTestFunc(s.cfg)
 	view := s.buildAlertConfigViewLocked()
 	s.mu.Unlock()
+	s.triggerRefresh()
 
 	_ = s.store.InsertAudit(r.Context(), model.AuditEntry{
 		Username: user,
@@ -1549,12 +1580,53 @@ func parseLogLines(raw string) []LogLine {
 	return out
 }
 
+type indexBootstrap struct {
+	Auth     map[string]any    `json:"auth"`
+	Overview *OverviewResponse `json:"overview,omitempty"`
+}
+
+func (s *Server) serveBootstrapIndex(w http.ResponseWriter, r *http.Request, indexTemplate string) {
+	start := time.Now()
+	authMap, authed := s.authStatusPayload(r)
+	boot := indexBootstrap{Auth: authMap}
+	if authed {
+		s.mu.RLock()
+		ov := s.overview
+		s.mu.RUnlock()
+		if ov.UpdatedAt > 0 {
+			boot.Overview = &ov
+		}
+	}
+
+	out := indexTemplate
+	if raw, err := json.Marshal(boot); err == nil {
+		// Go's json.Marshal escapes '<', '>', '&' as \u003c/\u003e/\u0026, safe inside <script>.
+		tag := `<script id="__srt_cam_boot__" type="application/json">` + string(raw) + `</script>`
+		if idx := strings.Index(out, "</head>"); idx >= 0 {
+			out = out[:idx] + tag + "\n" + out[idx:]
+		} else {
+			out += tag
+		}
+	}
+
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "private, no-store")
+	setServerTiming(w, start)
+	w.WriteHeader(http.StatusOK)
+	if r.Method != http.MethodHead {
+		_, _ = w.Write([]byte(out))
+	}
+}
+
 func (s *Server) spaHandler(assets fs.FS) http.Handler {
 	sub, err := fs.Sub(assets, "dist")
 	if err != nil {
 		sub = assets
 	}
 	fileServer := http.FileServer(http.FS(sub))
+	indexBytes, indexErr := fs.ReadFile(sub, "index.html")
+	indexTemplate := string(indexBytes)
+
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		clean := strings.TrimPrefix(path.Clean(r.URL.Path), "/")
 		if clean == "favicon.ico" {
@@ -1562,27 +1634,27 @@ func (s *Server) spaHandler(assets fs.FS) http.Handler {
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
-		if clean == "" {
-			clean = "index.html"
+		if clean == "" || clean == "index.html" {
+			if indexErr != nil {
+				http.NotFound(w, r)
+				return
+			}
+			s.serveBootstrapIndex(w, r, indexTemplate)
+			return
 		}
 		if _, err := fs.Stat(sub, clean); err == nil {
 			if strings.HasPrefix(clean, "assets/") {
 				w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
-			} else if clean == "index.html" {
-				w.Header().Set("Cache-Control", "no-cache")
 			}
 			fileServer.ServeHTTP(w, r)
 			return
 		}
-		// Fallback to index.html for client-side SPA routes
-		indexBytes, err := fs.ReadFile(sub, "index.html")
-		if err != nil {
+		// Fallback to bootstrapped index.html for client-side SPA routes
+		if indexErr != nil {
 			http.NotFound(w, r)
 			return
 		}
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.Header().Set("Cache-Control", "no-cache")
-		_, _ = w.Write(indexBytes)
+		s.serveBootstrapIndex(w, r, indexTemplate)
 	})
 }
 
