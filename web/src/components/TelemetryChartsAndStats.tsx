@@ -15,6 +15,7 @@ import {
   formatPct,
   formatTime,
   formatUptime,
+  getCachedTimeline,
   resolveNodeHost,
 } from "@/api";
 import { cn } from "@/lib/utils";
@@ -176,7 +177,9 @@ function calcMinMaxPositive(samples: ChannelSample[], pick: (s: ChannelSample) =
 
 export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props) {
   const [windowSec, setWindowSec] = useState(5 * 60);
-  const [timeline, setTimeline] = useState<GroupTimelineResponse | null>(null);
+  const [timeline, setTimeline] = useState<GroupTimelineResponse | null>(() =>
+    getCachedTimeline(group.id, 5 * 60)
+  );
   const [copiedKey, setCopiedKey] = useState("");
 
   const [showRtt, setShowRtt] = useState(true);
@@ -198,21 +201,42 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
 
   useEffect(() => {
     let active = true;
-    async function load() {
+    let inFlight = false;
+    let currentCtrl: AbortController | null = null;
+    let nextTimer: number | null = null;
+    const pollMs = windowSec >= 6 * 3600 ? 15000 : 5000;
+
+    const cached = getCachedTimeline(group.id, windowSec);
+    setTimeline((prev) => cached ?? (prev?.group.id === group.id ? prev : null));
+
+    async function load(bypassCache: boolean) {
+      if (!active || inFlight) return;
+      inFlight = true;
+      const ctrl = new AbortController();
+      currentCtrl = ctrl;
       const now = Math.floor(Date.now() / 1000);
       try {
-        const res = await api.timeline(group.id, now - windowSec, now);
-        if (active) setTimeline(res);
+        const res = await api.timeline(group.id, now - windowSec, now, {
+          signal: ctrl.signal,
+          bypassCache,
+        });
+        if (active && !ctrl.signal.aborted) setTimeline(res);
       } catch {
         // retain last snapshot
+      } finally {
+        inFlight = false;
+        if (currentCtrl === ctrl) currentCtrl = null;
+        if (active) {
+          nextTimer = window.setTimeout(() => void load(true), pollMs);
+        }
       }
     }
-    void load();
-    const pollMs = windowSec >= 6 * 3600 ? 15000 : 5000;
-    const timer = window.setInterval(() => void load(), pollMs);
+
+    void load(false);
     return () => {
       active = false;
-      window.clearInterval(timer);
+      if (nextTimer !== null) window.clearTimeout(nextTimer);
+      if (currentCtrl) currentCtrl.abort();
     };
   }, [group.id, windowSec]);
 
@@ -374,8 +398,8 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
         type: "line",
         yAxisIndex: 1,
         showSymbol: false,
-        itemStyle: { color: COLOR_CYAN },
-        lineStyle: { width: 1.4, type: "dashed", color: COLOR_CYAN },
+        itemStyle: { color: COLOR_WHITE },
+        lineStyle: { width: 1.5, type: "dashed", color: COLOR_WHITE },
         data: toSeries(samples, gapThresholdSec, (s) => fpsSeriesPoint(s)),
       });
     }
@@ -444,12 +468,12 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
             type: "value",
             name: "fps",
             nameGap: 6,
-            nameTextStyle: { color: COLOR_CYAN, fontSize: 10 },
+            nameTextStyle: { color: COLOR_WHITE, fontSize: 10 },
             min: axes.fpsMin,
             max: axes.fpsMax,
             interval: axes.fpsInterval,
             splitLine: { show: false },
-            axisLabel: { color: COLOR_CYAN, fontSize: 10 },
+            axisLabel: { color: COLOR_WHITE, fontSize: 10 },
           },
           {
             type: "value",
@@ -647,7 +671,7 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
               </span>
               <div className="flex flex-wrap items-center gap-1">
                 {legendBtn(showRate, COLOR_TEAL, "码率", () => setShowRate((v) => !v))}
-                {!isPass && legendBtn(showFps, COLOR_CYAN, "帧率", () => setShowFps((v) => !v))}
+                {!isPass && legendBtn(showFps, COLOR_WHITE, "帧率", () => setShowFps((v) => !v))}
                 {legendBtn(showRetrans, COLOR_AMBER, "重传", () => setShowRetrans((v) => !v))}
                 {legendBtn(showDropped, COLOR_CRIMSON, "弃包", () => setShowDropped((v) => !v))}
               </div>
@@ -814,7 +838,14 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
                 )}
               </div>
             </div>
-            <div ref={leftChartRef} className="w-full h-[210px]" />
+            <div className="relative w-full h-[210px]">
+              <div ref={leftChartRef} className="w-full h-full" />
+              {!timeline && (
+                <div className="pointer-events-none absolute inset-0 flex items-center justify-center text-[11.5px] text-[#6B7485]">
+                  正在加载曲线数据...
+                </div>
+              )}
+            </div>
           </div>
 
           {/* Right Chart */}
@@ -825,12 +856,19 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
               </span>
               <div className="flex flex-wrap items-center gap-1">
                 {legendBtn(showRate, COLOR_TEAL, "实时码率", () => setShowRate((v) => !v))}
-                {!isPass && legendBtn(showFps, COLOR_CYAN, "实时帧率", () => setShowFps((v) => !v))}
+                {!isPass && legendBtn(showFps, COLOR_WHITE, "实时帧率", () => setShowFps((v) => !v))}
                 {legendBtn(showRetrans, COLOR_AMBER, "重传带宽", () => setShowRetrans((v) => !v))}
                 {legendBtn(showDropped, COLOR_CRIMSON, "未恢复弃包", () => setShowDropped((v) => !v))}
               </div>
             </div>
-            <div ref={rightChartRef} className="w-full h-[210px]" />
+            <div className="relative w-full h-[210px]">
+              <div ref={rightChartRef} className="w-full h-full" />
+              {!timeline && (
+                <div className="pointer-events-none absolute inset-0 flex items-center justify-center text-[11.5px] text-[#6B7485]">
+                  正在加载曲线数据...
+                </div>
+              )}
+            </div>
           </div>
         </div>
       </div>

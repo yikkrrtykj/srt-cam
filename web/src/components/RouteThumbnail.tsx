@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { LegLiveView } from "@/types";
 import { cn } from "@/lib/utils";
 
@@ -9,67 +9,145 @@ interface Props {
   className?: string;
 }
 
+// Cap concurrent thumbnail fetches at 2 so browser HTTP/1.1 (6 connections/host)
+// always retains spare slots for SSE, overview, timeline charts, and controls.
+const MAX_CONCURRENT_THUMBS = 2;
+let activeThumbFetches = 0;
+const thumbQueue: Array<() => void> = [];
+
+function acquireThumbSlot(signal: AbortSignal): Promise<boolean> {
+  if (signal.aborted) return Promise.resolve(false);
+  if (activeThumbFetches < MAX_CONCURRENT_THUMBS) {
+    activeThumbFetches++;
+    return Promise.resolve(true);
+  }
+  return new Promise<boolean>((resolve) => {
+    const onReady = () => {
+      signal.removeEventListener("abort", onAbort);
+      if (signal.aborted) {
+        resolve(false);
+        return;
+      }
+      activeThumbFetches++;
+      resolve(true);
+    };
+    const onAbort = () => {
+      const idx = thumbQueue.indexOf(onReady);
+      if (idx >= 0) thumbQueue.splice(idx, 1);
+      resolve(false);
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    thumbQueue.push(onReady);
+  });
+}
+
+function releaseThumbSlot() {
+  activeThumbFetches = Math.max(0, activeThumbFetches - 1);
+  while (activeThumbFetches < MAX_CONCURRENT_THUMBS && thumbQueue.length > 0) {
+    const next = thumbQueue.shift();
+    if (next) next();
+  }
+}
+
 export function RouteThumbnail({ leg, label, variant = "mini", className }: Props) {
   const [imgSrc, setImgSrc] = useState<string | null>(null);
-  const [tick, setTick] = useState(0);
+  const inFlightRef = useRef(false);
+  const objUrlRef = useRef<string | null>(null);
+
+  const replaceImgSrc = (next: string | null) => {
+    if (objUrlRef.current && objUrlRef.current !== next) {
+      URL.revokeObjectURL(objUrlRef.current);
+    }
+    objUrlRef.current = next;
+    setImgSrc(next);
+  };
 
   useEffect(() => {
-    const timer = window.setInterval(() => {
-      setTick((t) => t + 1);
-    }, 5000);
-    return () => window.clearInterval(timer);
+    return () => {
+      if (objUrlRef.current) {
+        URL.revokeObjectURL(objUrlRef.current);
+        objUrlRef.current = null;
+      }
+    };
   }, []);
 
   const s = leg.sample;
-  const flowing = leg.node_online && s.src_connected && s.src_mbps >= 0.1;
+  const flowing =
+    leg.node_online &&
+    s.fault_code !== "STREAM_STOPPED" &&
+    s.src_connected &&
+    s.src_mbps >= 0.1;
 
   useEffect(() => {
-    let active = true;
-    let prevObjectURL: string | null = null;
-    let retryTimer: number | null = null;
+    if (!flowing) {
+      replaceImgSrc(null);
+      return;
+    }
 
-    async function load(allowRetry: boolean) {
-      const url = `/api/v1/channels/${encodeURIComponent(leg.node_id)}/${encodeURIComponent(
-        leg.channel_id
-      )}/thumbnail?label=${encodeURIComponent(label)}&t=${tick}`;
+    let active = true;
+    let nextTimer: number | null = null;
+    let currentCtrl: AbortController | null = null;
+    let seq = 0;
+
+    async function loadOnce(allowFastRetry: boolean) {
+      if (!active || inFlightRef.current) return;
+      inFlightRef.current = true;
+      const ctrl = new AbortController();
+      currentCtrl = ctrl;
+      let acquired = false;
+      let delayMs = 5000;
+
       try {
-        const res = await fetch(url, { credentials: "same-origin", cache: "no-store" });
+        acquired = await acquireThumbSlot(ctrl.signal);
+        if (!acquired || !active) return;
+
+        const url = `/api/v1/channels/${encodeURIComponent(leg.node_id)}/${encodeURIComponent(
+          leg.channel_id
+        )}/thumbnail?label=${encodeURIComponent(label)}&t=${seq++}`;
+        const res = await fetch(url, {
+          credentials: "same-origin",
+          cache: "no-store",
+          signal: ctrl.signal,
+        });
         if (!active) return;
+
         if (res.status === 204) {
-          setImgSrc(null);
-          if (allowRetry && tick === 0 && flowing) {
-            retryTimer = window.setTimeout(() => {
-              if (active) void load(false);
-            }, 2000);
+          replaceImgSrc(null);
+          if (leg.mode === "udp-passthrough" || s.encrypted) {
+            delayMs = 30000;
+          } else if (allowFastRetry) {
+            delayMs = 2000;
           }
           return;
         }
         if (!res.ok) {
-          setImgSrc(null);
+          replaceImgSrc(null);
           return;
         }
         const blob = await res.blob();
         if (!active || blob.size === 0) return;
         const objURL = URL.createObjectURL(blob);
-        prevObjectURL = objURL;
-        setImgSrc((old) => {
-          if (old) URL.revokeObjectURL(old);
-          return objURL;
-        });
+        replaceImgSrc(objURL);
       } catch {
-        if (active) setImgSrc(null);
+        // Ignore aborts / transient network errors; retain previous frame until next tick
+      } finally {
+        if (acquired) releaseThumbSlot();
+        inFlightRef.current = false;
+        if (currentCtrl === ctrl) currentCtrl = null;
+        if (active) {
+          nextTimer = window.setTimeout(() => void loadOnce(false), delayMs);
+        }
       }
     }
 
-    void load(true);
+    void loadOnce(true);
     return () => {
       active = false;
-      if (retryTimer !== null) window.clearTimeout(retryTimer);
-      if (prevObjectURL) {
-        URL.revokeObjectURL(prevObjectURL);
-      }
+      if (nextTimer !== null) window.clearTimeout(nextTimer);
+      if (currentCtrl) currentCtrl.abort();
+      inFlightRef.current = false;
     };
-  }, [leg.node_id, leg.channel_id, flowing, label, tick]);
+  }, [leg.node_id, leg.channel_id, leg.mode, s.encrypted, flowing, label]);
 
   const sizeCls =
     variant === "mini"

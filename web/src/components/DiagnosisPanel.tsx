@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Camera, Download, RefreshCw } from "lucide-react";
 import type { GroupTimelineResponse, LegLiveView, SignalGroupLiveView } from "@/types";
-import { api, faultLayerLabel, formatDateTime, redundancyText, severityMeta } from "@/api";
+import { api, faultLayerLabel, formatDateTime, getCachedTimeline, redundancyText, severityMeta } from "@/api";
 import { SyncedTimeline, type SyncedTimelineHandle } from "@/components/SyncedTimeline";
 import { SignalHealthPanel, type LegWindowStats } from "@/components/SignalHealthPanel";
 import { Button } from "@/components/ui/button";
@@ -32,30 +32,50 @@ export function DiagnosisPanel({ group, cleanView, onToggleCleanView, onRestartL
   const [customFrom, setCustomFrom] = useState("");
   const [customTo, setCustomTo] = useState("");
   const [showBackupOverlay, setShowBackupOverlay] = useState(true);
-  const [data, setData] = useState<GroupTimelineResponse | null>(null);
+  const [data, setData] = useState<GroupTimelineResponse | null>(() =>
+    getCachedTimeline(group.id, 5 * 60)
+  );
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
 
   const chartRef = useRef<SyncedTimelineHandle>(null);
+  const abortRef = useRef<AbortController | null>(null);
 
-  async function loadTimeline(fromOverride?: number, toOverride?: number) {
+  async function loadTimeline(fromOverride?: number, toOverride?: number, bypassCache = false) {
+    abortRef.current?.abort();
+    const ctrl = new AbortController();
+    abortRef.current = ctrl;
+
     setLoading(true);
     setError("");
     const now = Math.floor(Date.now() / 1000);
     const toTS = toOverride ?? now;
     const fromTS = fromOverride ?? toTS - rangeSec;
     try {
-      const res = await api.timeline(group.id, fromTS, toTS);
-      setData(res);
+      const res = await api.timeline(group.id, fromTS, toTS, {
+        signal: ctrl.signal,
+        bypassCache: bypassCache || fromOverride !== undefined || toOverride !== undefined,
+      });
+      if (!ctrl.signal.aborted) {
+        setData(res);
+      }
     } catch (err) {
+      if (ctrl.signal.aborted) return;
       setError(err instanceof Error ? err.message : "加载排障时间线失败");
     } finally {
-      setLoading(false);
+      if (!ctrl.signal.aborted) {
+        setLoading(false);
+      }
     }
   }
 
   useEffect(() => {
-    void loadTimeline();
+    const cached = getCachedTimeline(group.id, rangeSec);
+    setData((prev) => cached ?? (prev?.group.id === group.id ? prev : null));
+    void loadTimeline(undefined, undefined, false);
+    return () => {
+      abortRef.current?.abort();
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [group.id, rangeSec]);
 
@@ -67,7 +87,7 @@ export function DiagnosisPanel({ group, cleanView, onToggleCleanView, onRestartL
       setError("结束时间需晚于开始时间");
       return;
     }
-    void loadTimeline(f, t);
+    void loadTimeline(f, t, true);
   }
 
   function handleExportPNG() {
@@ -143,7 +163,12 @@ export function DiagnosisPanel({ group, cleanView, onToggleCleanView, onRestartL
             <Button variant="outline" size="xs" onClick={applyCustomWindow}>
               查询
             </Button>
-            <Button variant="outline" size="xs" onClick={() => void loadTimeline()} disabled={loading}>
+            <Button
+              variant="outline"
+              size="xs"
+              onClick={() => void loadTimeline(undefined, undefined, true)}
+              disabled={loading}
+            >
               <RefreshCw className={cn("h-3 w-3", loading && "animate-spin")} />
             </Button>
             <Button variant="outline" size="xs" onClick={handleExportPNG} disabled={!data}>
@@ -193,6 +218,11 @@ export function DiagnosisPanel({ group, cleanView, onToggleCleanView, onRestartL
       />
 
       {/* 4-Layer Synchronized Timeline */}
+      {!data && loading && (
+        <div className="rounded-lg border border-[#232730] bg-[#111316] px-4 py-12 text-center text-[12px] text-[#7C8596]">
+          正在加载历史趋势曲线...
+        </div>
+      )}
       {data && (
         <>
           <SyncedTimeline

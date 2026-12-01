@@ -32,6 +32,19 @@ async function reqJSON<T>(url: string, init?: RequestInit): Promise<T> {
   return data as T;
 }
 
+const timelineCache = new Map<string, { data: GroupTimelineResponse; fetchedAt: number }>();
+
+export function getCachedTimeline(
+  groupId: string,
+  spanSec: number,
+  maxAgeMs = 15000
+): GroupTimelineResponse | null {
+  const hit = timelineCache.get(`${groupId}:${spanSec}`);
+  if (!hit) return null;
+  if (Date.now() - hit.fetchedAt > maxAgeMs) return null;
+  return hit.data;
+}
+
 export const api = {
   authStatus: () => reqJSON<AuthStatus>("/api/v1/auth/status"),
   login: (username: string, password: string) =>
@@ -41,10 +54,28 @@ export const api = {
     }),
   logout: () => reqJSON<{ ok: boolean }>("/api/v1/auth/logout", { method: "POST" }),
   overview: () => reqJSON<OverviewResponse>("/api/v1/overview"),
-  timeline: (groupId: string, fromTS: number, toTS: number) =>
-    reqJSON<GroupTimelineResponse>(
-      `/api/v1/timeline/${encodeURIComponent(groupId)}?from=${fromTS}&to=${toTS}`
-    ),
+  timeline: async (
+    groupId: string,
+    fromTS: number,
+    toTS: number,
+    opts?: { signal?: AbortSignal; bypassCache?: boolean }
+  ) => {
+    const spanSec = Math.max(0, toTS - fromTS);
+    const nowSec = Math.floor(Date.now() / 1000);
+    const isRelativeRecent = Math.abs(nowSec - toTS) <= 15;
+    if (!opts?.bypassCache && isRelativeRecent) {
+      const cached = getCachedTimeline(groupId, spanSec, 4000);
+      if (cached) return cached;
+    }
+    const res = await reqJSON<GroupTimelineResponse>(
+      `/api/v1/timeline/${encodeURIComponent(groupId)}?from=${fromTS}&to=${toTS}`,
+      opts?.signal ? { signal: opts.signal } : undefined
+    );
+    if (isRelativeRecent) {
+      timelineCache.set(`${groupId}:${spanSec}`, { data: res, fetchedAt: Date.now() });
+    }
+    return res;
+  },
   events: (groupId?: string) => {
     const q = groupId ? `?group_id=${encodeURIComponent(groupId)}` : "";
     return reqJSON<{ events: FaultEvent[] }>(`/api/v1/events${q}`);
