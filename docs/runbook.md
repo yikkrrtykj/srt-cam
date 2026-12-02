@@ -1,56 +1,68 @@
-# Field runbook — SRT bidirectional relay
+# 现场排障手册 — SRT-CAM V4
 
-## First response to a report
+## 1. 收到异常反馈后的首轮核查
 
-1. Ask which CAM, symptom (no picture / disconnect / black / freeze / artifacts), whether sending and receiving vMix are on, and whether that CAM is expected to be active.
-2. `docker inspect -f '{{.State.Status}} restarts={{.RestartCount}}' srt-cam6` and `docker logs --since 2m --tail 60 srt-cam6`.
-3. `sudo srt-status -s 6`: check sampled input/output. Counts reflect UDP packets matching these ports; they are not codec health, SRT handshake success, or measured network loss.
-4. If input missing, verify upstream sender then capture only that channel; if output missing, verify receiver requests and logs. If both flow, request end-point SRT metrics and check video decode.
+1. 确认涉及的信号名称、节点（如 `vps-1`）与通道（如 `srt-cam1`），以及异常现象（黑屏、无信号、花屏、卡顿、断流）。
+2. 检查容器与控制面状态：
+   ```bash
+   docker inspect -f '{{.State.Status}} restarts={{.RestartCount}}' srt-cam1
+   docker logs --since 2m --tail 60 srt-cam1
+   ```
+3. 直接读取该通道原生引擎统计（`srt-cam1..10` 对应本机回环 `28001..28010`）：
+   ```bash
+   curl -s http://127.0.0.1:28001/v1/stats | jq .
+   ```
 
-## Safe targeted diagnostics
+---
+
+## 2. 关键指标判读（分层定位）
+
+### 推流段（`ingest`）
+- `ingest.connected == false` 或 `ingest.mbps < 0.1`：发端编码器（如现场 Makito X4 / vMix）未连通当前 VPS 的入站端口（`UDP 20001..20010`）。
+- `ingest.pkt_retrans_total` 增长但 `ingest.pkt_dropped_total == 0`：网络有抖动，但 SRT ARQ 重传已成功救回，未产生画面损坏。
+- `ingest.pkt_dropped_total` 增长：发端到 VPS 丢包已超过 `ingest.tsbpd_ms` 缓冲窗口。检查发端网络质量，并确认 SRT Latency ≥ `4 × RTT`。
+- `ingest.is_bonding == true`：查看 `ingest.bonding_members[]` 中各成员链路的 `status`（`running`/`idle`/`broken`）、`rtt_ms` 与 `pkt_dropped_total`，可精确定位单条运营商线路劣化。
+
+### 中转节点与应用层队列（`socket_buf` / `app` / 宿主机 UDP）
+- `socket_buf.capped == true`：宿主机内核 `net.core.rmem_max` 或 `net.core.wmem_max` 小于引擎申请的 32 MB，高码率突发时易产生内核丢包。立即执行：
+  ```bash
+  sudo bash scripts/init-node.sh --tune-only
+  ```
+  > 注：新参数对后续新建的 SRT 会话立即生效，如需当前通道立即应用可在维护窗口重置该通道容器。
+- `app.send_err_pkts` 或 `app.queue_drop_pkts` 增长：查看 `app.last_error` 与 `app.queue_depth / app.queue_cap`，说明出站拉流端消费阻塞或下行链路严重拥塞，导致有界环形队列发生背压弃包（入站不受影响，不会反向拖死发端）。
+- 检查宿主机内核级 UDP 缓冲溢出：
+  ```bash
+  grep '^Udp:' /proc/net/snmp
+  ss -uanmp | grep -E ':(20001|21001)[[:space:]]'
+  ```
+
+### 拉流段（`egress`）
+- `egress.connected == false` 且 `egress.mbps == 0`（同时 `ingest.mbps > 0`）：发端推流正常，接收端解码器未连接或拉流地址/端口/密码不匹配（控制台显示「待拉流」）。
+- `egress.pkt_dropped_total` 或 `egress.pkt_nak_total` 持续增长：VPS 至收端网络存在丢包或带宽不足；入站与出站为完全独立的两个 SRT 会话，请分别排查两段网络。
+
+---
+
+## 3. 安全抓包诊断（按单通道）
 
 ```bash
-# CAM6 input UDP from Shanghai
-sudo timeout -s INT 10 tcpdump -ni any -l -c 30 'udp and port 21116'
-# CAM6 SRT receiver side to Egypt
-sudo timeout -s INT 10 tcpdump -ni any -l -c 30 'udp and port 11116'
-# Socket buffer drops (compare values at two different times)
-grep '^Udp:' /proc/net/snmp
-sudo ss -uanmp | grep -E ':(21116|11116)[[:space:]]'
+# 检查 srt-cam1 入站推流 UDP（默认 20001）
+sudo timeout -s INT 10 tcpdump -ni any -l -c 30 'udp and port 20001'
+
+# 检查 srt-cam1 出站拉流 UDP（默认 21001）
+sudo timeout -s INT 10 tcpdump -ni any -l -c 30 'udp and port 21001'
+
+# 检查预览旁路与视频流存活状态
+curl -s http://127.0.0.1:28001/v1/healthz | jq .
 ```
 
-Reality on the same VPS can cause SRT UDP between `srt-live-transmit` and sing-box to appear on `lo`. Do not conclude a source is offline just because no corresponding media packets appear on `ens3`. `tcpdump` **0 captured** is not sufficient to infer the SRT source state, and `packets received by filter` is not media-packet count.
+> 若服务器本机存在代理或隧道，入站/出站流量可能出现在 `lo` 接口，控制台会自动标记 `LO` 提示，排查时请勿仅在公网网卡抓取。
 
-## Interpreting `srt-live-transmit` logs
+---
 
-- `Accepted SRT source connection`: sender had connected; not proof of current continuity.
-- `received` grows: relay process accepted source bytes during the interval.
-- `sent` grows: relay process delivered some bytes to target socket; not proof that receiving vMix decoded video.
-- `lost` grows while `sent=0`: target may be absent; **not** a network loss-rate measurement.
-- `RCV-DROPPED`: late/drop event on a SRT receiving socket. The Gateway has two separate SRT sessions; a receiver can show zero loss even when upstream video content has already been impaired.
+## 4. 上播前验收清单
 
-## Planned improvements (not in v0.1)
-
-Accurate per-SRT-session SRT stats (RTT, retransmit, skipped/late, session state) require verified `srt-live-transmit` statistics support and a planned config change. Do not silently turn the snapshot estimator into automated failover or restart logic. Future Feishu alerts require an event schedule/expected-active map and debouncing.
-
-## Deployment acceptance
-
-Before live-event approval: verify 10 listeners, correct firewall exposure, one real vMix push/pull per desired direction, bidirectional stability and end-to-end picture quality, recovery on sender and receiver disconnect, and failure behavior when VPS/relevant ISP is unavailable. Two VPS in different networks are needed for genuine primary/backup; this repo only deploys a **single** independent relay host per installation.
-
-## Native SRT protocol diagnostics (opt-in, one channel)
-
-In a test/maintenance window, enable JSON counters on only CAM1, preserving 21111/11111 and the SRT URLs:
-
-```bash
-cd ~/srt-cam && git pull --ff-only
-sudo bash install.sh --status-only
-python3 scripts/enable-native-stats.py --cam 1              # dry run; no changes
-sudo python3 scripts/enable-native-stats.py --cam 1 --apply # restart ONLY CAM1
-sudo srt-status --srt 1 --minutes 2
-```
-
-**Interruption:** `--apply` backs up the ACTIVE Compose file (located from Docker labels), validates it, then force-recreates only CAM1. The original Compose project name is preserved. On failure it attempts to restore the original YAML/container. This is not a hot toggle; only do it during approved tests. The script refuses unfamiliar images, commands, and Compose layouts.
-
-Native `-stats:3000` means **every 3000 media packets**, not milliseconds. Reports go as JSON to normal Docker logs. SOURCE (21111) is the SRT receiver, TARGET (11111) is the SRT sender. Both have independent RTT and loss recovery. Output includes per-report interval `packetsLost`, `packetsRetransmitted`, `packetsDropped` and RX `msTsbPdDelay`. Values are not Internet loss percentages, and `msTsbPdDelay` does not prove remote vMix configuration. Idle/legacy streams show `NO STATS`, not zero loss. No new ports, dashboard or permanent capture.
-
-The original `srt-status -s 6` UDP estimate is unchanged.
+1. 执行 `sudo bash scripts/init-node.sh --tune-only`，确认 `rmem_max` 与 `wmem_max` 均为 `33554432`，控制台各通道显示 `缓冲 32 MB ✓`。
+2. 确认防火墙与云厂商安全组已放行 `UDP 20001–20010`、`UDP 21001–21010` 及控制台 TCP 端口。
+3. 使用真实编码器与解码器完成推拉流压测，确认连续运行期间 `src_dropped == 0`、`dst_dropped == 0`、`app.send_err_pkts == 0`、`app.queue_drop_pkts == 0` 且视频帧率稳定。
+4. 验证故障隔离：断开拉流端时确认推流端码率不受影响且出站独立归零；恢复拉流端后自动续传。
+5. 如部署主备双 VPS，验证两台节点位于不同机房/线路并在控制台完成集群 Token 聚合。

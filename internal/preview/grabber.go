@@ -92,8 +92,8 @@ func NewManager(targets []config.PreviewTarget) *Manager {
 	}
 }
 
-// SyncEventSheet registers zero-config local preview tap URLs (http://127.0.0.1:<inPort+8000>/ts)
-// for local Mode A srt-relay legs whenever not overridden by explicit config.Previews.
+// SyncEventSheet registers zero-config local preview tap URLs (http://127.0.0.1:<inPort+8000>/v1/ts)
+// for local srt-engine channels whenever not overridden by explicit config.Previews.
 func (m *Manager) SyncEventSheet(localNodeID string, sheet config.EventSheet) {
 	next := make(map[string]config.PreviewTarget, len(m.explicit)+10)
 	for cid, t := range m.explicit {
@@ -110,7 +110,7 @@ func (m *Manager) SyncEventSheet(localNodeID string, sheet config.EventSheet) {
 			if (leg.InPort >= 20001 && leg.InPort <= 20100) || (leg.InPort >= 21111 && leg.InPort <= 21200) {
 				next[leg.ChannelID] = config.PreviewTarget{
 					ChannelID:   leg.ChannelID,
-					InputURL:    fmt.Sprintf("http://127.0.0.1:%d/ts", leg.InPort+8000),
+					InputURL:    fmt.Sprintf("http://127.0.0.1:%d/v1/ts", leg.InPort+8000),
 					IntervalSec: 5,
 				}
 			}

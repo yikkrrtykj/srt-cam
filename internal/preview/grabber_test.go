@@ -2,17 +2,17 @@ package preview
 
 import (
 	"context"
-	"net"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os/exec"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/yikkrrtykj/srt-cam/internal/config"
 	"github.com/yikkrrtykj/srt-cam/internal/model"
-	"github.com/yikkrrtykj/srt-cam/internal/relaytee"
 )
 
 func TestHTTPSnapshotGrabberAndOnDemandTouch(t *testing.T) {
@@ -46,9 +46,9 @@ func TestHTTPSnapshotGrabberAndOnDemandTouch(t *testing.T) {
 }
 
 func TestSyncEventSheetAutoPreviewAndHealthzPreflight(t *testing.T) {
-	// Mock local srt-relayd preview tap reporting flowing=true on /healthz
+	// Mock local srt-engine preview tap reporting flowing=true on /v1/healthz
 	tap := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/healthz" {
+		if r.URL.Path == "/v1/healthz" {
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"ok":true,"flowing":true,"packets":42}`))
 			return
@@ -75,14 +75,14 @@ func TestSyncEventSheetAutoPreviewAndHealthzPreflight(t *testing.T) {
 	autoTarget, okRelay := mgr.targets["srt-cam5"]
 	mgr.mu.RUnlock()
 
-	if !okNew || newTarget.InputURL != "http://127.0.0.1:28001/ts" {
-		t.Fatalf("v4 preview target = (%v, %+v), want http://127.0.0.1:28001/ts", okNew, newTarget)
+	if !okNew || newTarget.InputURL != "http://127.0.0.1:28001/v1/ts" {
+		t.Fatalf("v4 preview target = (%v, %+v), want http://127.0.0.1:28001/v1/ts", okNew, newTarget)
 	}
-	if !okRelay || autoTarget.InputURL != "http://127.0.0.1:29115/ts" {
-		t.Fatalf("alt preview target = (%v, %+v), want http://127.0.0.1:29115/ts", okRelay, autoTarget)
+	if !okRelay || autoTarget.InputURL != "http://127.0.0.1:29115/v1/ts" {
+		t.Fatalf("alt preview target = (%v, %+v), want http://127.0.0.1:29115/v1/ts", okRelay, autoTarget)
 	}
-	if !mgr.isLocalTapFlowing(context.Background(), tap.URL+"/ts") {
-		t.Fatalf("expected /healthz preflight flowing=true")
+	if !mgr.isLocalTapFlowing(context.Background(), tap.URL+"/v1/ts") {
+		t.Fatalf("expected /v1/healthz preflight flowing=true")
 	}
 }
 
@@ -133,7 +133,7 @@ func TestParseFFmpegVideoMeta(t *testing.T) {
 	}{
 		{
 			name: "1080p59.94 h264 + aac 48k 179k stereo",
-			input: "Input #0, mpegts, from 'http://127.0.0.1:28001/ts':\n" +
+			input: "Input #0, mpegts, from 'http://127.0.0.1:28001/v1/ts':\n" +
 				"  Stream #0:0[0x100]: Video: h264 (High) ([27][0][0][0] / 0x001B), yuv420p(tv, bt709, progressive), 1920x1080 [SAR 1:1 DAR 16:9], 59.94 fps, 59.94 tbr, 90k tbn\n" +
 				"  Stream #0:1[0x101]: Audio: aac (LC) ([15][0][0][0] / 0x000F), 48000 Hz, stereo, fltp, 179 kb/s\n" +
 				"Output #0, image2pipe, to 'pipe:1':\n" +
@@ -178,64 +178,93 @@ func TestParseFFmpegVideoMeta(t *testing.T) {
 	}
 }
 
-func TestEndToEndFFmpegKeyframeFromRelayTee(t *testing.T) {
+func TestEndToEndFFmpegKeyframeFromEnginePreviewTap(t *testing.T) {
 	ffPath, err := exec.LookPath("ffmpeg")
 	if err != nil {
 		t.Skip("ffmpeg not installed; skipping live MPEG-TS keyframe integration test")
 	}
 
-	// Sink UDP socket representing egress srt-live-transmit
-	egressAddr, err := net.ResolveUDPAddr("udp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	egressConn, err := net.ListenUDP("udp", egressAddr)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer egressConn.Close()
-
 	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 	defer cancel()
 
-	// Drain egress packets in background
-	go func() {
-		buf := make([]byte, 4096)
-		for {
-			if _, _, err := egressConn.ReadFromUDP(buf); err != nil {
-				return
-			}
-		}
-	}()
-
-	tee, err := relaytee.New(relaytee.Config{
-		ListenAddr:    "127.0.0.1:0",
-		EgressAddr:    egressConn.LocalAddr().String(),
-		HTTPAddr:      "127.0.0.1:0",
-		StreamTimeout: 8 * time.Second,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := tee.Start(ctx); err != nil {
-		t.Fatal(err)
-	}
-
-	// Generate a real live H.264 + AAC 48kHz MPEG-TS stream with 2-second GOP (60 frames @ 30fps)
+	// Generate a real live H.264 + AAC 48kHz MPEG-TS stream to stdout and fan it into mock /v1/ts.
 	encCmd := exec.CommandContext(ctx, ffPath,
 		"-nostdin", "-loglevel", "error",
 		"-re", "-f", "lavfi", "-i", "smptebars=size=1280x720:rate=30",
 		"-re", "-f", "lavfi", "-i", "sine=frequency=1000:sample_rate=48000",
 		"-pix_fmt", "yuv420p",
 		"-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
-		"-b:v", "12000k", "-g", "60", "-keyint_min", "60",
+		"-b:v", "4000k", "-g", "60", "-keyint_min", "60",
 		"-c:a", "aac", "-b:a", "192k", "-ac", "2", "-ar", "48000",
-		"-f", "mpegts", "udp://"+tee.BoundUDPAddr()+"?pkt_size=1316",
+		"-f", "mpegts", "pipe:1",
 	)
+	stdout, err := encCmd.StdoutPipe()
+	if err != nil {
+		t.Fatalf("stdout pipe: %v", err)
+	}
 	if err := encCmd.Start(); err != nil {
 		t.Fatalf("start ffmpeg test encoder: %v", err)
 	}
 	defer func() { _ = encCmd.Process.Kill(); _ = encCmd.Wait() }()
+
+	var subMu sync.Mutex
+	subs := map[chan []byte]struct{}{}
+	go func() {
+		buf := make([]byte, 1316)
+		for {
+			n, err := io.ReadAtLeast(stdout, buf, 188)
+			if n > 0 {
+				pkt := append([]byte(nil), buf[:n]...)
+				subMu.Lock()
+				for ch := range subs {
+					select {
+					case ch <- pkt:
+					default:
+					}
+				}
+				subMu.Unlock()
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+
+	tapSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/healthz":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true,"flowing":true,"packets":100}`))
+		case "/v1/ts":
+			ch := make(chan []byte, 256)
+			subMu.Lock()
+			subs[ch] = struct{}{}
+			subMu.Unlock()
+			defer func() {
+				subMu.Lock()
+				delete(subs, ch)
+				subMu.Unlock()
+			}()
+			w.Header().Set("Content-Type", "video/mp2t")
+			fl, _ := w.(http.Flusher)
+			for {
+				select {
+				case <-r.Context().Done():
+					return
+				case pkt := <-ch:
+					if _, err := w.Write(pkt); err != nil {
+						return
+					}
+					if fl != nil {
+						fl.Flush()
+					}
+				}
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer tapSrv.Close()
 
 	// Join mid-GOP (~500ms after encoder starts) to verify real-world mid-stream keyframe grab
 	time.Sleep(500 * time.Millisecond)
@@ -243,7 +272,7 @@ func TestEndToEndFFmpegKeyframeFromRelayTee(t *testing.T) {
 	mgr := NewManager([]config.PreviewTarget{
 		{
 			ChannelID:   "srt-cam5",
-			InputURL:    "http://" + tee.BoundHTTPAddr() + "/ts",
+			InputURL:    tapSrv.URL + "/v1/ts",
 			IntervalSec: 5,
 		},
 	})

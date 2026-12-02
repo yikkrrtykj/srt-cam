@@ -1,7 +1,6 @@
 # Compiled binaries
 /srt-camd
-/srt-passd
-/srt-relayd
+/srt-engine
 /bin/
 
 # Local production secrets (keep *.example.json tracked)

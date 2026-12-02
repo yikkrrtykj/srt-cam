@@ -55,6 +55,10 @@ func TestStoreInsertQueryAndPrune(t *testing.T) {
 			PathMedium:     "WAN",
 			HasNativeStats: true,
 			VideoFPS:       59.94,
+			AppSentPkts:    248,
+			AppSendErrs:    1,
+			AppQueueDrops:  2,
+			BufCapped:      true,
 			FaultCode:      model.FaultHealthy,
 			FaultLayer:     "none",
 		}
@@ -70,8 +74,8 @@ func TestStoreInsertQueryAndPrune(t *testing.T) {
 	if len(got) != 10 {
 		t.Fatalf("got %d samples, want 10", len(got))
 	}
-	if got[0].SrcPackets != 250 || got[0].SrcLinkBWMbps != 48.5 || got[0].SrcBufMs != 185.0 || got[0].SrcBytes != 340000 || got[0].SrcBelated != 1 || got[0].SrcMaxBWMbps != 100.0 || got[0].SrcReconnects != 1 || got[0].DstBufMs != 12.5 || got[0].DstBytes != 339000 || got[0].VideoFPS != 59.94 {
-		t.Fatalf("unexpected extended metrics round-trip: %+v", got[0])
+	if got[0].SrcPackets != 250 || got[0].SrcLinkBWMbps != 48.5 || got[0].SrcBufMs != 185.0 || got[0].SrcBytes != 340000 || got[0].SrcBelated != 1 || got[0].SrcMaxBWMbps != 100.0 || got[0].SrcReconnects != 1 || got[0].DstBufMs != 12.5 || got[0].DstBytes != 339000 || got[0].VideoFPS != 59.94 || got[0].AppSentPkts != 248 || got[0].AppSendErrs != 1 || got[0].AppQueueDrops != 2 || !got[0].BufCapped {
+		t.Fatalf("unexpected extended/V4 metrics round-trip: %+v", got[0])
 	}
 
 	// Open & close a fault event

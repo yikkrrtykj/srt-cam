@@ -1,5 +1,5 @@
 [Unit]
-Description=SRT-CAM v2 Control Plane & Telemetry Observer (decoupled from media data plane)
+Description=SRT-CAM V4 Control Plane & Telemetry Observer (decoupled from Rust srt-engine data plane)
 After=network-online.target docker.service
 Wants=network-online.target
 

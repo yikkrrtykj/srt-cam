@@ -2,12 +2,14 @@ package collector
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 )
 
@@ -187,4 +189,36 @@ func (d *DockerClient) Stop(ctx context.Context, name string, timeoutSec int) er
 	}
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 	return fmt.Errorf("docker stop %s: HTTP %d (%s)", name, resp.StatusCode, string(body))
+}
+
+// DemuxDockerStream decodes Docker's 8-byte multiplexed stdout/stderr log framing
+// (used only when operators inspect human-readable container logs in the UI).
+// If the stream is plain TTY text without framing, it is returned as-is.
+func DemuxDockerStream(raw []byte) string {
+	if len(raw) < 8 {
+		return string(raw)
+	}
+	isFramed := (raw[0] == 1 || raw[0] == 2) && raw[1] == 0 && raw[2] == 0 && raw[3] == 0
+	if !isFramed {
+		return string(raw)
+	}
+	var b strings.Builder
+	b.Grow(len(raw))
+	i := 0
+	for i+8 <= len(raw) {
+		streamType := raw[i]
+		if (streamType != 1 && streamType != 2 && streamType != 0) || raw[i+1] != 0 || raw[i+2] != 0 || raw[i+3] != 0 {
+			b.Write(raw[i:])
+			break
+		}
+		size := int(binary.BigEndian.Uint32(raw[i+4 : i+8]))
+		i += 8
+		if size < 0 || i+size > len(raw) {
+			b.Write(raw[i:])
+			break
+		}
+		b.Write(raw[i : i+size])
+		i += size
+	}
+	return b.String()
 }

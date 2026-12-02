@@ -2,7 +2,6 @@ package collector
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"math"
 	"net/http"
@@ -12,40 +11,33 @@ import (
 	"github.com/yikkrrtykj/srt-cam/internal/config"
 	"github.com/yikkrrtykj/srt-cam/internal/diagnosis"
 	"github.com/yikkrrtykj/srt-cam/internal/model"
-	"github.com/yikkrrtykj/srt-cam/internal/relaytee"
 )
 
-// Collector gathers local host metrics and SRT relay channel telemetry.
+// Collector gathers local host metrics and native Rust srt-engine telemetry via loopback HTTP API.
 type Collector struct {
-	cfg         config.NodeConfig
-	docker      *DockerClient
-	host        *HostCollector
-	httpClient  *http.Client
-	relayClient *http.Client
+	cfg          config.NodeConfig
+	docker       *DockerClient
+	host         *HostCollector
+	engineClient *http.Client
 
-	mu            sync.Mutex
-	prevRestarts  map[string]int
-	cursors       map[string]ParseCursors
-	lastSrcPeerIP map[string]string
-	lastDstPeerIP map[string]string
-	demoStopped   map[string]bool
-	demoStart     time.Time
+	mu           sync.Mutex
+	prevRestarts map[string]int
+	engineDelta  *EngineDeltaTracker
+	demoStopped  map[string]bool
+	demoStart    time.Time
 }
 
 // New creates a Collector for the local VPS node.
 func New(cfg config.NodeConfig) *Collector {
 	return &Collector{
-		cfg:           cfg,
-		docker:        NewDockerClient(cfg.DockerSocket),
-		host:          NewHostCollector(cfg.NodeID),
-		httpClient:    &http.Client{Timeout: 2 * time.Second},
-		relayClient:   &http.Client{Timeout: 250 * time.Millisecond},
-		prevRestarts:  make(map[string]int),
-		cursors:       make(map[string]ParseCursors),
-		lastSrcPeerIP: make(map[string]string),
-		lastDstPeerIP: make(map[string]string),
-		demoStopped:   make(map[string]bool),
-		demoStart:     time.Now(),
+		cfg:          cfg,
+		docker:       NewDockerClient(cfg.DockerSocket),
+		host:         NewHostCollector(cfg.NodeID),
+		engineClient: &http.Client{Timeout: 500 * time.Millisecond},
+		prevRestarts: make(map[string]int),
+		engineDelta:  NewEngineDeltaTracker(),
+		demoStopped:  make(map[string]bool),
+		demoStart:    time.Now(),
 	}
 }
 
@@ -128,24 +120,16 @@ func demoLogsText(nodeID, channelID string, now time.Time) string {
 	t := func(offsetSec int) string {
 		return now.Add(-time.Duration(offsetSec) * time.Second).UTC().Format(time.RFC3339)
 	}
-	return fmt.Sprintf(`%s Media path: 'srt://:20001?rcvbuf=33554432' --> 'srt://:21001?rcvbuf=33554432'
-%s Accepted SRT source connection from 198.51.100.21:54312
-%s Accepted SRT target connection from 203.0.113.45:61204
-%s {"sid":101,"link":{"rtt":46.2},"recv":{"packets":1500,"packetsLost":0,"packetsRetransmitted":0,"packetsDropped":0,"msTsbPdDelay":250,"mbitRate":12.1},"send":{"packets":0}}
-%s {"sid":202,"link":{"rtt":53.8},"recv":{"packets":0},"send":{"packets":1500,"packetsLost":0,"packetsRetransmitted":0,"packetsDropped":0,"mbitRate":12.1}}
-%s SND-DROPPED: 7 packets dropped on target socket (rtt=380ms, node=%s)
-%s {"sid":202,"link":{"rtt":381.4},"recv":{"packets":0},"send":{"packets":1500,"packetsLost":44,"packetsRetransmitted":48,"packetsDropped":7,"mbitRate":11.8}}
-%s {"sid":101,"link":{"rtt":45.1},"recv":{"packets":1500,"packetsLost":0,"packetsRetransmitted":0,"packetsDropped":0,"msTsbPdDelay":250,"mbitRate":12.2},"send":{"packets":0}}
-%s {"sid":202,"link":{"rtt":52.9},"recv":{"packets":0},"send":{"packets":1500,"packetsLost":0,"packetsRetransmitted":1,"packetsDropped":0,"mbitRate":12.2}}`,
-		t(1400),
+	return fmt.Sprintf(`%s [srt-engine] started srt-engine/4.0.0 (libsrt 1.5.4) channel=%s ingest=0.0.0.0:20001 egress=listener://0.0.0.0:21001 bonding=Auto api=http://127.0.0.1:28001 queue_cap=512 enc=false
+%s [srt-engine] ingest connected peer=198.51.100.41 group=true mode=broadcast rcvbuf=33554432/33554432 (capped=false)
+%s [srt-engine] egress connected peer=203.0.113.21 group=false mode=single sndbuf=33554432/33554432 (capped=false) flushed_stale=0
+%s [srt-engine] egress session ended: SRT error 6001 (sys=0): async send buffer full (node=%s)
+%s [srt-engine] egress connected peer=203.0.113.21 group=false mode=single sndbuf=33554432/33554432 (capped=false) flushed_stale=2`,
+		t(1400), channelID,
 		t(1395),
 		t(1394),
-		t(600),
-		t(599),
 		t(460), nodeID,
-		t(458),
-		t(12),
-		t(10),
+		t(455),
 	)
 }
 
@@ -278,95 +262,23 @@ func (c *Collector) collectRelay(
 	}
 
 	if info.Running {
-		logText, err := c.docker.RecentLogs(ctx, cid, 120, 400)
-		if err == nil {
-			c.mu.Lock()
-			prevCur := c.cursors[cid]
-			cachedSrcIP := c.lastSrcPeerIP[cid]
-			cachedDstIP := c.lastDstPeerIP[cid]
-			c.mu.Unlock()
-
-			parsed := ParseSRTLogsWithCursors(logText, now, 30*time.Second, prevCur)
-
-			c.mu.Lock()
-			nextCur := prevCur
-			if !parsed.SrcLastTS.IsZero() && parsed.SrcLastTS.After(nextCur.SrcStatsTS) {
-				nextCur.SrcStatsTS = parsed.SrcLastTS
+		if apiPort := engineAPIPort(leg.InPort); apiPort > 0 {
+			baseURL := fmt.Sprintf("http://127.0.0.1:%d", apiPort)
+			if stats, err := FetchEngineStats(ctx, c.engineClient, baseURL); err == nil {
+				c.mu.Lock()
+				c.engineDelta.Apply(cid, stats, &sample)
+				c.mu.Unlock()
 			}
-			if !parsed.DstLastTS.IsZero() && parsed.DstLastTS.After(nextCur.DstStatsTS) {
-				nextCur.DstStatsTS = parsed.DstLastTS
-			}
-			if !parsed.SrcConnLastTS.IsZero() && parsed.SrcConnLastTS.After(nextCur.SrcConnTS) {
-				nextCur.SrcConnTS = parsed.SrcConnLastTS
-			}
-			if !parsed.DstConnLastTS.IsZero() && parsed.DstConnLastTS.After(nextCur.DstConnTS) {
-				nextCur.DstConnTS = parsed.DstConnLastTS
-			}
-			c.cursors[cid] = nextCur
-
-			if !parsed.SrcConnected {
-				delete(c.lastSrcPeerIP, cid)
-				cachedSrcIP = ""
-			} else if parsed.SrcPeerIP != "" {
-				c.lastSrcPeerIP[cid] = parsed.SrcPeerIP
-				cachedSrcIP = parsed.SrcPeerIP
-			}
-			if !parsed.DstConnected {
-				delete(c.lastDstPeerIP, cid)
-				cachedDstIP = ""
-			} else if parsed.DstPeerIP != "" {
-				c.lastDstPeerIP[cid] = parsed.DstPeerIP
-				cachedDstIP = parsed.DstPeerIP
-			}
-			c.mu.Unlock()
-
-			sample.HasNativeStats = parsed.HasNativeStats
-			sample.SrcConnected = parsed.SrcConnected
-			sample.SrcMbps = parsed.SrcMbps
-			sample.SrcRTTMs = parsed.SrcRTTMs
-			sample.SrcPackets = parsed.SrcPackets
-			sample.SrcLost = parsed.SrcLost
-			sample.SrcRetrans = parsed.SrcRetrans
-			sample.SrcDropped = parsed.SrcDropped
-			sample.SrcBelated = parsed.SrcBelated
-			sample.SrcBytes = parsed.SrcBytes
-			sample.SrcBufMs = parsed.SrcBufMs
-			sample.SrcTSBPDMs = parsed.SrcTSBPDMs
-			sample.SrcLinkBWMbps = parsed.SrcLinkBWMbps
-			sample.SrcMaxBWMbps = parsed.SrcMaxBWMbps
-			sample.SrcReconnects = parsed.SrcReconnects
-			sample.SrcPeerIP = parsed.SrcPeerIP
-			if sample.SrcPeerIP == "" && parsed.SrcConnected {
-				sample.SrcPeerIP = cachedSrcIP
-			}
-			sample.DstConnected = parsed.DstConnected
-			sample.DstMbps = parsed.DstMbps
-			sample.DstRTTMs = parsed.DstRTTMs
-			sample.DstPackets = parsed.DstPackets
-			sample.DstLost = parsed.DstLost
-			sample.DstRetrans = parsed.DstRetrans
-			sample.DstDropped = parsed.DstDropped
-			sample.DstBytes = parsed.DstBytes
-			sample.DstBufMs = parsed.DstBufMs
-			sample.DstLinkBWMbps = parsed.DstLinkBWMbps
-			sample.DstMaxBWMbps = parsed.DstMaxBWMbps
-			sample.DstReconnects = parsed.DstReconnects
-			sample.DstPeerIP = parsed.DstPeerIP
-			if sample.DstPeerIP == "" && parsed.DstConnected {
-				sample.DstPeerIP = cachedDstIP
-			}
-			sample.PathMedium = parsed.PathMedium
 		}
 	} else {
 		c.mu.Lock()
-		delete(c.lastSrcPeerIP, cid)
-		delete(c.lastDstPeerIP, cid)
+		c.engineDelta.Reset(cid)
 		c.mu.Unlock()
 	}
 
-	// Enhance LO/WAN detection from cached peer IPs and /proc/net/udp if available
-	hasLO := sample.PathMedium == "LO" || sample.PathMedium == "WAN+LO"
-	hasWAN := sample.PathMedium == "WAN" || sample.PathMedium == "WAN+LO"
+	// Detect LO/WAN path medium from peer IPs and /proc/net/udp without log scraping.
+	hasLO := false
+	hasWAN := false
 	if sample.SrcPeerIP != "" {
 		classifyIPMedium(sample.SrcPeerIP, &hasLO, &hasWAN)
 	}
@@ -402,42 +314,14 @@ func (c *Collector) collectRelay(
 		sample.PathMedium = "WAN"
 	}
 
-	if info.Running && sample.SrcConnected && sample.SrcMbps >= 0.1 {
-		if fps := c.fetchRelayFPS(ctx, leg.InPort); fps > 0 {
-			sample.VideoFPS = fps
-		}
-	}
-
 	return sample
 }
 
-func (c *Collector) fetchRelayFPS(ctx context.Context, inPort int) float64 {
-	if !((inPort >= 20001 && inPort <= 20100) || (inPort >= 21111 && inPort <= 21200)) {
-		return 0
+func engineAPIPort(inPort int) int {
+	if (inPort >= 20001 && inPort <= 20100) || (inPort >= 21111 && inPort <= 21200) {
+		return inPort + 8000
 	}
-	reqCtx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
-	defer cancel()
-	url := fmt.Sprintf("http://127.0.0.1:%d/healthz", inPort+8000)
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, url, nil)
-	if err != nil {
-		return 0
-	}
-	resp, err := c.relayClient.Do(req)
-	if err != nil {
-		return 0
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return 0
-	}
-	var snap relaytee.HealthSnapshot
-	if err := json.NewDecoder(resp.Body).Decode(&snap); err != nil {
-		return 0
-	}
-	if !snap.Flowing || snap.VideoFPS <= 0 {
-		return 0
-	}
-	return snap.VideoFPS
+	return 0
 }
 
 // collectDemo generates realistic bidirectional broadcast telemetry (including a periodic
@@ -497,7 +381,7 @@ func (c *Collector) collectDemo(sheet config.EventSheet) (model.NodeLiveStatus, 
 				ProcessState:   procState,
 				RestartCount:   0,
 				UptimeSec:      uptime,
-				EngineVersion:  "4.0.0-demo",
+				EngineVersion:  "srt-engine/4.0.0",
 				HasNativeStats: !stopped,
 				PathMedium:     "WAN",
 				SrcBufReqBytes: 33554432,
@@ -520,6 +404,7 @@ func (c *Collector) collectDemo(sheet config.EventSheet) (model.NodeLiveStatus, 
 				s.SrcBytes = int64(s.SrcMbps * 250000)
 				s.DstBytes = int64(s.DstMbps * 250000)
 				s.AppSentBytes = s.DstBytes
+				s.QueueDepth = 2
 				s.SrcRTTMs = 38.0 + 4.0*math.Sin(elapsed/7.0+float64(idx))
 				s.DstRTTMs = 46.0 + 5.0*math.Cos(elapsed/9.0+float64(idx))
 				s.SrcBufMs = 44.0 + 6.0*math.Sin(elapsed/8.0+float64(idx))
@@ -563,7 +448,7 @@ func (c *Collector) collectDemo(sheet config.EventSheet) (model.NodeLiveStatus, 
 					s.SrcRTTMs = 52.0 + 2.0*math.Sin(elapsed/6.0)
 				}
 
-				// Simulate primary path degradation right before hard outage, and 20s failover window
+				// Simulate native SRT Bonding + primary path degradation & failover window
 				if grp.ID == "en-pgm" && leg.Role == "primary" {
 					if cycle >= 25 && cycle < 40 {
 						s.SrcRetrans = 24
@@ -573,11 +458,39 @@ func (c *Collector) collectDemo(sheet config.EventSheet) (model.NodeLiveStatus, 
 						s.DstMbps = 0
 						s.SrcPackets = 0
 						s.DstPackets = 0
+						s.AppSentPkts = 0
 						s.SrcBytes = 0
 						s.DstBytes = 0
+						s.AppSentBytes = 0
+						s.QueueDepth = 0
 						s.SrcRetrans = 0
 						s.SrcDropped = 0
 						s.SrcConnected = false
+					}
+					if s.SrcConnected {
+						s.BondingMode = "broadcast"
+						s.BondingMembers = []model.BondingMemberStatus{
+							{
+								Token:   101,
+								Status:  "running",
+								PeerIP:  srcPeerIP,
+								Weight:  2,
+								Mbps:    s.SrcMbps,
+								RTTMs:   s.SrcRTTMs,
+								Lost:    s.SrcLost,
+								Dropped: s.SrcDropped,
+							},
+							{
+								Token:   102,
+								Status:  "running",
+								PeerIP:  "198.51.100.42",
+								Weight:  1,
+								Mbps:    s.SrcMbps,
+								RTTMs:   s.SrcRTTMs + 6.5,
+								Lost:    0,
+								Dropped: 0,
+							},
+						}
 					}
 				}
 				if grp.ID == "ob-pgm" && leg.Role == "primary" && cycle >= 40 && cycle <= 62 {
