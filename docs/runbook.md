@@ -1,4 +1,4 @@
-# 现场排障手册 — SRT-CAM V4
+# 现场排障手册 — SRT-CAM V4 (V4.0.1)
 
 ## 1. 收到异常反馈后的首轮核查
 
@@ -8,37 +8,52 @@
    docker inspect -f '{{.State.Status}} restarts={{.RestartCount}}' srt-cam1
    docker logs --since 2m --tail 60 srt-cam1
    ```
-3. 直接读取该通道原生引擎统计（`srt-cam1..10` 对应本机回环 `28001..28010`）：
+3. 直接读取该通道原生引擎统计（只读，不修改 `sample_seq` 或清零计数器；`srt-cam1..10` 对应本机回环 `28001..28010`）：
    ```bash
    curl -s http://127.0.0.1:28001/v1/stats | jq .
    ```
+4. 核对新鲜度与实例 ID：确认 `sampled_at_ms` 紧跟当前 UTC 毫秒时间，且 `instance_id` 未发生意外变更（变更即表示引擎进程重启）。
 
 ---
 
 ## 2. 关键指标判读（分层定位）
 
-### 推流段（`ingest`）
+### 推流段（`ingest` 与 `ingest_bonding`）
 - `ingest.connected == false` 或 `ingest.mbps < 0.1`：发端编码器（如现场 Makito X4 / vMix）未连通当前 VPS 的入站端口（`UDP 20001..20010`）。
 - `ingest.pkt_retrans_total` 增长但 `ingest.pkt_dropped_total == 0`：网络有抖动，但 SRT ARQ 重传已成功救回，未产生画面损坏。
 - `ingest.pkt_dropped_total` 增长：发端到 VPS 丢包已超过 `ingest.tsbpd_ms` 缓冲窗口。检查发端网络质量，并确认 SRT Latency ≥ `4 × RTT`。
-- `ingest.is_bonding == true`：查看 `ingest.bonding_members[]` 中各成员链路的 `status`（`running`/`idle`/`broken`）、`rtt_ms` 与 `pkt_dropped_total`，可精确定位单条运营商线路劣化。
+- **SRT Bonding 分层判读**：当 `ingest_bonding.enabled == true` 时：
+  - `ingest.mbps` / `ingest_bonding.native_group.unique_mbps` 为**去重后逻辑媒体码率**；`ingest_bonding.path_total_mbps` 为**各物理成员码率合计**（双发 Broadcast 下约等于 2 倍媒体码率，属正常冗余开销）。
+  - `ingest.pkt_dropped_total` / `ingest_bonding.native_group.group_drop_pkts_total` 为**组级未恢复弃包**；若单条成员 `status == "broken"` 或 `path_total_dropped > 0` 而组弃包为 `0`，说明冗余链路已成功保护（控制台显示「成员异常」而非「严重丢包」）。
 
-### 中转节点与应用层队列（`socket_buf` / `app` / 宿主机 UDP）
-- `socket_buf.capped == true`：宿主机内核 `net.core.rmem_max` 或 `net.core.wmem_max` 小于引擎申请的 32 MB，高码率突发时易产生内核丢包。立即执行：
+### 中转节点、应用层守恒与内部耗时（`socket_buf` / `app` / `latency` / 宿主机 UDP）
+- **应用层收发守恒核验**：确认 `app.conservation_ok == true`（`pkt_imbalance == 0` 且 `byte_imbalance == 0`），满足：
+  `rx_ok = tx_ok + tx_failed + queue_drop + reconnect_flush + shutdown_drop + queue_pending + inflight`。
+- **`app.tx_failed_pkts` 或 `app.queue_drop_pkts` 增长**：查看 `app.last_error` 与 `app.queue_depth / app.queue_cap`（峰值 `queue_peak`），说明出站拉流端消费阻塞或下行链路严重拥塞，导致有界环形队列背压弃包（入站不受影响，不会反向拖死发端）。
+- **`app.reconnect_flush_pkts` 增长**：表示新拉流端接入时清空队列中过旧的历史积压包以追齐直播边缘，属于**正常保护行为**，不代表发送错误。
+- **`app.connect_errors_total` / `app.rx_errors_total`**：分别记录出站建链失败（Caller 模式）与入站读包错误，与媒体发送失败 `tx_failed_pkts` 严格分离。
+- **`latency`（`queue_wait` / `srt_send` / `ingest_to_egress`）**：仅代表本机转发引擎内部排队与 `srt_sendmsg2` 调用耗时（单位 ms，无样本时为 `null` / `N/A`），**不代表端到端网络延迟或玻璃到玻璃画面延迟**。
+- **`socket_buf.capped == true`**：宿主机内核 `net.core.rmem_max` 或 `net.core.wmem_max` 小于引擎申请的 32 MB。执行：
   ```bash
   sudo bash scripts/init-node.sh --tune-only
   ```
-  > 注：新参数对后续新建的 SRT 会话立即生效，如需当前通道立即应用可在维护窗口重置该通道容器。
-- `app.send_err_pkts` 或 `app.queue_drop_pkts` 增长：查看 `app.last_error` 与 `app.queue_depth / app.queue_cap`，说明出站拉流端消费阻塞或下行链路严重拥塞，导致有界环形队列发生背压弃包（入站不受影响，不会反向拖死发端）。
-- 检查宿主机内核级 UDP 缓冲溢出：
+- **宿主机内核 UDP 溢出**：宿主机级 `UDPRcvbufErrors` 仅在通道同时存在丢包、限幅或 TS 连续性异常时才会归因于该通道，避免误伤同机其他正常通道：
   ```bash
   grep '^Udp:' /proc/net/snmp
   ss -uanmp | grep -E ':(20001|21001)[[:space:]]'
   ```
 
-### 拉流段（`egress`）
-- `egress.connected == false` 且 `egress.mbps == 0`（同时 `ingest.mbps > 0`）：发端推流正常，接收端解码器未连接或拉流地址/端口/密码不匹配（控制台显示「待拉流」）。
-- `egress.pkt_dropped_total` 或 `egress.pkt_nak_total` 持续增长：VPS 至收端网络存在丢包或带宽不足；入站与出站为完全独立的两个 SRT 会话，请分别排查两段网络。
+### MPEG-TS 连续性检测（`ingest_ts` / `egress_ts`）
+- 引擎在主路径零解码检查 188 字节 MPEG-TS 头，输出 `cc_errors_total`、`sync_errors_total`、`tei_errors_total`、`duplicate_packets_total`、`discontinuity_events_total`、`active_pids`、`has_ts_lock`。
+- **排障定位法**：
+  - `ingest_ts.cc_errors_total` 增长：发端编码器输出本身或发端至 VPS 链路存在 TS 连续性中断。
+  - `ingest_ts.cc_errors_total == 0` 但 `egress_ts.cc_errors_total` 增长：说明中转容器内部发生过队列溢出（`queue_drop_pkts`）或重连追直播清空（`reconnect_flush_pkts`）。
+  - **边界说明**：CC 计数器为 4-bit（0–15）模 16 循环，CC 错误数**仅表示检测到 TS 连续性异常事件，不等于精确 UDP/SRT 丢包数或视频丢帧数**。
+
+### 拉流段（`egress` 与 `egress_bonding`）
+- `egress.connected == false` 且 `egress.mbps == 0`（同时 `ingest.mbps > 0`）：发端推流正常，接收端解码器未连接或地址/端口/密码不匹配（控制台显示「待拉流」）。
+- `egress.remote_rcv_stats_status == "unsupported"`：出站侧 `app.tx_ok_pkts` 仅表示本机 `libsrt` 已接受发送，`egress.pkt_lost_total` / `pkt_dropped_total` 为发端基于 NAK 与发送窗口的视角，**无法直接观测远端解码器内部真实解码丢包**。
+- 如同时启用了出站 Bonding（`egress_bonding.enabled == true`），`egress_bonding` 与 `ingest_bonding` 完全独立展示，互不覆盖。
 
 ---
 
@@ -59,10 +74,10 @@ curl -s http://127.0.0.1:28001/v1/healthz | jq .
 
 ---
 
-## 4. 上播前验收清单
+## 4. 上播前与生产上线验收清单
 
-1. 执行 `sudo bash scripts/init-node.sh --tune-only`，确认 `rmem_max` 与 `wmem_max` 均为 `33554432`，控制台各通道显示 `缓冲 32 MB ✓`。
-2. 确认防火墙与云厂商安全组已放行 `UDP 20001–20010`、`UDP 21001–21010` 及控制台 TCP 端口。
-3. 使用真实编码器与解码器完成推拉流压测，确认连续运行期间 `src_dropped == 0`、`dst_dropped == 0`、`app.send_err_pkts == 0`、`app.queue_drop_pkts == 0` 且视频帧率稳定。
-4. 验证故障隔离：断开拉流端时确认推流端码率不受影响且出站独立归零；恢复拉流端后自动续传。
-5. 如部署主备双 VPS，验证两台节点位于不同机房/线路并在控制台完成集群 Token 聚合。
+1. 执行 `srt-camd check-config --config /etc/srt-cam/config.json --events /etc/srt-cam/event-sheet.json --backup` 完成配置备份与无旧 Mode B 核验。
+2. 执行 `sudo bash scripts/init-node.sh --tune-only`，确认 `rmem_max` 与 `wmem_max` 均为 `33554432`，控制台各通道显示 `缓冲 32 MB ✓`。
+3. 确认防火墙与云厂商安全组已放行 `UDP 20001–20010`、`UDP 21001–21010` 及控制台 TCP 端口。
+4. 使用真实 **Haivision Makito X4** 编/解码器完成推拉流压测与双向 SRT Bonding 拔线切换验证，确认 `app.conservation_ok == true`、`src_dropped == 0`、`dst_dropped == 0`、`app.tx_failed_pkts == 0`、`app.queue_drop_pkts == 0`、`ingest_ts.cc_errors_total == 0` 且视频帧率稳定。
+5. 完成 72 小时连续稳定性拷机与双 VPS 跨网主备切换演练，确认无内存增长或遥测漂移后再清理旧版回滚镜像。

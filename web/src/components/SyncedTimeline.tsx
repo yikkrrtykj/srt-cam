@@ -26,6 +26,10 @@ function faultSeverityScore(code: string): number {
     case "UPSTREAM_DEGRADED":
     case "DOWNSTREAM_DEGRADED":
     case "DOWNSTREAM_OFFLINE":
+    case "PATH_MEMBER_DEGRADED":
+    case "APP_EGRESS_ERROR":
+    case "TS_CONTINUITY_ERROR":
+    case "STATS_STALE":
       return 1;
     default:
       return 2;
@@ -470,7 +474,15 @@ export const SyncedTimeline = forwardRef<SyncedTimelineHandle, Props>(function S
           if (primaryLeg) {
             const pSample = nearestSample(primaryLeg.samples, tsSec);
             if (pSample && Math.abs(pSample.ts - tsSec) <= gapThresholdSec) {
-              lines.push(`${legLabel(primaryLeg)}: ${pSample.fault_summary}`);
+              const extras: string[] = [];
+              if ((pSample.peak_src_dropped ?? 0) > 0 || (pSample.peak_dst_dropped ?? 0) > 0) {
+                extras.push(`单窗峰值弃包 入${pSample.peak_src_dropped ?? 0}/出${pSample.peak_dst_dropped ?? 0}`);
+              }
+              if ((pSample.peak_ts_cc_errors ?? 0) > 0) {
+                extras.push(`TS CC 峰值 ${pSample.peak_ts_cc_errors}`);
+              }
+              const suffix = extras.length > 0 ? ` [${extras.join(" · ")}]` : "";
+              lines.push(`${legLabel(primaryLeg)}: ${pSample.fault_summary}${suffix}`);
             }
           }
           if (backupLeg) {

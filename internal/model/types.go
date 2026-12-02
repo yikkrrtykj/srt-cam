@@ -25,6 +25,8 @@ const (
 )
 
 // FaultCode is the deterministic single-channel fault isolation classification.
+// Distinct fault classes (path member, SRT group/protocol, app-layer, MPEG-TS continuity, stale stats)
+// are kept separate and never conflated into a single generic drop alarm.
 type FaultCode string
 
 const (
@@ -37,6 +39,10 @@ const (
 	FaultDownstreamOffline  FaultCode = "DOWNSTREAM_OFFLINE"
 	FaultUpstreamDegraded   FaultCode = "UPSTREAM_DEGRADED"
 	FaultDownstreamDegraded FaultCode = "DOWNSTREAM_DEGRADED"
+	FaultPathMemberDegraded FaultCode = "PATH_MEMBER_DEGRADED"
+	FaultAppEgressError     FaultCode = "APP_EGRESS_ERROR"
+	FaultTSContinuityError  FaultCode = "TS_CONTINUITY_ERROR"
+	FaultStatsStale         FaultCode = "STATS_STALE"
 	FaultTunnelLOWarning    FaultCode = "TUNNEL_LO_WARNING"
 	FaultNoNativeStats      FaultCode = "NO_NATIVE_STATS"
 	FaultNodeUnreachable    FaultCode = "NODE_UNREACHABLE"
@@ -54,16 +60,92 @@ const (
 	SeverityCriticalOutage    GroupSeverity = "CRITICAL_OUTAGE"
 )
 
-// BondingMemberStatus describes one member link inside a native libsrt SRT_GROUP bonded session.
+// BondingMemberStatus describes one physical member link inside a native libsrt SRT_GROUP session.
 type BondingMemberStatus struct {
-	Token     int     `json:"token"`
-	Status    string  `json:"status"` // pending, idle, running, broken
-	PeerIP    string  `json:"peer_ip,omitempty"`
-	Weight    int     `json:"weight,omitempty"`
-	Mbps      float64 `json:"mbps"`
-	RTTMs     float64 `json:"rtt_ms"`
-	Lost      int64   `json:"lost"`
-	Dropped   int64   `json:"dropped"`
+	SocketID    int      `json:"socket_id,omitempty"`
+	Token       int      `json:"token"`
+	Status      string   `json:"status"` // pending, idle, running, broken
+	PeerIP      string   `json:"peer_ip,omitempty"`
+	Weight      int      `json:"weight,omitempty"`
+	JoinedAtMs  int64    `json:"joined_at_ms,omitempty"`
+	SampledAtMs int64    `json:"sampled_at_ms,omitempty"`
+	Valid       bool     `json:"valid"`
+	Mbps        float64  `json:"mbps"`
+	RTTMs       float64  `json:"rtt_ms"`
+	RTTValid    bool     `json:"rtt_valid,omitempty"`
+	PktTotal    int64    `json:"pkt_total,omitempty"`
+	ByteTotal   int64    `json:"byte_total,omitempty"`
+	Lost        int64    `json:"lost"`
+	Retrans     int64    `json:"retrans,omitempty"`
+	Dropped     int64    `json:"dropped"`
+	Belated     *int64   `json:"belated,omitempty"` // nil on egress (unsupported)
+}
+
+// GroupNativeStatsStatus holds native libsrt SRT_GROUP deduplicated counters from srt_bistats(group_id).
+type GroupNativeStatsStatus struct {
+	Supported            bool    `json:"supported"`
+	UniquePkts           int64   `json:"unique_pkts"`
+	UniqueBytes          int64   `json:"unique_bytes"`
+	UniqueMbps           float64 `json:"unique_mbps"`
+	GroupDropPkts        *int64  `json:"group_drop_pkts,omitempty"`
+	GroupDropBytes       *int64  `json:"group_drop_bytes,omitempty"`
+	RemoteRcvStatsStatus string  `json:"remote_rcv_stats_status,omitempty"` // local_receiver | unsupported
+	RemoteRcvDropPkts    *int64  `json:"remote_rcv_drop_pkts,omitempty"`
+	RemoteRcvLossPkts    *int64  `json:"remote_rcv_loss_pkts,omitempty"`
+}
+
+// BondingGroupStatus separates native SRT group stats from physical member link totals for one direction.
+type BondingGroupStatus struct {
+	Enabled          bool                   `json:"enabled"`
+	Direction        string                 `json:"direction"` // ingest | egress
+	Mode             string                 `json:"mode,omitempty"`
+	GroupID          int                    `json:"group_id,omitempty"`
+	GroupState       string                 `json:"group_state,omitempty"` // inactive, connected, degraded, disconnected
+	SampledAtMs      int64                  `json:"sampled_at_ms,omitempty"`
+	Valid            bool                   `json:"valid"`
+	NativeGroup      GroupNativeStatsStatus `json:"native_group"`
+	PathTotalMbps    float64                `json:"path_total_mbps"`
+	PathTotalPkts    int64                  `json:"path_total_pkts"`
+	PathTotalBytes   int64                  `json:"path_total_bytes"`
+	PathTotalLost    int64                  `json:"path_total_lost"`
+	PathTotalRetrans int64                  `json:"path_total_retrans"`
+	PathTotalDropped int64                  `json:"path_total_dropped"`
+	Members          []BondingMemberStatus  `json:"members,omitempty"`
+}
+
+// TSContinuitySample holds per-interval deltas & lock state of lightweight 188-byte MPEG-TS CC checks.
+// NOTE: CC errors indicate detected TS continuity anomalies only, NOT exact UDP/SRT packet or frame drops.
+type TSContinuitySample struct {
+	TSPackets           int64 `json:"ts_packets"`
+	CCErrors            int64 `json:"cc_errors"`
+	SyncErrors          int64 `json:"sync_errors"`
+	TEIErrors           int64 `json:"tei_errors"`
+	DuplicatePackets    int64 `json:"duplicate_packets"`
+	DiscontinuityEvents int64 `json:"discontinuity_events"`
+	AdaptationOnlyPkts  int64 `json:"adaptation_only_pkts"`
+	NullPackets         int64 `json:"null_packets"`
+	NonTSPayloads       int64 `json:"non_ts_payloads"`
+	PartialTSBytes      int64 `json:"partial_ts_bytes"`
+	ActivePIDs          int   `json:"active_pids"`
+	HasTSLock           bool  `json:"has_ts_lock"`
+}
+
+// LatencyMetricSample summarizes an internal relay processing latency metric (nil percentiles => N/A).
+type LatencyMetricSample struct {
+	SamplesTotal  int64    `json:"samples_total"`
+	WindowSamples int      `json:"window_samples"`
+	P50Ms         *float64 `json:"p50_ms,omitempty"`
+	P95Ms         *float64 `json:"p95_ms,omitempty"`
+	P99Ms         *float64 `json:"p99_ms,omitempty"`
+	MaxMs         *float64 `json:"max_ms,omitempty"`
+}
+
+// EngineLatencySample captures internal relay timings only (NOT end-to-end network or glass-to-glass latency).
+type EngineLatencySample struct {
+	QueueWait      LatencyMetricSample `json:"queue_wait"`
+	SrtSend        LatencyMetricSample `json:"srt_send"`
+	IngestToEgress LatencyMetricSample `json:"ingest_to_egress"`
+	QueuePeak      int                 `json:"queue_peak"`
 }
 
 // ChannelSample is a single point-in-time telemetry snapshot for one physical channel leg.
@@ -74,62 +156,107 @@ type ChannelSample struct {
 	ChannelID string      `json:"channel_id"` // e.g., "srt-cam1"
 	Mode      ChannelMode `json:"mode"`
 
-	// Layer 2: container / process health
+	// Layer 2: container / process health & data freshness timestamps
 	ProcessState  string `json:"process_state"` // running, exited, restarting, not_found
 	RestartCount  int    `json:"restart_count"`
 	UptimeSec     int64  `json:"uptime_sec"`
 	EngineVersion string `json:"engine_version,omitempty"`
+	InstanceID    string `json:"instance_id,omitempty"`
+	SampledAtMs   int64  `json:"sampled_at_ms,omitempty"`
+	FetchedAtMs   int64  `json:"fetched_at_ms,omitempty"`
+	StoredAtMs    int64  `json:"stored_at_ms,omitempty"`
+	StatsAgeMs    int64  `json:"stats_age_ms,omitempty"`
+	StatsStale    bool   `json:"stats_stale,omitempty"`
+	StatsStatus   string `json:"stats_status,omitempty"` // ok, stale, unavailable, unsupported
 
 	// Layer 1: upstream (Sender -> Cloud)
-	SrcConnected  bool    `json:"src_connected"`
-	SrcMbps       float64 `json:"src_mbps"`
-	SrcRTTMs      float64 `json:"src_rtt_ms"`
-	SrcPackets    int64   `json:"src_packets,omitempty"`
-	SrcLost       int64   `json:"src_lost"`
-	SrcRetrans    int64   `json:"src_retrans"`
-	SrcDropped    int64   `json:"src_dropped"`
-	SrcBelated    int64   `json:"src_belated,omitempty"`
-	SrcBytes      int64   `json:"src_bytes,omitempty"`
-	SrcBufMs      float64 `json:"src_buf_ms,omitempty"`
-	SrcTSBPDMs    float64 `json:"src_tsbpd_ms"`
-	SrcLinkBWMbps float64 `json:"src_link_bw_mbps,omitempty"`
-	SrcMaxBWMbps  float64 `json:"src_max_bw_mbps,omitempty"`
-	SrcReconnects int64   `json:"src_reconnects,omitempty"`
-	SrcPeerIP     string  `json:"src_peer_ip"`
+	SrcConnected      bool    `json:"src_connected"`
+	SrcMbps           float64 `json:"src_mbps"` // logical media Mb/s (deduplicated under Bonding)
+	IngestLogicalMbps float64 `json:"ingest_logical_mbps,omitempty"`
+	IngestPathMbps    float64 `json:"ingest_path_mbps,omitempty"` // physical aggregate Mb/s
+	SrcRTTMs          float64 `json:"src_rtt_ms"`
+	SrcPackets        int64   `json:"src_packets,omitempty"`
+	SrcLost           int64   `json:"src_lost"`
+	SrcRetrans        int64   `json:"src_retrans"`
+	SrcDropped        int64   `json:"src_dropped"` // group-level unrecovered drop under Bonding
+	SrcBelated        int64   `json:"src_belated,omitempty"`
+	SrcBytes          int64   `json:"src_bytes,omitempty"`
+	SrcBufMs          float64 `json:"src_buf_ms,omitempty"`
+	SrcTSBPDMs        float64 `json:"src_tsbpd_ms"`
+	SrcLinkBWMbps     float64 `json:"src_link_bw_mbps,omitempty"`
+	SrcMaxBWMbps      float64 `json:"src_max_bw_mbps,omitempty"`
+	SrcReconnects     int64   `json:"src_reconnects,omitempty"`
+	SrcPeerIP         string  `json:"src_peer_ip"`
 
 	// Layer 3: downstream (Cloud -> Receiver)
-	DstConnected  bool    `json:"dst_connected"`
-	DstMbps       float64 `json:"dst_mbps"`
-	DstRTTMs      float64 `json:"dst_rtt_ms"`
-	DstPackets    int64   `json:"dst_packets,omitempty"`
-	DstLost       int64   `json:"dst_lost"`
-	DstRetrans    int64   `json:"dst_retrans"`
-	DstDropped    int64   `json:"dst_dropped"`
-	DstNAKCount   int64   `json:"dst_nak_count"`
-	DstBytes      int64   `json:"dst_bytes,omitempty"`
-	DstBufMs      float64 `json:"dst_buf_ms,omitempty"`
-	DstLinkBWMbps float64 `json:"dst_link_bw_mbps,omitempty"`
-	DstMaxBWMbps  float64 `json:"dst_max_bw_mbps,omitempty"`
-	DstReconnects int64   `json:"dst_reconnects,omitempty"`
-	DstPeerIP     string  `json:"dst_peer_ip"`
+	DstConnected          bool    `json:"dst_connected"`
+	DstMbps               float64 `json:"dst_mbps"` // logical media Mb/s
+	EgressLogicalMbps     float64 `json:"egress_logical_mbps,omitempty"`
+	EgressPathMbps        float64 `json:"egress_path_mbps,omitempty"`
+	EgressRemoteRcvStatus string  `json:"egress_remote_rcv_status,omitempty"` // unsupported on sender
+	DstRTTMs              float64 `json:"dst_rtt_ms"`
+	DstPackets            int64   `json:"dst_packets,omitempty"`
+	DstLost               int64   `json:"dst_lost"`
+	DstRetrans            int64   `json:"dst_retrans"`
+	DstDropped            int64   `json:"dst_dropped"`
+	DstNAKCount           int64   `json:"dst_nak_count"`
+	DstBytes              int64   `json:"dst_bytes,omitempty"`
+	DstBufMs              float64 `json:"dst_buf_ms,omitempty"`
+	DstLinkBWMbps         float64 `json:"dst_link_bw_mbps,omitempty"`
+	DstMaxBWMbps          float64 `json:"dst_max_bw_mbps,omitempty"`
+	DstReconnects         int64   `json:"dst_reconnects,omitempty"`
+	DstPeerIP             string  `json:"dst_peer_ip"`
 
-	// V4 Native Engine: independent application-layer egress counters & socket buffer verification
-	AppSentPkts    int64  `json:"app_sent_pkts,omitempty"`
-	AppSentBytes   int64  `json:"app_sent_bytes,omitempty"`
-	AppSendErrs    int64  `json:"app_send_errs,omitempty"`
-	AppQueueDrops  int64  `json:"app_queue_drops,omitempty"`
-	QueueDepth     int    `json:"queue_depth,omitempty"`
-	QueueCap       int    `json:"queue_cap,omitempty"`
-	LastSendError  string `json:"last_send_error,omitempty"`
-	SrcBufReqBytes int64  `json:"src_buf_req_bytes,omitempty"`
-	SrcBufEffBytes int64  `json:"src_buf_eff_bytes,omitempty"`
-	DstBufReqBytes int64  `json:"dst_buf_req_bytes,omitempty"`
-	DstBufEffBytes int64  `json:"dst_buf_eff_bytes,omitempty"`
-	BufCapped      bool   `json:"buf_capped,omitempty"`
+	// V4.0.1 Application-layer strict packet & byte conservation accounting
+	AppRxOKPkts            int64  `json:"app_rx_ok_pkts,omitempty"`
+	AppRxOKBytes           int64  `json:"app_rx_ok_bytes,omitempty"`
+	AppSentPkts            int64  `json:"app_sent_pkts,omitempty"`
+	AppSentBytes           int64  `json:"app_sent_bytes,omitempty"`
+	AppSendErrs            int64  `json:"app_send_errs,omitempty"`
+	AppSendErrBytes        int64  `json:"app_send_err_bytes,omitempty"`
+	AppQueueDrops          int64  `json:"app_queue_drops,omitempty"`
+	AppQueueDropBytes      int64  `json:"app_queue_drop_bytes,omitempty"`
+	AppReconnectFlushPkts  int64  `json:"app_reconnect_flush_pkts,omitempty"`
+	AppReconnectFlushBytes int64  `json:"app_reconnect_flush_bytes,omitempty"`
+	AppShutdownDropPkts    int64  `json:"app_shutdown_drop_pkts,omitempty"`
+	AppShutdownDropBytes   int64  `json:"app_shutdown_drop_bytes,omitempty"`
+	AppQueuePendingPkts    int64  `json:"app_queue_pending_pkts,omitempty"`
+	AppQueuePendingBytes   int64  `json:"app_queue_pending_bytes,omitempty"`
+	AppInflightPkts        int64  `json:"app_inflight_pkts,omitempty"`
+	AppInflightBytes       int64  `json:"app_inflight_bytes,omitempty"`
+	AppRxErrors            int64  `json:"app_rx_errors,omitempty"`
+	AppConnectErrors       int64  `json:"app_connect_errors,omitempty"`
+	AppConservationOK      bool   `json:"app_conservation_ok,omitempty"`
+	AppPktImbalance        int64  `json:"app_pkt_imbalance,omitempty"`
+	AppByteImbalance       int64  `json:"app_byte_imbalance,omitempty"`
+	QueueDepth             int    `json:"queue_depth,omitempty"`
+	QueueCap               int    `json:"queue_cap,omitempty"`
+	QueuePeak              int    `json:"queue_peak,omitempty"`
+	LastSendError          string `json:"last_send_error,omitempty"`
+	LastRxError            string `json:"last_rx_error,omitempty"`
+	LastConnectError       string `json:"last_connect_error,omitempty"`
+	SrcBufReqBytes         int64  `json:"src_buf_req_bytes,omitempty"`
+	SrcBufEffBytes         int64  `json:"src_buf_eff_bytes,omitempty"`
+	DstBufReqBytes         int64  `json:"dst_buf_req_bytes,omitempty"`
+	DstBufEffBytes         int64  `json:"dst_buf_eff_bytes,omitempty"`
+	BufCapped              bool   `json:"buf_capped,omitempty"`
 
-	// V4 Native SRT Bonding (libsrt SRT_GROUP) telemetry
-	BondingMode    string                `json:"bonding_mode,omitempty"` // none, broadcast, backup
+	// V4.0.1 Independent Bidirectional Native SRT Bonding (ingest_bonding & egress_bonding)
+	IngestBonding  *BondingGroupStatus   `json:"ingest_bonding,omitempty"`
+	EgressBonding  *BondingGroupStatus   `json:"egress_bonding,omitempty"`
+	BondingMode    string                `json:"bonding_mode,omitempty"` // legacy summary alias
 	BondingMembers []BondingMemberStatus `json:"bonding_members,omitempty"`
+
+	// V4.0.1 Lightweight MPEG-TS CC Integrity & Engine-Internal Latency
+	IngestTS      *TSContinuitySample  `json:"ingest_ts,omitempty"`
+	EgressTS      *TSContinuitySample  `json:"egress_ts,omitempty"`
+	EngineLatency *EngineLatencySample `json:"engine_latency,omitempty"`
+
+	// History downsampling peak preservation (prevents bucket averaging from masking short loss spikes)
+	PeakSrcLost    int64 `json:"peak_src_lost,omitempty"`
+	PeakSrcDropped int64 `json:"peak_src_dropped,omitempty"`
+	PeakDstDropped int64 `json:"peak_dst_dropped,omitempty"`
+	PeakTSCCErrors int64 `json:"peak_ts_cc_errors,omitempty"`
 
 	// Path metadata & telemetry quality
 	PathMedium       string  `json:"path_medium"`                  // WAN, LO, WAN+LO, -
@@ -147,7 +274,7 @@ type ChannelSample struct {
 
 	// Layer 4: single-channel automatic fault isolation
 	FaultCode    FaultCode `json:"fault_code"`
-	FaultLayer   string    `json:"fault_layer"`   // none, upstream, cloud, downstream, tunnel
+	FaultLayer   string    `json:"fault_layer"`   // none, upstream, cloud, downstream, tunnel, path, app, media
 	FaultSummary string    `json:"fault_summary"` // human-readable Chinese attribution text
 }
 
@@ -226,16 +353,16 @@ type LegLiveView struct {
 
 // SignalGroupLiveView is the top-level card shown in the bidirectional overview & timeline header.
 type SignalGroupLiveView struct {
-	ID              string         `json:"id"`
-	Name            string         `json:"name"`
-	Direction       Direction      `json:"direction"`
-	DirectionLabel  string         `json:"direction_label"`
-	RedundancyType  RedundancyType `json:"redundancy_type"`
-	Enabled         bool           `json:"enabled"`
-	ExpectedActive  bool           `json:"expected_active"`
-	Notes           string         `json:"notes,omitempty"`
-	Severity        GroupSeverity  `json:"severity"`
-	Summary         string         `json:"summary"`
-	ProtectedBy     string         `json:"protected_by,omitempty"`
-	Legs            []LegLiveView  `json:"legs"`
+	ID             string         `json:"id"`
+	Name           string         `json:"name"`
+	Direction      Direction      `json:"direction"`
+	DirectionLabel string         `json:"direction_label"`
+	RedundancyType RedundancyType `json:"redundancy_type"`
+	Enabled        bool           `json:"enabled"`
+	ExpectedActive bool           `json:"expected_active"`
+	Notes          string         `json:"notes,omitempty"`
+	Severity       GroupSeverity  `json:"severity"`
+	Summary        string         `json:"summary"`
+	ProtectedBy    string         `json:"protected_by,omitempty"`
+	Legs           []LegLiveView  `json:"legs"`
 }

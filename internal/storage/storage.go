@@ -3,6 +3,7 @@ package storage
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -12,6 +13,98 @@ import (
 
 	"github.com/yikkrrtykj/srt-cam/internal/model"
 )
+
+// v4ExtBlob persists structured V4.0.1 telemetry payloads cleanly alongside numeric SQLite columns
+// without schema bloat, preserving bidirectional Bonding, MPEG-TS CC details, and latency percentiles.
+type v4ExtBlob struct {
+	StatsStatus            string                      `json:"stats_status,omitempty"`
+	StatsAgeMs             int64                       `json:"stats_age_ms,omitempty"`
+	StatsStale             bool                        `json:"stats_stale,omitempty"`
+	EgressRemoteRcvStatus  string                      `json:"egress_remote_rcv_status,omitempty"`
+	AppQueuePendingPkts    int64                       `json:"app_queue_pending_pkts,omitempty"`
+	AppQueuePendingBytes   int64                       `json:"app_queue_pending_bytes,omitempty"`
+	AppInflightPkts        int64                       `json:"app_inflight_pkts,omitempty"`
+	AppInflightBytes       int64                       `json:"app_inflight_bytes,omitempty"`
+	AppShutdownDropPkts    int64                       `json:"app_shutdown_drop_pkts,omitempty"`
+	AppShutdownDropBytes   int64                       `json:"app_shutdown_drop_bytes,omitempty"`
+	AppPktImbalance        int64                       `json:"app_pkt_imbalance,omitempty"`
+	AppByteImbalance       int64                       `json:"app_byte_imbalance,omitempty"`
+	LastSendError          string                      `json:"last_send_error,omitempty"`
+	LastRxError            string                      `json:"last_rx_error,omitempty"`
+	LastConnectError       string                      `json:"last_connect_error,omitempty"`
+	IngestBonding          *model.BondingGroupStatus   `json:"ingest_bonding,omitempty"`
+	EgressBonding          *model.BondingGroupStatus   `json:"egress_bonding,omitempty"`
+	IngestTS               *model.TSContinuitySample   `json:"ingest_ts,omitempty"`
+	EgressTS               *model.TSContinuitySample   `json:"egress_ts,omitempty"`
+	EngineLatency          *model.EngineLatencySample  `json:"engine_latency,omitempty"`
+}
+
+func encodeV4Ext(c model.ChannelSample) string {
+	b := v4ExtBlob{
+		StatsStatus:           c.StatsStatus,
+		StatsAgeMs:            c.StatsAgeMs,
+		StatsStale:            c.StatsStale,
+		EgressRemoteRcvStatus: c.EgressRemoteRcvStatus,
+		AppQueuePendingPkts:   c.AppQueuePendingPkts,
+		AppQueuePendingBytes:  c.AppQueuePendingBytes,
+		AppInflightPkts:       c.AppInflightPkts,
+		AppInflightBytes:      c.AppInflightBytes,
+		AppShutdownDropPkts:   c.AppShutdownDropPkts,
+		AppShutdownDropBytes:  c.AppShutdownDropBytes,
+		AppPktImbalance:       c.AppPktImbalance,
+		AppByteImbalance:      c.AppByteImbalance,
+		LastSendError:         c.LastSendError,
+		LastRxError:           c.LastRxError,
+		LastConnectError:      c.LastConnectError,
+		IngestBonding:         c.IngestBonding,
+		EgressBonding:         c.EgressBonding,
+		IngestTS:              c.IngestTS,
+		EgressTS:              c.EgressTS,
+		EngineLatency:         c.EngineLatency,
+	}
+	raw, err := json.Marshal(b)
+	if err != nil {
+		return ""
+	}
+	return string(raw)
+}
+
+func decodeV4Ext(raw string, c *model.ChannelSample) {
+	if raw == "" || raw == "{}" {
+		return
+	}
+	var b v4ExtBlob
+	if err := json.Unmarshal([]byte(raw), &b); err != nil {
+		return
+	}
+	c.StatsStatus = b.StatsStatus
+	c.StatsAgeMs = b.StatsAgeMs
+	c.StatsStale = b.StatsStale
+	c.EgressRemoteRcvStatus = b.EgressRemoteRcvStatus
+	c.AppQueuePendingPkts = b.AppQueuePendingPkts
+	c.AppQueuePendingBytes = b.AppQueuePendingBytes
+	c.AppInflightPkts = b.AppInflightPkts
+	c.AppInflightBytes = b.AppInflightBytes
+	c.AppShutdownDropPkts = b.AppShutdownDropPkts
+	c.AppShutdownDropBytes = b.AppShutdownDropBytes
+	c.AppPktImbalance = b.AppPktImbalance
+	c.AppByteImbalance = b.AppByteImbalance
+	c.LastSendError = b.LastSendError
+	c.LastRxError = b.LastRxError
+	c.LastConnectError = b.LastConnectError
+	c.IngestBonding = b.IngestBonding
+	c.EgressBonding = b.EgressBonding
+	if b.IngestBonding != nil {
+		c.BondingMode = b.IngestBonding.Mode
+		c.BondingMembers = b.IngestBonding.Members
+	} else if b.EgressBonding != nil {
+		c.BondingMode = b.EgressBonding.Mode
+		c.BondingMembers = b.EgressBonding.Members
+	}
+	c.IngestTS = b.IngestTS
+	c.EgressTS = b.EgressTS
+	c.EngineLatency = b.EngineLatency
+}
 
 // Store wraps a pure-Go SQLite database in WAL mode for 7-day telemetry and evidence retention.
 type Store struct {
@@ -162,7 +255,7 @@ CREATE INDEX IF NOT EXISTS idx_audit_logs_ts
 	if err != nil {
 		return fmt.Errorf("migrate sqlite schema: %w", err)
 	}
-	// Idempotent migrations for existing v2 SQLite files.
+	// Idempotent migrations for existing V2 / V4.0.0 SQLite files.
 	for _, stmt := range []string{
 		`ALTER TABLE channel_samples ADD COLUMN src_packets INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE channel_samples ADD COLUMN src_link_bw_mbps REAL NOT NULL DEFAULT 0`,
@@ -182,6 +275,27 @@ CREATE INDEX IF NOT EXISTS idx_audit_logs_ts
 		`ALTER TABLE channel_samples ADD COLUMN app_send_errs INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE channel_samples ADD COLUMN app_queue_drops INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE channel_samples ADD COLUMN buf_capped INTEGER NOT NULL DEFAULT 0`,
+		// V4.0.1 columns
+		`ALTER TABLE channel_samples ADD COLUMN instance_id TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE channel_samples ADD COLUMN sampled_at_ms INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE channel_samples ADD COLUMN fetched_at_ms INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE channel_samples ADD COLUMN stored_at_ms INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE channel_samples ADD COLUMN ingest_path_mbps REAL NOT NULL DEFAULT 0`,
+		`ALTER TABLE channel_samples ADD COLUMN egress_path_mbps REAL NOT NULL DEFAULT 0`,
+		`ALTER TABLE channel_samples ADD COLUMN app_rx_ok_pkts INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE channel_samples ADD COLUMN app_rx_ok_bytes INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE channel_samples ADD COLUMN app_sent_bytes INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE channel_samples ADD COLUMN app_send_err_bytes INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE channel_samples ADD COLUMN app_queue_drop_bytes INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE channel_samples ADD COLUMN app_reconnect_flush_pkts INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE channel_samples ADD COLUMN app_reconnect_flush_bytes INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE channel_samples ADD COLUMN app_rx_errors INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE channel_samples ADD COLUMN app_connect_errors INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE channel_samples ADD COLUMN app_conservation_ok INTEGER NOT NULL DEFAULT 1`,
+		`ALTER TABLE channel_samples ADD COLUMN queue_peak INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE channel_samples ADD COLUMN ingest_ts_cc_errors INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE channel_samples ADD COLUMN egress_ts_cc_errors INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE channel_samples ADD COLUMN v4_ext_json TEXT NOT NULL DEFAULT ''`,
 	} {
 		_, _ = s.db.Exec(stmt)
 	}
@@ -224,19 +338,45 @@ INSERT INTO channel_samples (
 	ts, node_id, channel_id, mode, process_state, restart_count, uptime_sec,
 	src_connected, src_mbps, src_rtt_ms, src_packets, src_lost, src_retrans, src_dropped, src_belated, src_bytes, src_buf_ms, src_tsbpd_ms, src_link_bw_mbps, src_max_bw_mbps, src_reconnects, src_peer_ip,
 	dst_connected, dst_mbps, dst_rtt_ms, dst_packets, dst_lost, dst_retrans, dst_dropped, dst_nak_count, dst_bytes, dst_buf_ms, dst_link_bw_mbps, dst_max_bw_mbps, dst_reconnects, dst_peer_ip,
-	path_medium, has_native_stats, encrypted, video_fps, app_sent_pkts, app_send_errs, app_queue_drops, buf_capped, fault_code, fault_layer, fault_summary
+	path_medium, has_native_stats, encrypted, video_fps, app_sent_pkts, app_send_errs, app_queue_drops, buf_capped, fault_code, fault_layer, fault_summary,
+	instance_id, sampled_at_ms, fetched_at_ms, stored_at_ms, ingest_path_mbps, egress_path_mbps,
+	app_rx_ok_pkts, app_rx_ok_bytes, app_sent_bytes, app_send_err_bytes, app_queue_drop_bytes,
+	app_reconnect_flush_pkts, app_reconnect_flush_bytes, app_rx_errors, app_connect_errors,
+	app_conservation_ok, queue_peak, ingest_ts_cc_errors, egress_ts_cc_errors, v4_ext_json
 ) VALUES (
 	?, ?, ?, ?, ?, ?, ?,
 	?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
 	?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-	?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+	?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+	?, ?, ?, ?, ?, ?,
+	?, ?, ?, ?, ?,
+	?, ?, ?, ?,
+	?, ?, ?, ?, ?
 )`)
 		if err != nil {
 			return err
 		}
 		defer stmt.Close()
 
+		storedAtMs := time.Now().UnixMilli()
 		for _, c := range channels {
+			stMs := c.StoredAtMs
+			if stMs == 0 {
+				stMs = storedAtMs
+			}
+			var inCC, outCC int64
+			if c.IngestTS != nil {
+				inCC = c.IngestTS.CCErrors
+			}
+			if c.EgressTS != nil {
+				outCC = c.EgressTS.CCErrors
+			}
+			consOK := 1
+			if c.AppRxOKPkts > 0 || c.AppPktImbalance != 0 || c.AppByteImbalance != 0 {
+				consOK = boolToInt(c.AppConservationOK)
+			}
+			extJSON := encodeV4Ext(c)
+
 			_, err = stmt.ExecContext(ctx,
 				c.Timestamp, c.NodeID, c.ChannelID, string(c.Mode),
 				c.ProcessState, c.RestartCount, c.UptimeSec,
@@ -244,6 +384,10 @@ INSERT INTO channel_samples (
 				boolToInt(c.DstConnected), c.DstMbps, c.DstRTTMs, c.DstPackets, c.DstLost, c.DstRetrans, c.DstDropped, c.DstNAKCount, c.DstBytes, c.DstBufMs, c.DstLinkBWMbps, c.DstMaxBWMbps, c.DstReconnects, c.DstPeerIP,
 				c.PathMedium, boolToInt(c.HasNativeStats), boolToInt(c.Encrypted), c.VideoFPS, c.AppSentPkts, c.AppSendErrs, c.AppQueueDrops, boolToInt(c.BufCapped),
 				string(c.FaultCode), c.FaultLayer, c.FaultSummary,
+				c.InstanceID, c.SampledAtMs, c.FetchedAtMs, stMs, c.IngestPathMbps, c.EgressPathMbps,
+				c.AppRxOKPkts, c.AppRxOKBytes, c.AppSentBytes, c.AppSendErrBytes, c.AppQueueDropBytes,
+				c.AppReconnectFlushPkts, c.AppReconnectFlushBytes, c.AppRxErrors, c.AppConnectErrors,
+				consOK, c.QueuePeak, inCC, outCC, extJSON,
 			)
 			if err != nil {
 				return err
@@ -255,7 +399,7 @@ INSERT INTO channel_samples (
 }
 
 // QueryChannelTimeline returns channel samples in [fromTS, toTS], automatically downsampling
-// to at most maxPoints points so multi-day evidence lookups remain snappy.
+// to at most maxPoints points while preserving exact summed numerator/denominator counts and short-window peaks.
 func (s *Store) QueryChannelTimeline(ctx context.Context, nodeID, channelID string, fromTS, toTS int64, maxPoints int) ([]model.ChannelSample, error) {
 	if maxPoints <= 0 {
 		maxPoints = 900
@@ -279,7 +423,12 @@ func (s *Store) QueryChannelTimeline(ctx context.Context, nodeID, channelID stri
 SELECT ts, node_id, channel_id, mode, process_state, restart_count, uptime_sec,
 	src_connected, src_mbps, src_rtt_ms, src_packets, src_lost, src_retrans, src_dropped, src_belated, src_bytes, src_buf_ms, src_tsbpd_ms, src_link_bw_mbps, src_max_bw_mbps, src_reconnects, src_peer_ip,
 	dst_connected, dst_mbps, dst_rtt_ms, dst_packets, dst_lost, dst_retrans, dst_dropped, dst_nak_count, dst_bytes, dst_buf_ms, dst_link_bw_mbps, dst_max_bw_mbps, dst_reconnects, dst_peer_ip,
-	path_medium, has_native_stats, encrypted, video_fps, app_sent_pkts, app_send_errs, app_queue_drops, buf_capped, fault_code, fault_layer, fault_summary
+	path_medium, has_native_stats, encrypted, video_fps, app_sent_pkts, app_send_errs, app_queue_drops, buf_capped, fault_code, fault_layer, fault_summary,
+	instance_id, sampled_at_ms, fetched_at_ms, stored_at_ms, ingest_path_mbps, egress_path_mbps,
+	app_rx_ok_pkts, app_rx_ok_bytes, app_sent_bytes, app_send_err_bytes, app_queue_drop_bytes,
+	app_reconnect_flush_pkts, app_reconnect_flush_bytes, app_rx_errors, app_connect_errors,
+	app_conservation_ok, queue_peak, ingest_ts_cc_errors, egress_ts_cc_errors,
+	src_lost, src_dropped, dst_dropped, (ingest_ts_cc_errors + egress_ts_cc_errors), v4_ext_json
 FROM channel_samples
 WHERE node_id = ? AND channel_id = ? AND ts >= ? AND ts <= ?
 ORDER BY ts ASC`, nodeID, channelID, fromTS, toTS)
@@ -294,7 +443,12 @@ SELECT
 	SUM(app_sent_pkts), SUM(app_send_errs), SUM(app_queue_drops), MAX(buf_capped),
 	MAX(CASE WHEN fault_code != 'HEALTHY' AND fault_code != 'IDLE_EXPECTED_OFF' THEN fault_code ELSE '' END),
 	MAX(CASE WHEN fault_layer != 'none' THEN fault_layer ELSE '' END),
-	MAX(CASE WHEN fault_code != 'HEALTHY' AND fault_code != 'IDLE_EXPECTED_OFF' THEN fault_summary ELSE '' END)
+	MAX(CASE WHEN fault_code != 'HEALTHY' AND fault_code != 'IDLE_EXPECTED_OFF' THEN fault_summary ELSE '' END),
+	MAX(instance_id), MAX(sampled_at_ms), MAX(fetched_at_ms), MAX(stored_at_ms), AVG(ingest_path_mbps), AVG(egress_path_mbps),
+	SUM(app_rx_ok_pkts), SUM(app_rx_ok_bytes), SUM(app_sent_bytes), SUM(app_send_err_bytes), SUM(app_queue_drop_bytes),
+	SUM(app_reconnect_flush_pkts), SUM(app_reconnect_flush_bytes), SUM(app_rx_errors), SUM(app_connect_errors),
+	MIN(app_conservation_ok), MAX(queue_peak), SUM(ingest_ts_cc_errors), SUM(egress_ts_cc_errors),
+	MAX(src_lost), MAX(src_dropped), MAX(dst_dropped), MAX(ingest_ts_cc_errors + egress_ts_cc_errors), MAX(v4_ext_json)
 FROM channel_samples
 WHERE node_id = ? AND channel_id = ? AND ts >= ? AND ts <= ?
 GROUP BY bucket_ts
@@ -308,23 +462,46 @@ ORDER BY bucket_ts ASC`, bucket, bucket, nodeID, channelID, fromTS, toTS)
 	var out []model.ChannelSample
 	for rows.Next() {
 		var c model.ChannelSample
-		var modeStr, fcStr string
-		var srcConn, dstConn, hasStats, enc, bufCap int
+		var modeStr, fcStr, extJSON string
+		var srcConn, dstConn, hasStats, enc, bufCap, consOK int
+		var inCC, outCC int64
 		err := rows.Scan(
 			&c.Timestamp, &c.NodeID, &c.ChannelID, &modeStr, &c.ProcessState, &c.RestartCount, &c.UptimeSec,
 			&srcConn, &c.SrcMbps, &c.SrcRTTMs, &c.SrcPackets, &c.SrcLost, &c.SrcRetrans, &c.SrcDropped, &c.SrcBelated, &c.SrcBytes, &c.SrcBufMs, &c.SrcTSBPDMs, &c.SrcLinkBWMbps, &c.SrcMaxBWMbps, &c.SrcReconnects, &c.SrcPeerIP,
 			&dstConn, &c.DstMbps, &c.DstRTTMs, &c.DstPackets, &c.DstLost, &c.DstRetrans, &c.DstDropped, &c.DstNAKCount, &c.DstBytes, &c.DstBufMs, &c.DstLinkBWMbps, &c.DstMaxBWMbps, &c.DstReconnects, &c.DstPeerIP,
 			&c.PathMedium, &hasStats, &enc, &c.VideoFPS, &c.AppSentPkts, &c.AppSendErrs, &c.AppQueueDrops, &bufCap, &fcStr, &c.FaultLayer, &c.FaultSummary,
+			&c.InstanceID, &c.SampledAtMs, &c.FetchedAtMs, &c.StoredAtMs, &c.IngestPathMbps, &c.EgressPathMbps,
+			&c.AppRxOKPkts, &c.AppRxOKBytes, &c.AppSentBytes, &c.AppSendErrBytes, &c.AppQueueDropBytes,
+			&c.AppReconnectFlushPkts, &c.AppReconnectFlushBytes, &c.AppRxErrors, &c.AppConnectErrors,
+			&consOK, &c.QueuePeak, &inCC, &outCC,
+			&c.PeakSrcLost, &c.PeakSrcDropped, &c.PeakDstDropped, &c.PeakTSCCErrors, &extJSON,
 		)
 		if err != nil {
 			return nil, err
 		}
 		c.Mode = model.ChannelMode(modeStr)
+		c.IngestLogicalMbps = c.SrcMbps
+		c.EgressLogicalMbps = c.DstMbps
 		c.SrcConnected = srcConn != 0
 		c.DstConnected = dstConn != 0
 		c.HasNativeStats = hasStats != 0
 		c.Encrypted = enc != 0
 		c.BufCapped = bufCap != 0
+		c.AppConservationOK = consOK != 0
+		decodeV4Ext(extJSON, &c)
+		// In downsampled buckets, preserve summed TS CC errors even if v4_ext_json held one representative row.
+		if inCC > 0 || c.IngestTS != nil {
+			if c.IngestTS == nil {
+				c.IngestTS = &model.TSContinuitySample{}
+			}
+			c.IngestTS.CCErrors = inCC
+		}
+		if outCC > 0 || c.EgressTS != nil {
+			if c.EgressTS == nil {
+				c.EgressTS = &model.TSContinuitySample{}
+			}
+			c.EgressTS.CCErrors = outCC
+		}
 		if fcStr == "" {
 			c.FaultCode = model.FaultHealthy
 			c.FaultLayer = "none"

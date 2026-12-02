@@ -55,15 +55,38 @@ func TestDiagnoseChannelAllScenarios(t *testing.T) {
 			wantCode: model.FaultCloudProcessDown, wantLayer: "cloud",
 		},
 		{
-			name: "host udp buffer drops",
+			name: "host udp buffer drops WITHOUT channel evidence must NOT blame healthy channel",
 			sample: model.ChannelSample{
 				NodeID: "vps-1", ChannelID: "srt-cam5", Mode: model.ModeSRTRelay,
-				ProcessState: "running", HasNativeStats: true,
-				SrcMbps: 12.0, DstMbps: 12.0,
+				ProcessState: "running", HasNativeStats: true, PathMedium: "WAN",
+				SrcConnected: true, SrcMbps: 12.0, SrcRTTMs: 40,
+				DstConnected: true, DstMbps: 12.0, DstRTTMs: 45,
+			},
+			host: model.HostSample{NodeID: "vps-1", UDPRcvbufErrors: 45},
+			cctx: cctx,
+			wantCode: model.FaultHealthy, wantLayer: "none",
+		},
+		{
+			name: "host udp buffer drops WITH channel evidence triggers CLOUD_UDP_BUF_DROP",
+			sample: model.ChannelSample{
+				NodeID: "vps-1", ChannelID: "srt-cam5", Mode: model.ModeSRTRelay,
+				ProcessState: "running", HasNativeStats: true, PathMedium: "WAN",
+				SrcConnected: true, SrcMbps: 12.0, SrcDropped: 3, DstConnected: true, DstMbps: 12.0,
 			},
 			host: model.HostSample{NodeID: "vps-1", UDPRcvbufErrors: 45},
 			cctx: cctx,
 			wantCode: model.FaultCloudUDPBufDrop, wantLayer: "cloud",
+		},
+		{
+			name: "stale engine telemetry triggers STATS_STALE",
+			sample: model.ChannelSample{
+				NodeID: "vps-1", ChannelID: "srt-cam5", Mode: model.ModeSRTRelay,
+				ProcessState: "running", HasNativeStats: true,
+				StatsStale: true, StatsStatus: "stale", StatsAgeMs: 12400,
+				SrcConnected: true, SrcMbps: 12.0, DstConnected: true, DstMbps: 12.0,
+			},
+			host: healthyHost, cctx: cctx,
+			wantCode: model.FaultStatsStale, wantLayer: "cloud",
 		},
 		{
 			name: "upstream offline when expected active",
@@ -84,6 +107,16 @@ func TestDiagnoseChannelAllScenarios(t *testing.T) {
 			},
 			host: healthyHost, cctx: cctx,
 			wantCode: model.FaultDownstreamOffline, wantLayer: "downstream",
+		},
+		{
+			name: "egress connect errors while upstream flowing triggers APP_EGRESS_ERROR",
+			sample: model.ChannelSample{
+				NodeID: "vps-1", ChannelID: "srt-cam5", Mode: model.ModeSRTRelay,
+				ProcessState: "running", HasNativeStats: true,
+				SrcMbps: 12.0, SrcRTTMs: 40, DstMbps: 0, AppConnectErrors: 3,
+			},
+			host: healthyHost, cctx: cctx,
+			wantCode: model.FaultAppEgressError, wantLayer: "app",
 		},
 		{
 			name: "upstream congestion only",
@@ -127,7 +160,7 @@ func TestDiagnoseChannelAllScenarios(t *testing.T) {
 			wantCode: model.FaultNoNativeStats, wantLayer: "none",
 		},
 		{
-			name: "V4 egress application queue drops trigger downstream degraded",
+			name: "V4.0.1 egress application queue drops trigger APP_EGRESS_ERROR",
 			sample: model.ChannelSample{
 				NodeID: "vps-1", ChannelID: "srt-cam5", Mode: model.ModeSRTRelay,
 				ProcessState: "running", HasNativeStats: true, PathMedium: "WAN",
@@ -135,10 +168,10 @@ func TestDiagnoseChannelAllScenarios(t *testing.T) {
 				DstConnected: true, DstMbps: 11.8, DstRTTMs: 45, AppQueueDrops: 5,
 			},
 			host: healthyHost, cctx: cctx,
-			wantCode: model.FaultDownstreamDegraded, wantLayer: "downstream",
+			wantCode: model.FaultAppEgressError, wantLayer: "app",
 		},
 		{
-			name: "V4 egress application send errors trigger downstream degraded",
+			name: "V4.0.1 egress application send errors trigger APP_EGRESS_ERROR",
 			sample: model.ChannelSample{
 				NodeID: "vps-1", ChannelID: "srt-cam5", Mode: model.ModeSRTRelay,
 				ProcessState: "running", HasNativeStats: true, PathMedium: "WAN",
@@ -146,7 +179,52 @@ func TestDiagnoseChannelAllScenarios(t *testing.T) {
 				DstConnected: true, DstMbps: 11.8, DstRTTMs: 45, AppSendErrs: 2,
 			},
 			host: healthyHost, cctx: cctx,
-			wantCode: model.FaultDownstreamDegraded, wantLayer: "downstream",
+			wantCode: model.FaultAppEgressError, wantLayer: "app",
+		},
+		{
+			name: "V4.0.1 normal reconnect live-edge flush alone is NOT an error",
+			sample: model.ChannelSample{
+				NodeID: "vps-1", ChannelID: "srt-cam5", Mode: model.ModeSRTRelay,
+				ProcessState: "running", HasNativeStats: true, PathMedium: "WAN",
+				SrcConnected: true, SrcMbps: 12.0, SrcRTTMs: 40, SrcTSBPDMs: 250,
+				DstConnected: true, DstMbps: 12.0, DstRTTMs: 45, AppReconnectFlushPkts: 14,
+			},
+			host: healthyHost, cctx: cctx,
+			wantCode: model.FaultHealthy, wantLayer: "none",
+		},
+		{
+			name: "V4.0.1 MPEG-TS continuity error classified separately",
+			sample: model.ChannelSample{
+				NodeID: "vps-1", ChannelID: "srt-cam5", Mode: model.ModeSRTRelay,
+				ProcessState: "running", HasNativeStats: true, PathMedium: "WAN",
+				SrcConnected: true, SrcMbps: 12.0, SrcRTTMs: 40, SrcTSBPDMs: 250,
+				DstConnected: true, DstMbps: 12.0, DstRTTMs: 45,
+				IngestTS: &model.TSContinuitySample{TSPackets: 10000, CCErrors: 3, HasTSLock: true},
+			},
+			host: healthyHost, cctx: cctx,
+			wantCode: model.FaultTSContinuityError, wantLayer: "media",
+		},
+		{
+			name: "V4.0.1 Bonding member path degraded while group drop is 0 classified separately",
+			sample: model.ChannelSample{
+				NodeID: "vps-1", ChannelID: "srt-cam5", Mode: model.ModeSRTRelay,
+				ProcessState: "running", HasNativeStats: true, PathMedium: "WAN",
+				SrcConnected: true, SrcMbps: 12.0, SrcRTTMs: 40, SrcTSBPDMs: 250, SrcDropped: 0,
+				DstConnected: true, DstMbps: 12.0, DstRTTMs: 45,
+				IngestBonding: &model.BondingGroupStatus{
+					Enabled:          true,
+					Direction:        "ingest",
+					Mode:             "broadcast",
+					GroupState:       "degraded",
+					PathTotalDropped: 11,
+					Members: []model.BondingMemberStatus{
+						{SocketID: 1, Status: "running", Mbps: 12.0},
+						{SocketID: 2, Status: "broken", Mbps: 0, Dropped: 11},
+					},
+				},
+			},
+			host: healthyHost, cctx: cctx,
+			wantCode: model.FaultPathMemberDegraded, wantLayer: "path",
 		},
 		{
 			name: "TSBPD buffer margin exhausted (4xRTT > TSBPD)",

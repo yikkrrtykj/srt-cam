@@ -10,14 +10,84 @@ export type GroupSeverity =
   | "CRITICAL_OUTAGE";
 
 export interface BondingMemberStatus {
+  socket_id?: number;
   token: number;
   status: string;
   peer_ip?: string;
   weight?: number;
+  joined_at_ms?: number;
+  sampled_at_ms?: number;
+  valid?: boolean;
   mbps: number;
   rtt_ms: number;
+  rtt_valid?: boolean;
+  pkt_total?: number;
+  byte_total?: number;
   lost: number;
+  retrans?: number;
   dropped: number;
+  belated?: number | null;
+}
+
+export interface GroupNativeStatsStatus {
+  supported: boolean;
+  unique_pkts: number;
+  unique_bytes: number;
+  unique_mbps: number;
+  group_drop_pkts?: number | null;
+  group_drop_bytes?: number | null;
+  remote_rcv_stats_status?: string;
+  remote_rcv_drop_pkts?: number | null;
+  remote_rcv_loss_pkts?: number | null;
+}
+
+export interface BondingGroupStatus {
+  enabled: boolean;
+  direction: "ingest" | "egress" | string;
+  mode?: string;
+  group_id?: number;
+  group_state?: string;
+  sampled_at_ms?: number;
+  valid: boolean;
+  native_group: GroupNativeStatsStatus;
+  path_total_mbps: number;
+  path_total_pkts: number;
+  path_total_bytes: number;
+  path_total_lost: number;
+  path_total_retrans: number;
+  path_total_dropped: number;
+  members?: BondingMemberStatus[];
+}
+
+export interface TSContinuitySample {
+  ts_packets: number;
+  cc_errors: number;
+  sync_errors: number;
+  tei_errors: number;
+  duplicate_packets: number;
+  discontinuity_events: number;
+  adaptation_only_pkts: number;
+  null_packets: number;
+  non_ts_payloads: number;
+  partial_ts_bytes: number;
+  active_pids: number;
+  has_ts_lock: boolean;
+}
+
+export interface LatencyMetricSample {
+  samples_total: number;
+  window_samples: number;
+  p50_ms?: number | null;
+  p95_ms?: number | null;
+  p99_ms?: number | null;
+  max_ms?: number | null;
+}
+
+export interface EngineLatencySample {
+  queue_wait: LatencyMetricSample;
+  srt_send: LatencyMetricSample;
+  ingest_to_egress: LatencyMetricSample;
+  queue_peak: number;
 }
 
 export interface ChannelSample {
@@ -29,8 +99,17 @@ export interface ChannelSample {
   restart_count: number;
   uptime_sec: number;
   engine_version?: string;
+  instance_id?: string;
+  sampled_at_ms?: number;
+  fetched_at_ms?: number;
+  stored_at_ms?: number;
+  stats_age_ms?: number;
+  stats_stale?: boolean;
+  stats_status?: string;
   src_connected: boolean;
   src_mbps: number;
+  ingest_logical_mbps?: number;
+  ingest_path_mbps?: number;
   src_rtt_ms: number;
   src_packets?: number;
   src_lost: number;
@@ -46,6 +125,9 @@ export interface ChannelSample {
   src_peer_ip: string;
   dst_connected: boolean;
   dst_mbps: number;
+  egress_logical_mbps?: number;
+  egress_path_mbps?: number;
+  egress_remote_rcv_status?: string;
   dst_rtt_ms: number;
   dst_packets?: number;
   dst_lost: number;
@@ -58,20 +140,49 @@ export interface ChannelSample {
   dst_max_bw_mbps?: number;
   dst_reconnects?: number;
   dst_peer_ip: string;
+  app_rx_ok_pkts?: number;
+  app_rx_ok_bytes?: number;
   app_sent_pkts?: number;
   app_sent_bytes?: number;
   app_send_errs?: number;
+  app_send_err_bytes?: number;
   app_queue_drops?: number;
+  app_queue_drop_bytes?: number;
+  app_reconnect_flush_pkts?: number;
+  app_reconnect_flush_bytes?: number;
+  app_shutdown_drop_pkts?: number;
+  app_shutdown_drop_bytes?: number;
+  app_queue_pending_pkts?: number;
+  app_queue_pending_bytes?: number;
+  app_inflight_pkts?: number;
+  app_inflight_bytes?: number;
+  app_rx_errors?: number;
+  app_connect_errors?: number;
+  app_conservation_ok?: boolean;
+  app_pkt_imbalance?: number;
+  app_byte_imbalance?: number;
   queue_depth?: number;
   queue_cap?: number;
+  queue_peak?: number;
   last_send_error?: string;
+  last_rx_error?: string;
+  last_connect_error?: string;
   src_buf_req_bytes?: number;
   src_buf_eff_bytes?: number;
   dst_buf_req_bytes?: number;
   dst_buf_eff_bytes?: number;
   buf_capped?: boolean;
+  ingest_bonding?: BondingGroupStatus;
+  egress_bonding?: BondingGroupStatus;
   bonding_mode?: string;
   bonding_members?: BondingMemberStatus[];
+  ingest_ts?: TSContinuitySample;
+  egress_ts?: TSContinuitySample;
+  engine_latency?: EngineLatencySample;
+  peak_src_lost?: number;
+  peak_src_dropped?: number;
+  peak_dst_dropped?: number;
+  peak_ts_cc_errors?: number;
   path_medium: string;
   has_native_stats: boolean;
   encrypted: boolean;

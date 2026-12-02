@@ -83,7 +83,7 @@ dependencies = [
 
 [[package]]
 name = "srt-engine"
-version = "4.0.0"
+version = "4.0.1"
 dependencies = [
  "libc",
  "serde",
@@ -93,7 +93,7 @@ dependencies = [
 
 [[package]]
 name = "srt-sys"
-version = "4.0.0"
+version = "4.0.1"
 dependencies = [
  "libc",
 ]

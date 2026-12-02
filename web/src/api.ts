@@ -474,6 +474,12 @@ export function faultLayerLabel(layer: string): string {
       return "中转服务器";
     case "tunnel":
       return "转发隧道";
+    case "path":
+      return "成员链路";
+    case "app":
+      return "应用转发";
+    case "media":
+      return "媒体流 (TS)";
     default:
       return "整路";
   }
@@ -496,11 +502,23 @@ export function groupStatusMeta(g: SignalGroupLiveView): { label: string; tone: 
   if (isGroupAwaitingDownstream(g)) {
     return { label: "待拉流", tone: "warn" };
   }
-  if (
-    g.severity === "DEGRADED_SINGLE" &&
-    g.legs.some((l) => l.node_online && (l.sample.src_dropped > 0 || l.sample.dst_dropped > 0))
-  ) {
-    return { label: "严重丢包", tone: "crit" };
+  if (g.severity === "DEGRADED_SINGLE") {
+    const onlineLegs = g.legs.filter((l) => l.node_online);
+    if (onlineLegs.some((l) => l.sample.fault_code === "STATS_STALE")) {
+      return { label: "遥测过期", tone: "warn" };
+    }
+    if (onlineLegs.some((l) => l.sample.fault_code === "APP_EGRESS_ERROR")) {
+      return { label: "应用层异常", tone: "warn" };
+    }
+    if (onlineLegs.some((l) => l.sample.src_dropped > 0 || l.sample.dst_dropped > 0)) {
+      return { label: "严重丢包", tone: "crit" };
+    }
+    if (onlineLegs.some((l) => l.sample.fault_code === "TS_CONTINUITY_ERROR")) {
+      return { label: "TS连续性异常", tone: "warn" };
+    }
+    if (onlineLegs.some((l) => l.sample.fault_code === "PATH_MEMBER_DEGRADED")) {
+      return { label: "成员异常", tone: "warn" };
+    }
   }
   return severityMeta(g.severity);
 }
@@ -531,6 +549,10 @@ export function legTone(leg: LegLiveView): BroadcastTone {
     case "IDLE_EXPECTED_OFF":
       return "idle";
     case "DOWNSTREAM_OFFLINE":
+    case "PATH_MEMBER_DEGRADED":
+    case "APP_EGRESS_ERROR":
+    case "TS_CONTINUITY_ERROR":
+    case "STATS_STALE":
       return "warn";
     case "UPSTREAM_OFFLINE":
     case "CLOUD_PROCESS_DOWN":

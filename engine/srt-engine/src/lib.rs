@@ -1,8 +1,10 @@
 pub mod config;
 pub mod fps;
 pub mod http_api;
+pub mod latency;
 pub mod pipeline;
 pub mod preview;
 pub mod ring;
 pub mod srt;
 pub mod telemetry;
+pub mod ts_cc;

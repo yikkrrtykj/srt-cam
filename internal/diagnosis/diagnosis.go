@@ -21,7 +21,13 @@ type ChannelContext struct {
 }
 
 // DiagnoseChannel classifies a single channel sample into a deterministic FaultCode, FaultLayer,
-// and terse broadcast-operations status line without falsely treating missing stats as zero loss.
+// and terse broadcast-operations status line while strictly separating:
+//   - stale/missing stats vs zero loss
+//   - host-level UDP errors (never blamed on a channel without channel-level evidence!)
+//   - physical Bonding member path degradation (protected when group drops == 0)
+//   - SRT group/protocol unrecovered drops
+//   - application-layer send/queue/connect/rx errors (excluding normal reconnect live-edge flush)
+//   - MPEG-TS continuity anomalies
 func DiagnoseChannel(
 	sample model.ChannelSample,
 	host model.HostSample,
@@ -55,10 +61,25 @@ func DiagnoseChannel(
 			fmt.Sprintf("%s中转通道发生重启 (%d→%d 次) · %s/%s",
 				tag, cctx.PrevRestarts, sample.RestartCount, sample.NodeID, sample.ChannelID)
 	}
-	if th.UDPBufDropTrigger > 0 && host.UDPRcvbufErrors >= th.UDPBufDropTrigger {
+
+	// Host-level UDP buffer errors must NEVER be attributed directly to an unaffected channel
+	// without corroborating channel-level evidence (loss, drop, buffer cap, or TS discontinuity).
+	channelHasUDPEvidence := sample.SrcLost > 0 ||
+		sample.SrcDropped > 0 ||
+		sample.DstDropped > 0 ||
+		sample.BufCapped ||
+		(sample.IngestTS != nil && sample.IngestTS.CCErrors > 0)
+	if th.UDPBufDropTrigger > 0 && host.UDPRcvbufErrors >= th.UDPBufDropTrigger && channelHasUDPEvidence {
 		return model.FaultCloudUDPBufDrop, "cloud",
-			fmt.Sprintf("%s中转服务器收包缓冲丢包 (+%d) · %s",
+			fmt.Sprintf("%s宿主机 UDP 缓冲溢出 (+%d) 且本通道出现丢包/限幅 · %s",
 				tag, host.UDPRcvbufErrors, sample.NodeID)
+	}
+
+	// Data freshness check: stale engine telemetry must be surfaced explicitly, never treated as healthy zero-loss.
+	if sample.StatsStale || sample.StatsStatus == "stale" {
+		return model.FaultStatsStale, "cloud",
+			fmt.Sprintf("%s原生引擎遥测过期（已滞后 %.1fs）· %s/%s",
+				tag, float64(sample.StatsAgeMs)/1000.0, sample.NodeID, sample.ChannelID)
 	}
 
 	minFlow := th.MinFlowMbps
@@ -91,6 +112,11 @@ func DiagnoseChannel(
 	}
 
 	if upFlow && !downFlow {
+		if sample.AppConnectErrors > 0 {
+			return model.FaultAppEgressError, "app",
+				fmt.Sprintf("%s出站连接失败 (%d 次) · 推流 %.2f Mb/s 正常 · 请检查 %s",
+					tag, sample.AppConnectErrors, sample.SrcMbps, dstName)
+		}
 		return model.FaultDownstreamOffline, "downstream",
 			fmt.Sprintf("%s等待拉流连接 · 推流 %.2f Mb/s (时延 %.0fms) 正常 · 请检查 %s",
 				tag, sample.SrcMbps, sample.SrcRTTMs, dstName)
@@ -102,6 +128,16 @@ func DiagnoseChannel(
 				tag, sample.SrcMbps, srcName)
 	}
 
+	// 3. Separate fault classes — never conflate app-layer, SRT group/protocol, TS continuity, or Bonding member path faults!
+
+	// 3a. Application-layer media delivery / queue / rx errors (normal reconnect live-edge flush is NOT an error)
+	if sample.AppSendErrs > 0 || sample.AppQueueDrops > 0 || sample.AppRxErrors > 0 || sample.AppConnectErrors > 0 {
+		return model.FaultAppEgressError, "app",
+			fmt.Sprintf("%s应用层转发异常 · 发包失败 %d / 队列溢出 %d / 连接错 %d / 接收错 %d",
+				tag, sample.AppSendErrs, sample.AppQueueDrops, sample.AppConnectErrors, sample.AppRxErrors)
+	}
+
+	// 3b. SRT protocol / group-level degradation (under Bonding, SrcDropped/DstDropped are native group-level drops)
 	upBufferExhausted := sample.SrcTSBPDMs > 0 && sample.SrcRTTMs*4 > sample.SrcTSBPDMs
 	upDegraded := sample.SrcRTTMs >= th.HighRTTMs ||
 		sample.SrcDropped > 0 ||
@@ -112,9 +148,7 @@ func DiagnoseChannel(
 	downDegraded := sample.DstRTTMs >= th.HighRTTMs ||
 		sample.DstDropped > 0 ||
 		sample.DstLost >= th.HighLossPerSample ||
-		sample.DstRetrans >= th.HighRetrans ||
-		sample.AppSendErrs > 0 ||
-		sample.AppQueueDrops > 0
+		sample.DstRetrans >= th.HighRetrans
 
 	if upDegraded && !downDegraded {
 		if upBufferExhausted && sample.SrcDropped == 0 && sample.SrcRTTMs < th.HighRTTMs &&
@@ -124,23 +158,44 @@ func DiagnoseChannel(
 					tag, sample.SrcRTTMs*4, sample.SrcTSBPDMs)
 		}
 		return model.FaultUpstreamDegraded, "upstream",
-			fmt.Sprintf("%s推流段波动 · 时延 %.0fms / 丢包 %d / 重传 %d / 弃包 %d · 拉流段正常",
+			fmt.Sprintf("%s推流段 SRT 组/协议波动 · 时延 %.0fms / 丢包 %d / 重传 %d / 弃包 %d · 拉流段正常",
 				tag, sample.SrcRTTMs, sample.SrcLost, sample.SrcRetrans, sample.SrcDropped)
 	}
 	if downDegraded && !upDegraded {
-		if sample.AppSendErrs > 0 || sample.AppQueueDrops > 0 {
-			return model.FaultDownstreamDegraded, "downstream",
-				fmt.Sprintf("%s拉流段应用层发包异常 · 失败 %d / 队列丢弃 %d / 时延 %.0fms · 推流段正常",
-					tag, sample.AppSendErrs, sample.AppQueueDrops, sample.DstRTTMs)
-		}
 		return model.FaultDownstreamDegraded, "downstream",
-			fmt.Sprintf("%s拉流段波动 · 时延 %.0fms / 丢包 %d / 重传 %d / 弃包 %d · 推流段正常",
+			fmt.Sprintf("%s拉流段 SRT 组/协议波动 · 时延 %.0fms / 丢包 %d / 重传 %d / 弃包 %d · 推流段正常",
 				tag, sample.DstRTTMs, sample.DstLost, sample.DstRetrans, sample.DstDropped)
 	}
 	if upDegraded && downDegraded {
 		return model.FaultUpstreamDegraded, "upstream",
-			fmt.Sprintf("%s推流与拉流均波动 · 推流 %.0fms(弃%d) / 拉流 %.0fms(弃%d)",
+			fmt.Sprintf("%s推流与拉流 SRT 均波动 · 推流 %.0fms(弃%d) / 拉流 %.0fms(弃%d)",
 				tag, sample.SrcRTTMs, sample.SrcDropped, sample.DstRTTMs, sample.DstDropped)
+	}
+
+	// 3c. MPEG-TS Continuity Counter / Sync / TEI media continuity anomaly (distinct from SRT packet loss)
+	var inCC, outCC, tsSync, tsTEI int64
+	if sample.IngestTS != nil {
+		inCC = sample.IngestTS.CCErrors
+		tsSync += sample.IngestTS.SyncErrors
+		tsTEI += sample.IngestTS.TEIErrors
+	}
+	if sample.EgressTS != nil {
+		outCC = sample.EgressTS.CCErrors
+		tsSync += sample.EgressTS.SyncErrors
+		tsTEI += sample.EgressTS.TEIErrors
+	}
+	if inCC > 0 || outCC > 0 || tsSync > 0 || tsTEI > 0 {
+		return model.FaultTSContinuityError, "media",
+			fmt.Sprintf("%sMPEG-TS 媒体连续性异常 · 入站 CC错 %d / 出站 CC错 %d / Sync %d / TEI %d（非精确丢包数）",
+				tag, inCC, outCC, tsSync, tsTEI)
+	}
+
+	// 3d. Physical Bonding member path degradation while group logical delivery remains intact (0 group drops)
+	if msg := checkBondingPathDegraded(sample.IngestBonding, "入站"); msg != "" {
+		return model.FaultPathMemberDegraded, "path", tag + msg
+	}
+	if msg := checkBondingPathDegraded(sample.EgressBonding, "出站"); msg != "" {
+		return model.FaultPathMemberDegraded, "path", tag + msg
 	}
 
 	if strings.Contains(sample.PathMedium, "LO") {
@@ -152,6 +207,25 @@ func DiagnoseChannel(
 	return model.FaultHealthy, "none",
 		fmt.Sprintf("%s正常 · 推流 %.2f / 拉流 %.2f Mb/s · 时延 %.0f/%.0f ms",
 			tag, sample.SrcMbps, sample.DstMbps, sample.SrcRTTMs, sample.DstRTTMs)
+}
+
+func checkBondingPathDegraded(b *model.BondingGroupStatus, label string) string {
+	if b == nil || !b.Enabled {
+		return ""
+	}
+	broken := 0
+	for _, m := range b.Members {
+		if strings.EqualFold(m.Status, "broken") {
+			broken++
+		}
+	}
+	if broken > 0 || b.GroupState == "degraded" {
+		return fmt.Sprintf("%s Bonding 物理成员异常（%d 条断开，组级逻辑传输保护中）", label, broken)
+	}
+	if b.PathTotalDropped > 0 {
+		return fmt.Sprintf("%s Bonding 成员路径弃包 %d（已由冗余组保护，组级弃包 0）", label, b.PathTotalDropped)
+	}
+	return ""
 }
 
 // IsLegHealthy returns true if a leg is carrying healthy broadcast media.
@@ -174,9 +248,6 @@ func IsLegHardOutage(code model.FaultCode) bool {
 
 // EvaluateSignalGroup aggregates primary & backup legs across VPS nodes into
 // concise broadcast-operations severity, status text, and active backup identifier.
-// Note: ExpectedActive controls outage alerting (and treats no-flow legs as IDLE rather than
-// CRITICAL_OUTAGE), but any live stream with real packet drops, jitter, or awaiting downstream
-// still reports its true live severity instead of masquerading as IDLE ("待机").
 func EvaluateSignalGroup(
 	grp config.SignalGroupConfig,
 	legs []model.LegLiveView,
@@ -208,12 +279,10 @@ func EvaluateSignalGroup(
 		}
 	}
 
-	// All legs genuinely idle (no flow while expected_active is off).
 	if len(legs) > 0 && len(idleLegs) == len(legs) {
 		return model.SeverityIdle, "待机", ""
 	}
 
-	// All active legs healthy (including optional unused backup legs sitting idle).
 	if len(healthyLegs) > 0 && len(healthyLegs)+len(idleLegs) == len(legs) {
 		if len(healthyLegs) >= 2 {
 			return model.SeverityHealthy,
@@ -283,15 +352,23 @@ func shortFault(l model.LegLiveView) string {
 	case model.FaultCloudProcessDown:
 		return "进程异常"
 	case model.FaultCloudUDPBufDrop:
-		return "UDP丢包"
+		return "主机UDP丢包"
 	case model.FaultUpstreamOffline:
 		return "入站无流"
 	case model.FaultDownstreamOffline:
 		return "出站无流"
 	case model.FaultUpstreamDegraded:
-		return "上行抖动"
+		return "上行SRT波动"
 	case model.FaultDownstreamDegraded:
-		return "下行抖动"
+		return "下行SRT波动"
+	case model.FaultPathMemberDegraded:
+		return "成员链路异常"
+	case model.FaultAppEgressError:
+		return "应用层发包异常"
+	case model.FaultTSContinuityError:
+		return "TS连续性异常"
+	case model.FaultStatsStale:
+		return "遥测过期"
 	case model.FaultNoNativeStats:
 		return "无统计"
 	default:
