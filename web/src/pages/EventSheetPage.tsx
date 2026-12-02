@@ -3,11 +3,9 @@ import {
   Check,
   Copy,
   Download,
-  HelpCircle,
   Lock,
   Plus,
   Save,
-  Terminal,
   Trash2,
   Unlock,
 } from "lucide-react";
@@ -47,40 +45,8 @@ const RELAY_PRESETS = Array.from({ length: 10 }, (_, idx) => {
   };
 });
 
-const PASS_PRESETS = Array.from({ length: 4 }, (_, idx) => {
-  const n = idx + 1;
-  return {
-    channel_id: `srt-pass${n}`,
-    label: `透传通道 ${n} (VPS 监听 ${31110 + n})`,
-    mode: "udp-passthrough" as const,
-    in_port: 31110 + n,
-    out_port: 41110 + n,
-    metrics_port: 19100 + n,
-  };
-});
-
-const ALL_PRESETS = [...RELAY_PRESETS, ...PASS_PRESETS];
-
 function isGroupEnabled(grp: SignalGroupConfig): boolean {
   return grp.enabled !== false;
-}
-
-function parsePortSuffix(addr: string): number | null {
-  const idx = addr.lastIndexOf(":");
-  if (idx < 0) return null;
-  const p = Number(addr.slice(idx + 1).trim());
-  return Number.isInteger(p) && p > 0 && p <= 65535 ? p : null;
-}
-
-function buildPassRunCmd(leg: LegConfig): string {
-  const preset = PASS_PRESETS.find((p) => p.channel_id === leg.channel_id);
-  const metricsPort = preset?.metrics_port ?? 19101;
-  const target = leg.target_addr?.trim() || `<演播室公网IP>:${leg.out_port || 41111}`;
-  return [
-    `cd ~/srt-cam && docker build -f deploy/Dockerfile.pass -t local-srt-pass:v2 .`,
-    `docker rm -f ${leg.channel_id} 2>/dev/null || true`,
-    `docker run -d --name ${leg.channel_id} --restart unless-stopped --network host local-srt-pass:v2 --id=${leg.channel_id} --listen=:${leg.in_port} --target=${target} --metrics=127.0.0.1:${metricsPort}`,
-  ].join("\n");
 }
 
 function findChannelOwner(
@@ -137,7 +103,7 @@ function validateSheetConflicts(sheet: EventSheet): string | null {
         usedPorts.set(inKey, grp.name);
       }
 
-      if (leg.mode === "srt-relay" && leg.out_port > 0) {
+      if (leg.out_port > 0) {
         if (leg.out_port < 1 || leg.out_port > 65535) {
           return `信号「${grp.name}」的拉流端口 ${leg.out_port} 超出有效范围 (1-65535)`;
         }
@@ -150,10 +116,6 @@ function validateSheetConflicts(sheet: EventSheet): string | null {
           return `端口冲突：信号「${grp.name}」与「${owner}」不能在同一服务器 (${leg.node_id}) 上共用端口 ${leg.out_port}`;
         }
         usedPorts.set(outKey, grp.name);
-      }
-
-      if (leg.mode === "udp-passthrough" && !leg.target_addr?.trim()) {
-        return `信号「${grp.name}」选择了加密透传，请填写演播室解码器的公网 IP:端口`;
       }
     }
   }
@@ -339,8 +301,7 @@ export function EventSheetPage({ nodes, onSaved }: Props) {
       updateLeg(gIdx, lIdx, { node_id: nextNodeId });
       return;
     }
-    const pool = leg.mode === "udp-passthrough" ? PASS_PRESETS : RELAY_PRESETS;
-    const freePreset = pool.find(
+    const freePreset = RELAY_PRESETS.find(
       (p) => !findChannelOwner(sheet, nextNodeId, p.channel_id, gIdx, lIdx)
     );
     if (freePreset) {
@@ -366,56 +327,17 @@ export function EventSheetPage({ nodes, onSaved }: Props) {
       toast.error(`该通道已被信号「${owner}」占用，请选择其他空闲通道`);
       return;
     }
-    const preset = ALL_PRESETS.find((p) => p.channel_id === channelId);
+    const preset = RELAY_PRESETS.find((p) => p.channel_id === channelId);
     if (preset) {
       updateLeg(gIdx, lIdx, {
         channel_id: preset.channel_id,
         mode: preset.mode,
         in_port: preset.in_port,
         out_port: preset.out_port,
-        ...(preset.mode === "srt-relay" ? { target_addr: "" } : {}),
+        target_addr: "",
       });
     } else {
       updateLeg(gIdx, lIdx, { channel_id: channelId });
-    }
-  }
-
-  function handleModeChange(gIdx: number, lIdx: number, nextMode: LegConfig["mode"]) {
-    if (!sheet) return;
-    const leg = sheet.signal_groups[gIdx].legs[lIdx];
-
-    if (nextMode === "udp-passthrough") {
-      const alreadyPass = PASS_PRESETS.some((p) => p.channel_id === leg.channel_id);
-      if (alreadyPass) {
-        updateLeg(gIdx, lIdx, { mode: nextMode });
-        return;
-      }
-      const preset =
-        PASS_PRESETS.find((p) => !findChannelOwner(sheet, leg.node_id, p.channel_id, gIdx, lIdx)) ??
-        PASS_PRESETS[0];
-      updateLeg(gIdx, lIdx, {
-        mode: nextMode,
-        channel_id: preset.channel_id,
-        in_port: preset.in_port,
-        out_port: preset.out_port,
-      });
-    } else {
-      const alreadyRelay = RELAY_PRESETS.some((p) => p.channel_id === leg.channel_id);
-      if (alreadyRelay) {
-        updateLeg(gIdx, lIdx, { mode: nextMode, target_addr: "" });
-        return;
-      }
-      const preset =
-        RELAY_PRESETS.find(
-          (p) => !findChannelOwner(sheet, leg.node_id, p.channel_id, gIdx, lIdx)
-        ) ?? RELAY_PRESETS[0];
-      updateLeg(gIdx, lIdx, {
-        mode: nextMode,
-        channel_id: preset.channel_id,
-        in_port: preset.in_port,
-        out_port: preset.out_port,
-        target_addr: "",
-      });
     }
   }
 
@@ -428,7 +350,7 @@ export function EventSheetPage({ nodes, onSaved }: Props) {
     );
     const nextPreset = RELAY_PRESETS.find((p) => !usedOnDefault.has(p.channel_id));
     if (!nextPreset) {
-      toast.warning(`${defaultNodeId} 的 10 路标准中转通道已全部占用，可先添加第二台服务器或切换为透传通道`);
+      toast.warning(`${defaultNodeId} 的 10 路 SRT 中转通道已全部占用，可先添加第二台服务器`);
     }
     const chosen = nextPreset ?? RELAY_PRESETS[0];
     const n = sheet.signal_groups.length + 1;
@@ -468,18 +390,17 @@ export function EventSheetPage({ nodes, onSaved }: Props) {
         g.legs.filter((l) => l.node_id === backupNode).map((l) => l.channel_id)
       )
     );
-    const pool = first?.mode === "udp-passthrough" ? PASS_PRESETS : RELAY_PRESETS;
     const preferredSameId =
       backupNode !== first?.node_id &&
       first?.channel_id &&
       !usedOnBackupNode.has(first.channel_id)
-        ? pool.find((p) => p.channel_id === first.channel_id)
+        ? RELAY_PRESETS.find((p) => p.channel_id === first.channel_id)
         : undefined;
     const freePreset =
       preferredSameId ??
-      pool.find((p) => !usedOnBackupNode.has(p.channel_id)) ??
-      pool.find((p) => p.channel_id !== first?.channel_id) ??
-      pool[0];
+      RELAY_PRESETS.find((p) => !usedOnBackupNode.has(p.channel_id)) ??
+      RELAY_PRESETS.find((p) => p.channel_id !== first?.channel_id) ??
+      RELAY_PRESETS[0];
 
     const backup: LegConfig = {
       role: "backup",
@@ -491,7 +412,7 @@ export function EventSheetPage({ nodes, onSaved }: Props) {
       dst_device: "",
       in_port: freePreset.in_port,
       out_port: freePreset.out_port,
-      target_addr: first?.mode === "udp-passthrough" ? first.target_addr || "" : "",
+      target_addr: "",
     };
     const legs = grp.legs.map((l, idx) => (idx === 0 ? { ...l, role: "primary" } : l));
     legs.push(backup);
@@ -626,7 +547,6 @@ export function EventSheetPage({ nodes, onSaved }: Props) {
         {sheet.signal_groups.map((grp, gIdx) => {
           const locked = isGroupEnabled(grp);
           const busyPower = powerBusyId === grp.id;
-          const hasPassLeg = grp.legs.some((l) => l.mode === "udp-passthrough");
           return (
             <section
               key={grp.id + gIdx}
@@ -718,7 +638,7 @@ export function EventSheetPage({ nodes, onSaved }: Props) {
                     <SelectContent>
                       <SelectItem value="single">单路传输</SelectItem>
                       <SelectItem value="dual_hardware">双机热备</SelectItem>
-                      <SelectItem value="makito_bonding">单机双路无缝</SelectItem>
+                      <SelectItem value="makito_bonding">SRT Bonding 聚合</SelectItem>
                     </SelectContent>
                   </Select>
 
@@ -766,7 +686,7 @@ export function EventSheetPage({ nodes, onSaved }: Props) {
                 </div>
               </div>
 
-              {/* Legs Table (Cleaned up: removed 发端设备 / 收端设备 columns) */}
+              {/* Legs Table */}
               <div className="overflow-x-auto">
                 <table className="w-full text-left text-[12px]">
                   <thead className="border-b border-[#1E222B] text-[11px] text-[#757E8F]">
@@ -774,28 +694,8 @@ export function EventSheetPage({ nodes, onSaved }: Props) {
                       <th className="px-4 py-2 font-medium">主备</th>
                       <th className="px-2 py-2 font-medium">中转服务器</th>
                       <th className="px-2 py-2 font-medium">通道号</th>
-                      <th className="px-2 py-2 font-medium">
-                        <span className="inline-flex items-center gap-1">
-                          传输模式
-                          <Tooltip>
-                            <TooltipTrigger asChild>
-                              <HelpCircle className="h-3 w-3 text-[#656E7E] cursor-help" />
-                            </TooltipTrigger>
-                            <TooltipContent className="max-w-[300px] space-y-1">
-                              <div>
-                                <strong className="text-[#F1F3F6]">标准中转</strong>：推流与拉流端均作 Caller，无需端口映射，支持 vMix/OBS/手机/普通编解码器与画面缩略图（常用）。
-                              </div>
-                              <div>
-                                <strong className="text-[#F1F3F6]">加密透传</strong>：UDP 原始包直通不解密，保留 SRT 包序号，专为 Haivision Makito X4 双路无缝合流准备（需填演播室解码器公网 IP:端口）。
-                              </div>
-                            </TooltipContent>
-                          </Tooltip>
-                        </span>
-                      </th>
                       <th className="px-2 py-2 font-medium">备注</th>
-                      <th className="px-4 py-2 font-medium">
-                        {hasPassLeg ? "监听端口 → 演播室解码器 IP:端口" : "推流 / 拉流端口"}
-                      </th>
+                      <th className="px-4 py-2 font-medium">推流 / 拉流端口</th>
                       {grp.legs.length > 1 && <th className="px-2 py-2" />}
                     </tr>
                   </thead>
@@ -804,10 +704,6 @@ export function EventSheetPage({ nodes, onSaved }: Props) {
                       const isRelayPreset = RELAY_PRESETS.some(
                         (p) => p.channel_id === leg.channel_id
                       );
-                      const isKnownPreset = ALL_PRESETS.some(
-                        (p) => p.channel_id === leg.channel_id
-                      );
-                      const isPass = leg.mode === "udp-passthrough";
                       return (
                         <tr key={lIdx}>
                           <td className="px-4 py-2">
@@ -863,13 +759,13 @@ export function EventSheetPage({ nodes, onSaved }: Props) {
                                 <SelectValue />
                               </SelectTrigger>
                               <SelectContent>
-                                {!isKnownPreset && (
+                                {!isRelayPreset && (
                                   <SelectItem value={leg.channel_id}>
                                     {leg.channel_id}（自定义）
                                   </SelectItem>
                                 )}
                                 <SelectGroup>
-                                  <SelectLabel>标准中转通道 (推流 + 拉流)</SelectLabel>
+                                  <SelectLabel>SRT 中转通道 (推流 + 拉流)</SelectLabel>
                                   {RELAY_PRESETS.map((p) => {
                                     const owner = findChannelOwner(
                                       sheet,
@@ -889,45 +785,6 @@ export function EventSheetPage({ nodes, onSaved }: Props) {
                                     );
                                   })}
                                 </SelectGroup>
-                                <SelectGroup>
-                                  <SelectLabel>加密透传通道 (Makito 无缝)</SelectLabel>
-                                  {PASS_PRESETS.map((p) => {
-                                    const owner = findChannelOwner(
-                                      sheet,
-                                      leg.node_id,
-                                      p.channel_id,
-                                      gIdx,
-                                      lIdx
-                                    );
-                                    return (
-                                      <SelectItem
-                                        key={p.channel_id}
-                                        value={p.channel_id}
-                                        disabled={!!owner}
-                                      >
-                                        {owner ? `${p.label} · 已占(${owner})` : p.label}
-                                      </SelectItem>
-                                    );
-                                  })}
-                                </SelectGroup>
-                              </SelectContent>
-                            </Select>
-                          </td>
-
-                          <td className="px-2 py-2">
-                            <Select
-                              value={leg.mode}
-                              disabled={locked}
-                              onValueChange={(v) =>
-                                handleModeChange(gIdx, lIdx, v as LegConfig["mode"])
-                              }
-                            >
-                              <SelectTrigger className="w-[118px]">
-                                <SelectValue />
-                              </SelectTrigger>
-                              <SelectContent>
-                                <SelectItem value="srt-relay">标准中转</SelectItem>
-                                <SelectItem value="udp-passthrough">加密透传</SelectItem>
                               </SelectContent>
                             </Select>
                           </td>
@@ -942,36 +799,7 @@ export function EventSheetPage({ nodes, onSaved }: Props) {
                           </td>
 
                           <td className="px-4 py-2 whitespace-nowrap">
-                            {isPass ? (
-                              <div className="inline-flex items-center gap-1.5">
-                                <Input
-                                  className="w-[74px] tabular"
-                                  type="number"
-                                  disabled={locked}
-                                  value={leg.in_port}
-                                  title="VPS 透传入口监听端口"
-                                  onChange={(e) =>
-                                    updateLeg(gIdx, lIdx, { in_port: Number(e.target.value) })
-                                  }
-                                />
-                                <span className="text-[#656E7E]">→</span>
-                                <Input
-                                  className="w-[184px] tabular"
-                                  disabled={locked}
-                                  value={leg.target_addr || ""}
-                                  placeholder="演播室IP:41111"
-                                  title="演播室解码器公网 IP 与监听端口"
-                                  onChange={(e) => {
-                                    const val = e.target.value;
-                                    const parsedPort = parsePortSuffix(val);
-                                    updateLeg(gIdx, lIdx, {
-                                      target_addr: val,
-                                      ...(parsedPort ? { out_port: parsedPort } : {}),
-                                    });
-                                  }}
-                                />
-                              </div>
-                            ) : isRelayPreset ? (
+                            {isRelayPreset ? (
                               <Tooltip>
                                 <TooltipTrigger asChild>
                                   <span className="tabular inline-flex h-8 items-center gap-1.5 rounded-md border border-[#232730] bg-[#0D0F13] px-3 text-[12px] text-[#B8C0CE]">
@@ -1039,7 +867,6 @@ export function EventSheetPage({ nodes, onSaved }: Props) {
                       grp.legs.length > 1 ? (leg.role === "backup" ? "[备] " : "[主] ") : "";
                     const kPush = `${gIdx}-${lIdx}-push`;
                     const kPull = `${gIdx}-${lIdx}-pull`;
-                    const kPassCmd = `${gIdx}-${lIdx}-passcmd`;
                     return (
                       <div key={lIdx} className="inline-flex flex-wrap items-center gap-3">
                         <button
@@ -1055,48 +882,19 @@ export function EventSheetPage({ nodes, onSaved }: Props) {
                             <Copy className="h-3 w-3 text-[#6B7485]" />
                           )}
                         </button>
-                        {leg.mode !== "udp-passthrough" ? (
-                          <button
-                            type="button"
-                            onClick={() => void copyText(kPull, "拉流地址", pull)}
-                            className="inline-flex items-center gap-1.5 text-[#98A1B0] hover:text-[#F1F3F6] cursor-pointer"
-                          >
-                            <span>{roleTag}拉流:</span>
-                            <code className="tabular text-[#E6E9EF]">{pull}</code>
-                            {copiedKey === kPull ? (
-                              <Check className="h-3 w-3 text-[#4ADE80]" />
-                            ) : (
-                              <Copy className="h-3 w-3 text-[#6B7485]" />
-                            )}
-                          </button>
-                        ) : (
-                          <>
-                            <span className="inline-flex items-center gap-1.5 text-[#98A1B0]">
-                              <span>→ 透传目标:</span>
-                              <code className="tabular text-[#E6E9EF]">
-                                {leg.target_addr?.trim() || "请先填写演播室IP:端口"}
-                              </code>
-                            </span>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                void copyText(
-                                  kPassCmd,
-                                  `${leg.channel_id} 透传容器启动命令`,
-                                  buildPassRunCmd(leg)
-                                )
-                              }
-                              className="inline-flex items-center gap-1 rounded border border-[#2A2F3A] bg-[#161920] px-2 py-0.5 text-[11px] text-[#C8CFD9] hover:text-white hover:border-[#3A4150] cursor-pointer"
-                            >
-                              {copiedKey === kPassCmd ? (
-                                <Check className="h-3 w-3 text-[#4ADE80]" />
-                              ) : (
-                                <Terminal className="h-3 w-3" />
-                              )}
-                              复制透传启动命令
-                            </button>
-                          </>
-                        )}
+                        <button
+                          type="button"
+                          onClick={() => void copyText(kPull, "拉流地址", pull)}
+                          className="inline-flex items-center gap-1.5 text-[#98A1B0] hover:text-[#F1F3F6] cursor-pointer"
+                        >
+                          <span>{roleTag}拉流:</span>
+                          <code className="tabular text-[#E6E9EF]">{pull}</code>
+                          {copiedKey === kPull ? (
+                            <Check className="h-3 w-3 text-[#4ADE80]" />
+                          ) : (
+                            <Copy className="h-3 w-3 text-[#6B7485]" />
+                          )}
+                        </button>
                       </div>
                     );
                   })}

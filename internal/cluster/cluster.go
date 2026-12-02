@@ -450,12 +450,11 @@ func (m *Manager) simulateDemoPeers(sheet config.EventSheet) {
 					Timestamp:      now.Unix(),
 					NodeID:         peer.NodeID,
 					ChannelID:      leg.ChannelID,
-					Mode:           leg.Mode,
+					Mode:           model.ModeSRTRelay,
 					ProcessState:   procState,
 					RestartCount:   0,
 					UptimeSec:      uptime,
 					HasNativeStats: !stopped,
-					Encrypted:      leg.Mode == model.ModeUDPPassthrough,
 					PathMedium:     "WAN",
 				}
 				if !stopped && grp.ExpectedActive {
@@ -469,30 +468,28 @@ func (m *Manager) simulateDemoPeers(sheet config.EventSheet) {
 					s.DstPackets = int64(s.DstMbps * 180)
 					s.SrcBytes = int64(s.SrcMbps * 250000)
 					s.DstBytes = int64(s.DstMbps * 250000)
-					if leg.Mode != model.ModeUDPPassthrough {
-						s.SrcRTTMs = 37.0 + 3.5*math.Sin(elapsed/8.0+float64(pIdx))
-						s.DstRTTMs = 43.0 + 4.0*math.Cos(elapsed/9.0+float64(pIdx))
-						s.SrcBufMs = 42.0 + 6.0*math.Sin(elapsed/7.0+float64(pIdx))
-						s.DstBufMs = 14.0 + 3.0*math.Cos(elapsed/8.0+float64(pIdx))
-						s.SrcTSBPDMs = 240
-						s.SrcLinkBWMbps = 48.0 + 4.0*math.Sin(elapsed/20.0+float64(pIdx))
-						s.DstLinkBWMbps = 44.0 + 3.5*math.Cos(elapsed/22.0+float64(pIdx))
-						s.SrcMaxBWMbps = 1000
-						s.DstMaxBWMbps = 1000
-						if idx%2 == 0 {
-							s.VideoFPS = 59.94
-						} else {
-							s.VideoFPS = 50
-						}
-						s.VideoResolution = "1920x1080"
-						s.VideoCodec = "H.264"
-						s.AudioCodec = "AAC"
-						s.AudioSampleRate = 48000
-						s.AudioChannels = "stereo"
-						s.AudioBitrateKbps = 192
-						s.AudioTracks = 1
-						s.AudioDetail = "音轨 #1: AAC · 48 kHz · stereo · 192 kb/s"
+					s.SrcRTTMs = 37.0 + 3.5*math.Sin(elapsed/8.0+float64(pIdx))
+					s.DstRTTMs = 43.0 + 4.0*math.Cos(elapsed/9.0+float64(pIdx))
+					s.SrcBufMs = 42.0 + 6.0*math.Sin(elapsed/7.0+float64(pIdx))
+					s.DstBufMs = 14.0 + 3.0*math.Cos(elapsed/8.0+float64(pIdx))
+					s.SrcTSBPDMs = 240
+					s.SrcLinkBWMbps = 48.0 + 4.0*math.Sin(elapsed/20.0+float64(pIdx))
+					s.DstLinkBWMbps = 44.0 + 3.5*math.Cos(elapsed/22.0+float64(pIdx))
+					s.SrcMaxBWMbps = 1000
+					s.DstMaxBWMbps = 1000
+					if idx%2 == 0 {
+						s.VideoFPS = 59.94
+					} else {
+						s.VideoFPS = 50
 					}
+					s.VideoResolution = "1920x1080"
+					s.VideoCodec = "H.264"
+					s.AudioCodec = "AAC"
+					s.AudioSampleRate = 48000
+					s.AudioChannels = "stereo"
+					s.AudioBitrateKbps = 192
+					s.AudioTracks = 1
+					s.AudioDetail = "音轨 #1: AAC · 48 kHz · stereo · 192 kb/s"
 					if grp.ID == "16mv-1" && leg.Role == "primary" {
 						s.SrcLost = 1
 						s.SrcRetrans = 1
@@ -541,16 +538,12 @@ func (m *Manager) simulateDemoPeerTimeline(nodeID, channelID string, fromTS, toT
 	var hosts []model.HostSample
 	for ts := fromTS; ts <= toTS; ts += step {
 		t := float64(ts)
-		mode := model.ModeSRTRelay
-		if strings.HasPrefix(channelID, "srt-pass") {
-			mode = model.ModeUDPPassthrough
-		}
 		rate := 12.2 + 0.25*math.Cos(t/12.0)
 		cs := model.ChannelSample{
 			Timestamp:      ts,
 			NodeID:         nodeID,
 			ChannelID:      channelID,
-			Mode:           mode,
+			Mode:           model.ModeSRTRelay,
 			ProcessState:   "running",
 			RestartCount:   0,
 			SrcConnected:   true,
@@ -561,23 +554,20 @@ func (m *Manager) simulateDemoPeerTimeline(nodeID, channelID string, fromTS, toT
 			DstPackets:     int64(rate * 90 * float64(step)),
 			SrcBytes:       int64(rate * 125000 * float64(step)),
 			DstBytes:       int64(rate * 125000 * float64(step)),
+			SrcRTTMs:       41.0 + 3.0*math.Sin(t/18.0),
+			DstRTTMs:       46.0 + 3.5*math.Cos(t/22.0),
+			SrcBufMs:       46.0 + 5.0*math.Sin(t/15.0),
+			DstBufMs:       15.0 + 2.5*math.Cos(t/17.0),
+			SrcTSBPDMs:     240,
+			SrcLinkBWMbps:  48.0 + 3.5*math.Sin(t/40.0),
+			DstLinkBWMbps:  44.0 + 3.0*math.Cos(t/45.0),
+			SrcMaxBWMbps:   1000,
+			DstMaxBWMbps:   1000,
 			PathMedium:     "WAN",
 			HasNativeStats: true,
-			Encrypted:      mode == model.ModeUDPPassthrough,
 			FaultCode:      model.FaultHealthy,
 			FaultLayer:     "none",
 			FaultSummary:   "备路正常 · 0 弃包 / 0 重启",
-		}
-		if mode != model.ModeUDPPassthrough {
-			cs.SrcRTTMs = 41.0 + 3.0*math.Sin(t/18.0)
-			cs.DstRTTMs = 46.0 + 3.5*math.Cos(t/22.0)
-			cs.SrcBufMs = 46.0 + 5.0*math.Sin(t/15.0)
-			cs.DstBufMs = 15.0 + 2.5*math.Cos(t/17.0)
-			cs.SrcTSBPDMs = 240
-			cs.SrcLinkBWMbps = 48.0 + 3.5*math.Sin(t/40.0)
-			cs.DstLinkBWMbps = 44.0 + 3.0*math.Cos(t/45.0)
-			cs.SrcMaxBWMbps = 1000
-			cs.DstMaxBWMbps = 1000
 		}
 		chs = append(chs, cs)
 		hosts = append(hosts, model.HostSample{

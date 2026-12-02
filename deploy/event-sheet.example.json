@@ -9,33 +9,31 @@
       "id": "en-pgm",
       "name": "EN-PGM",
       "direction": "venue_to_hub",
-      "redundancy_type": "makito_bonding",
+      "redundancy_type": "dual_hardware",
       "expected_active": true,
-      "notes": "主 PGM · Makito Path Redundancy",
+      "notes": "主 PGM · 双节点主备 SRT 中转",
       "legs": [
         {
           "role": "primary",
           "node_id": "vps-1",
-          "channel_id": "srt-pass1",
-          "mode": "udp-passthrough",
+          "channel_id": "srt-cam1",
+          "mode": "srt-relay",
           "carrier": "电信",
-          "src_device": "现场Encoder#1 Out1 (Path1)",
-          "dst_device": "上海Decoder#1 In1 (:41111)",
-          "in_port": 31111,
-          "out_port": 41111,
-          "target_addr": "203.0.113.10:41111"
+          "src_device": "现场Makito X4 #1 Out1",
+          "dst_device": "上海Makito X4 #1 In1",
+          "in_port": 20001,
+          "out_port": 21001
         },
         {
           "role": "backup",
           "node_id": "vps-3",
-          "channel_id": "srt-pass1",
-          "mode": "udp-passthrough",
+          "channel_id": "srt-cam1",
+          "mode": "srt-relay",
           "carrier": "联通",
-          "src_device": "现场Encoder#1 Out1 (Path2)",
-          "dst_device": "上海Decoder#1 In1 (:41112)",
-          "in_port": 31111,
-          "out_port": 41112,
-          "target_addr": "203.0.113.10:41112"
+          "src_device": "现场Makito X4 #2 Out1",
+          "dst_device": "上海Makito X4 #2 In1",
+          "in_port": 20001,
+          "out_port": 21001
         }
       ]
     },
@@ -90,24 +88,24 @@
         {
           "role": "primary",
           "node_id": "vps-2",
-          "channel_id": "srt-cam1",
+          "channel_id": "srt-cam4",
           "mode": "srt-relay",
           "carrier": "电信",
           "src_device": "现场Encoder#2(主) 板卡1-Out1",
           "dst_device": "上海Decoder#2(主) In1",
-          "in_port": 20001,
-          "out_port": 21001
+          "in_port": 20004,
+          "out_port": 21004
         },
         {
           "role": "backup",
           "node_id": "vps-3",
-          "channel_id": "srt-cam1",
+          "channel_id": "srt-cam4",
           "mode": "srt-relay",
           "carrier": "联通",
           "src_device": "现场Encoder#3(备) 板卡1-Out2",
           "dst_device": "上海Decoder#3(备) In1",
-          "in_port": 20001,
-          "out_port": 21001
+          "in_port": 20004,
+          "out_port": 21004
         }
       ]
     },

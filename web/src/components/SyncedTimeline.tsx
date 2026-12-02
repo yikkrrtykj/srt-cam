@@ -291,51 +291,49 @@ export const SyncedTimeline = forwardRef<SyncedTimelineHandle, Props>(function S
     const l2Series: echarts.SeriesOption[] = [];
     const fpsSampleLists: ChannelSample[][] = [];
     if (primaryLeg) {
-      const isPass = primaryLeg.leg.mode === "udp-passthrough";
-      l2Series.push({
-        name: `${legLabel(primaryLeg)} 推流 Mb/s`,
-        type: "line",
-        yAxisIndex: 1,
-        showSymbol: false,
-        itemStyle: { color: "#2DD4BF" },
-        lineStyle: { width: 1.8, color: "#2DD4BF" },
-        areaStyle: { color: "rgba(45, 212, 191, 0.08)" },
-        data: toTimeSeries(primaryLeg.samples, gapThresholdSec, (s) => Number(s.src_mbps.toFixed(2))),
-      });
-      if (!isPass) {
-        fpsSampleLists.push(primaryLeg.samples);
-        l2Series.push({
+      fpsSampleLists.push(primaryLeg.samples);
+      l2Series.push(
+        {
+          name: `${legLabel(primaryLeg)} 推流 Mb/s`,
+          type: "line",
+          yAxisIndex: 1,
+          showSymbol: false,
+          itemStyle: { color: "#2DD4BF" },
+          lineStyle: { width: 1.8, color: "#2DD4BF" },
+          areaStyle: { color: "rgba(45, 212, 191, 0.08)" },
+          data: toTimeSeries(primaryLeg.samples, gapThresholdSec, (s) => Number(s.src_mbps.toFixed(2))),
+        },
+        {
           name: `${legLabel(primaryLeg)} 帧率 fps`,
           type: "line",
           showSymbol: false,
           itemStyle: { color: "#F1F3F6" },
           lineStyle: { width: 1.5, type: "dashed", color: "#F1F3F6" },
           data: toTimeSeries(primaryLeg.samples, gapThresholdSec, fpsSeriesPoint),
-        });
-      }
+        }
+      );
     }
     if (backupLeg) {
-      const isPass = backupLeg.leg.mode === "udp-passthrough";
-      l2Series.push({
-        name: `${legLabel(backupLeg)} 推流 Mb/s`,
-        type: "line",
-        yAxisIndex: 1,
-        showSymbol: false,
-        itemStyle: { color: "#4ADE80" },
-        lineStyle: { width: 1.6, color: "#4ADE80" },
-        data: toTimeSeries(backupLeg.samples, gapThresholdSec, (s) => Number(s.src_mbps.toFixed(2))),
-      });
-      if (!isPass) {
-        fpsSampleLists.push(backupLeg.samples);
-        l2Series.push({
+      fpsSampleLists.push(backupLeg.samples);
+      l2Series.push(
+        {
+          name: `${legLabel(backupLeg)} 推流 Mb/s`,
+          type: "line",
+          yAxisIndex: 1,
+          showSymbol: false,
+          itemStyle: { color: "#4ADE80" },
+          lineStyle: { width: 1.6, color: "#4ADE80" },
+          data: toTimeSeries(backupLeg.samples, gapThresholdSec, (s) => Number(s.src_mbps.toFixed(2))),
+        },
+        {
           name: `${legLabel(backupLeg)} 帧率 fps`,
           type: "line",
           showSymbol: false,
           itemStyle: { color: "#F59E0B" },
           lineStyle: { width: 1.4, type: "dashed", color: "#F59E0B" },
           data: toTimeSeries(backupLeg.samples, gapThresholdSec, fpsSeriesPoint),
-        });
-      }
+        }
+      );
     }
     const fpsBounds = calcFpsAxisBounds(fpsSampleLists);
 
@@ -370,7 +368,6 @@ export const SyncedTimeline = forwardRef<SyncedTimelineHandle, Props>(function S
     // Layer 3: Egress
     const l3Series: echarts.SeriesOption[] = [];
     if (primaryLeg) {
-      const isPass = primaryLeg.leg.mode === "udp-passthrough";
       l3Series.push(
         {
           name: `${legLabel(primaryLeg)} 拉流 Mb/s`,
@@ -391,12 +388,12 @@ export const SyncedTimeline = forwardRef<SyncedTimelineHandle, Props>(function S
           data: toTimeSeries(primaryLeg.samples, gapThresholdSec, (s) => Number(s.dst_rtt_ms.toFixed(1))),
         },
         {
-          name: `${legLabel(primaryLeg)} ${isPass ? "请求重发" : "重传救回"}`,
+          name: `${legLabel(primaryLeg)} 重传救回`,
           type: "bar",
           yAxisIndex: 1,
           barMaxWidth: 5,
           itemStyle: { color: "rgba(245, 158, 11, 0.55)" },
-          data: toTimeSeries(primaryLeg.samples, gapThresholdSec, (s) => (isPass ? s.dst_nak_count : s.dst_retrans)),
+          data: toTimeSeries(primaryLeg.samples, gapThresholdSec, (s) => s.dst_retrans),
         },
         {
           name: `${legLabel(primaryLeg)} 未恢复弃包`,
@@ -404,7 +401,7 @@ export const SyncedTimeline = forwardRef<SyncedTimelineHandle, Props>(function S
           yAxisIndex: 1,
           barMaxWidth: 5,
           itemStyle: { color: "#EF4444" },
-          data: toTimeSeries(primaryLeg.samples, gapThresholdSec, (s) => (isPass ? s.src_dropped : s.dst_dropped)),
+          data: toTimeSeries(primaryLeg.samples, gapThresholdSec, (s) => s.dst_dropped),
         }
       );
     }
@@ -528,13 +525,12 @@ export const SyncedTimeline = forwardRef<SyncedTimelineHandle, Props>(function S
     };
   }, [data, showBackupOverlay, cleanView]);
 
-  const primaryIsPass = data.legs[0]?.leg.mode === "udp-passthrough";
   const layers = [
     { ref: layer1Ref, name: "推流段 · 发端 → 中转服务器", meta: "码率 / 往返时延 / 重传与弃包", h: 156 },
     {
       ref: layer2Ref,
       name: "帧率与码率联动",
-      meta: primaryIsPass ? "加密透传不解析视频帧率 · 推流码率 Mb/s" : "实时帧率 fps / 推流码率 Mb/s",
+      meta: "实时帧率 fps / 推流码率 Mb/s",
       h: 148,
     },
     { ref: layer3Ref, name: "拉流段 · 中转服务器 → 收端", meta: "码率 / 往返时延 / 重传与弃包", h: 156 },

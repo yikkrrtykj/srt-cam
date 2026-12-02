@@ -560,7 +560,7 @@ func ParseFFmpegVideoMeta(stderr string) VideoMeta {
 }
 
 // RenderDemoMonitorSVG renders a clean 16:9 broadcast monitor thumbnail for --demo mode
-// (including SMPTE color bars for NO SIGNAL, AES lock slate for encrypted Mode B passthrough,
+// (including SMPTE color bars for NO SIGNAL, AES lock slate for encrypted SRT streams,
 // and live broadcast monitor framing with ticking timecode & VU bars for active Mode A feeds).
 func RenderDemoMonitorSVG(label string, sample model.ChannelSample, now time.Time) []byte {
 	safeLabel := html.EscapeString(strings.TrimSpace(label))
@@ -602,8 +602,8 @@ func RenderDemoMonitorSVG(label string, sample model.ChannelSample, now time.Tim
 		return []byte(svg)
 	}
 
-	// 2. Mode B AES Encrypted Passthrough -> honest encrypted lock slate with live throughput
-	if sample.Mode == model.ModeUDPPassthrough && sample.Encrypted {
+	// 2. AES Encrypted SRT stream -> clean encrypted lock slate with live throughput
+	if sample.Encrypted {
 		bar1 := 24 + (sec*7)%26
 		bar2 := 18 + (sec*11)%30
 		bar3 := 28 + (sec*5)%22
@@ -622,8 +622,8 @@ func RenderDemoMonitorSVG(label string, sample model.ChannelSample, now time.Tim
     <path d="M9 14V9a7 7 0 0 1 14 0v5"/>
     <circle cx="16" cy="23" r="2" fill="#3fb950"/>
   </g>
-  <text x="160" y="88" fill="#e6edf3" font-family="ui-monospace,monospace" font-size="12" font-weight="700" text-anchor="middle">AES PASSTHROUGH</text>
-  <text x="160" y="106" fill="#8b949e" font-family="sans-serif" font-size="10" text-anchor="middle">加密透传 · 仅头部遥测</text>
+  <text x="160" y="88" fill="#e6edf3" font-family="ui-monospace,monospace" font-size="12" font-weight="700" text-anchor="middle">AES ENCRYPTED</text>
+  <text x="160" y="106" fill="#8b949e" font-family="sans-serif" font-size="10" text-anchor="middle">加密 SRT 传输 · 画面不解密预览</text>
   <g transform="translate(274,78)" fill="#3fb950" opacity="0.78">
     <rect x="0" y="%d" width="4" height="%d" rx="1"/>
     <rect x="6" y="%d" width="4" height="%d" rx="1"/>

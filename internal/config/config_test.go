@@ -83,14 +83,14 @@ func TestCrossGroupChannelAndPortConflictValidation(t *testing.T) {
 		t.Fatalf("expected different nodes to allow same channel/port, got: %v", err)
 	}
 
-	// Mode B remote out_port is NOT bound on VPS and must not collide with local relay ports
+	// Retired Mode B (udp-passthrough) must be rejected in V4
 	modeB := base()
 	modeB.SignalGroups[1].Legs[0] = LegConfig{
 		Role: "single", NodeID: "vps-1", ChannelID: "srt-pass1", Mode: "udp-passthrough",
 		InPort: 31111, OutPort: 20001, TargetAddr: "203.0.113.10:20001",
 	}
-	if err := ValidateEventSheet(modeB); err != nil {
-		t.Fatalf("Mode B remote out_port should not collide with VPS local port, got: %v", err)
+	if err := ValidateEventSheet(modeB); err == nil {
+		t.Fatalf("expected retired udp-passthrough mode to be rejected")
 	}
 }
 

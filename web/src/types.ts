@@ -1,4 +1,4 @@
-export type ChannelMode = "srt-relay" | "udp-passthrough";
+export type ChannelMode = "srt-relay";
 export type Direction = "venue_to_hub" | "hub_to_venue";
 export type RedundancyType = "single" | "dual_hardware" | "makito_bonding";
 export type GroupSeverity =
@@ -9,6 +9,17 @@ export type GroupSeverity =
   | "DEGRADED_SINGLE"
   | "CRITICAL_OUTAGE";
 
+export interface BondingMemberStatus {
+  token: number;
+  status: string;
+  peer_ip?: string;
+  weight?: number;
+  mbps: number;
+  rtt_ms: number;
+  lost: number;
+  dropped: number;
+}
+
 export interface ChannelSample {
   ts: number;
   node_id: string;
@@ -17,6 +28,7 @@ export interface ChannelSample {
   process_state: string;
   restart_count: number;
   uptime_sec: number;
+  engine_version?: string;
   src_connected: boolean;
   src_mbps: number;
   src_rtt_ms: number;
@@ -46,6 +58,20 @@ export interface ChannelSample {
   dst_max_bw_mbps?: number;
   dst_reconnects?: number;
   dst_peer_ip: string;
+  app_sent_pkts?: number;
+  app_sent_bytes?: number;
+  app_send_errs?: number;
+  app_queue_drops?: number;
+  queue_depth?: number;
+  queue_cap?: number;
+  last_send_error?: string;
+  src_buf_req_bytes?: number;
+  src_buf_eff_bytes?: number;
+  dst_buf_req_bytes?: number;
+  dst_buf_eff_bytes?: number;
+  buf_capped?: boolean;
+  bonding_mode?: string;
+  bonding_members?: BondingMemberStatus[];
   path_medium: string;
   has_native_stats: boolean;
   encrypted: boolean;

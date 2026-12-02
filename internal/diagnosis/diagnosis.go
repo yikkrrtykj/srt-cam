@@ -66,35 +66,7 @@ func DiagnoseChannel(
 		minFlow = 0.10
 	}
 
-	// 2. Mode B (UDP Passthrough)
-	if sample.Mode == model.ModeUDPPassthrough {
-		if sample.SrcMbps < minFlow {
-			if !cctx.ExpectedActive {
-				return model.FaultIdleExpectedOff, "none", "待机"
-			}
-			return model.FaultUpstreamOffline, "upstream",
-				fmt.Sprintf("%s推流端无信号 (0.00 Mb/s) · 中转正常 · 请检查 %s", tag, srcName)
-		}
-		if sample.SrcDropped > 0 {
-			return model.FaultDownstreamDegraded, "downstream",
-				fmt.Sprintf("%s出现未恢复弃包 (%d 包) · %.2f Mb/s · 重传 %d / 请求重发 %d",
-					tag, sample.SrcDropped, sample.SrcMbps, sample.SrcRetrans, sample.DstNAKCount)
-		}
-		if sample.DstNAKCount >= th.HighNAKLost || sample.SrcRetrans >= th.HighRetrans {
-			return model.FaultDownstreamDegraded, "downstream",
-				fmt.Sprintf("%s链路波动 · %.2f Mb/s · 重传 %d / 请求重发 %d",
-					tag, sample.SrcMbps, sample.SrcRetrans, sample.DstNAKCount)
-		}
-		if strings.Contains(sample.PathMedium, "LO") {
-			return model.FaultTunnelLOWarning, "tunnel",
-				fmt.Sprintf("%s经本机隧道转发 · %.2f Mb/s（统计不反映外层隧道抖动）", tag, sample.SrcMbps)
-		}
-		return model.FaultHealthy, "none",
-			fmt.Sprintf("%s正常 · %.2f Mb/s · 重传 %d / 弃包 0",
-				tag, sample.SrcMbps, sample.SrcRetrans)
-	}
-
-	// 3. Mode A (Dual-Caller SRT Relay)
+	// 2. Native SRT Relay (point-to-point)
 	if !sample.HasNativeStats {
 		if !cctx.ExpectedActive {
 			return model.FaultIdleExpectedOff, "none", "待机"
@@ -140,7 +112,9 @@ func DiagnoseChannel(
 	downDegraded := sample.DstRTTMs >= th.HighRTTMs ||
 		sample.DstDropped > 0 ||
 		sample.DstLost >= th.HighLossPerSample ||
-		sample.DstRetrans >= th.HighRetrans
+		sample.DstRetrans >= th.HighRetrans ||
+		sample.AppSendErrs > 0 ||
+		sample.AppQueueDrops > 0
 
 	if upDegraded && !downDegraded {
 		if upBufferExhausted && sample.SrcDropped == 0 && sample.SrcRTTMs < th.HighRTTMs &&
@@ -154,6 +128,11 @@ func DiagnoseChannel(
 				tag, sample.SrcRTTMs, sample.SrcLost, sample.SrcRetrans, sample.SrcDropped)
 	}
 	if downDegraded && !upDegraded {
+		if sample.AppSendErrs > 0 || sample.AppQueueDrops > 0 {
+			return model.FaultDownstreamDegraded, "downstream",
+				fmt.Sprintf("%s拉流段应用层发包异常 · 失败 %d / 队列丢弃 %d / 时延 %.0fms · 推流段正常",
+					tag, sample.AppSendErrs, sample.AppQueueDrops, sample.DstRTTMs)
+		}
 		return model.FaultDownstreamDegraded, "downstream",
 			fmt.Sprintf("%s拉流段波动 · 时延 %.0fms / 丢包 %d / 重传 %d / 弃包 %d · 推流段正常",
 				tag, sample.DstRTTMs, sample.DstLost, sample.DstRetrans, sample.DstDropped)

@@ -55,7 +55,6 @@ export function SignalHealthPanel({ group, legStats, highRttMs, onRestartLeg }: 
         const s = leg.sample;
         const key = `${leg.node_id}/${leg.channel_id}`;
         const tone = legTone(leg);
-        const isPass = leg.mode === "udp-passthrough";
         const srcFlowing = s.src_mbps >= 0.1;
         const dstFlowing = s.dst_mbps >= 0.1;
 
@@ -64,7 +63,7 @@ export function SignalHealthPanel({ group, legStats, highRttMs, onRestartLeg }: 
         const udpDrops = win ? win.udpDrops : leg.host.udp_rcvbuf_errors;
 
         // Haivision 4×RTT buffer margin rule
-        const hasTSBPD = !isPass && s.src_tsbpd_ms > 0;
+        const hasTSBPD = s.src_tsbpd_ms > 0;
         const fourXRTT = s.src_rtt_ms * 4;
         const marginPct = hasTSBPD ? Math.round((fourXRTT / s.src_tsbpd_ms) * 100) : 0;
         const marginLevel: "ok" | "warn" | "crit" | "idle" =
@@ -97,7 +96,7 @@ export function SignalHealthPanel({ group, legStats, highRttMs, onRestartLeg }: 
                   {leg.carrier ? ` · ${leg.carrier}` : ""}
                 </span>
                 <span className="rounded border border-[#262B35] bg-[#191C22] px-1.5 py-0.5 text-[10.5px] text-[#98A1B0]">
-                  {isPass ? "加密透传" : "标准中转"}
+                  SRT 中转
                 </span>
                 {s.encrypted && (
                   <Tooltip>
@@ -144,59 +143,48 @@ export function SignalHealthPanel({ group, legStats, highRttMs, onRestartLeg }: 
                   <div className="tabular mt-0.5 flex flex-wrap gap-x-3 text-[11.5px] text-[#98A1B0]">
                     <span>IP {s.src_peer_ip || "-"}</span>
                     <span>{s.src_mbps.toFixed(2)} Mb/s</span>
-                    {!isPass && <span>RTT {s.src_rtt_ms > 0 ? `${s.src_rtt_ms.toFixed(0)}ms` : "-"}</span>}
+                    <span>RTT {s.src_rtt_ms > 0 ? `${s.src_rtt_ms.toFixed(0)}ms` : "-"}</span>
                   </div>
                 </div>
 
-                {!isPass ? (
-                  <>
-                    <div className="space-y-1">
-                      <div className="flex items-center justify-between text-[11px]">
-                        <span className="text-[#7C8596]">缓冲余量 (4×RTT / 设定)</span>
-                        <span className={cn("tabular", textTone(marginLevel))}>
-                          {hasTSBPD
-                            ? `${fourXRTT.toFixed(0)} / ${s.src_tsbpd_ms.toFixed(0)}ms (${marginPct}%)`
-                            : "-"}
-                        </span>
-                      </div>
-                      <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#1D212A]">
-                        <div
-                          className={cn("h-full transition-all", barColor(marginLevel))}
-                          style={{ width: `${hasTSBPD && srcFlowing ? Math.min(100, marginPct) : 0}%` }}
-                        />
-                      </div>
-                    </div>
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between text-[11px]">
+                    <span className="text-[#7C8596]">缓冲余量 (4×RTT / 设定)</span>
+                    <span className={cn("tabular", textTone(marginLevel))}>
+                      {hasTSBPD
+                        ? `${fourXRTT.toFixed(0)} / ${s.src_tsbpd_ms.toFixed(0)}ms (${marginPct}%)`
+                        : "-"}
+                    </span>
+                  </div>
+                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#1D212A]">
+                    <div
+                      className={cn("h-full transition-all", barColor(marginLevel))}
+                      style={{ width: `${hasTSBPD && srcFlowing ? Math.min(100, marginPct) : 0}%` }}
+                    />
+                  </div>
+                </div>
 
-                    <div className="grid grid-cols-3 gap-1.5 pt-0.5">
-                      <div className="rounded border border-[#1E222B] bg-[#13161B] px-2 py-1.5">
-                        <div className="text-[10px] text-[#757E8F]">网络丢包</div>
-                        <div className="tabular text-[12.5px] font-medium text-[#E6E9EF]">{s.src_lost}</div>
-                      </div>
-                      <div className="rounded border border-[#1E222B] bg-[#13161B] px-2 py-1.5">
-                        <div className="text-[10px] text-[#757E8F]">重传救回</div>
-                        <div className="tabular text-[12.5px] font-medium text-[#FBBF24]">{s.src_retrans}</div>
-                      </div>
-                      <div className="rounded border border-[#1E222B] bg-[#13161B] px-2 py-1.5">
-                        <div className="text-[10px] text-[#757E8F]">未恢复弃包</div>
-                        <div
-                          className={cn(
-                            "tabular text-[12.5px] font-medium",
-                            s.src_dropped > 0 ? "text-[#F87171]" : srcFlowing ? "text-[#4ADE80]" : "text-[#98A1B0]"
-                          )}
-                        >
-                          {s.src_dropped}
-                        </div>
-                      </div>
-                    </div>
-                  </>
-                ) : (
-                  <div className="mt-auto rounded border border-[#1E222B] bg-[#13161B] p-2.5 text-[11.5px] text-[#98A1B0]">
-                    <div>端到端加密直通透传 · 由编解码器直接协商缓冲</div>
-                    <div className="tabular mt-1 text-[#C5CCD8]">
-                      监听 :{leg.in_port} → {leg.target_addr || s.dst_peer_ip || "-"}
+                <div className="grid grid-cols-3 gap-1.5 pt-0.5">
+                  <div className="rounded border border-[#1E222B] bg-[#13161B] px-2 py-1.5">
+                    <div className="text-[10px] text-[#757E8F]">网络丢包</div>
+                    <div className="tabular text-[12.5px] font-medium text-[#E6E9EF]">{s.src_lost}</div>
+                  </div>
+                  <div className="rounded border border-[#1E222B] bg-[#13161B] px-2 py-1.5">
+                    <div className="text-[10px] text-[#757E8F]">重传救回</div>
+                    <div className="tabular text-[12.5px] font-medium text-[#FBBF24]">{s.src_retrans}</div>
+                  </div>
+                  <div className="rounded border border-[#1E222B] bg-[#13161B] px-2 py-1.5">
+                    <div className="text-[10px] text-[#757E8F]">未恢复弃包</div>
+                    <div
+                      className={cn(
+                        "tabular text-[12.5px] font-medium",
+                        s.src_dropped > 0 ? "text-[#F87171]" : srcFlowing ? "text-[#4ADE80]" : "text-[#98A1B0]"
+                      )}
+                    >
+                      {s.src_dropped}
                     </div>
                   </div>
-                )}
+                </div>
               </div>
 
               <div className="hidden lg:flex items-center justify-center text-[#454D5C]">
@@ -212,7 +200,7 @@ export function SignalHealthPanel({ group, legStats, highRttMs, onRestartLeg }: 
                 <div className="tabular text-[13px] font-medium text-[#F1F3F6]">
                   {leg.channel_id}{" "}
                   <span className="text-[11px] font-normal text-[#757E8F]">
-                    (:{leg.in_port}{!isPass ? `→:${leg.out_port}` : ""})
+                    (:{leg.in_port}→:{leg.out_port})
                   </span>
                 </div>
                 <div className="grid grid-cols-2 gap-1.5 mt-auto">
@@ -256,74 +244,48 @@ export function SignalHealthPanel({ group, legStats, highRttMs, onRestartLeg }: 
                     {leg.dst_device || "收端解码器"}
                   </div>
                   <div className="tabular mt-0.5 flex flex-wrap gap-x-3 text-[11.5px] text-[#98A1B0]">
-                    <span>IP {s.dst_peer_ip || leg.target_addr || "-"}</span>
+                    <span>IP {s.dst_peer_ip || "-"}</span>
                     <span>{s.dst_mbps.toFixed(2)} Mb/s</span>
-                    {!isPass && <span>RTT {s.dst_rtt_ms > 0 ? `${s.dst_rtt_ms.toFixed(0)}ms` : "-"}</span>}
+                    <span>RTT {s.dst_rtt_ms > 0 ? `${s.dst_rtt_ms.toFixed(0)}ms` : "-"}</span>
                   </div>
                 </div>
 
-                {!isPass ? (
-                  <>
-                    <div className="space-y-1">
-                      <div className="flex items-center justify-between text-[11px]">
-                        <span className="text-[#7C8596]">拉流时延 (告警阈值 {rttThreshold}ms)</span>
-                        <span className={cn("tabular", textTone(dstRttLevel))}>
-                          {s.dst_rtt_ms > 0 ? `${s.dst_rtt_ms.toFixed(0)} ms` : "-"}
-                        </span>
-                      </div>
-                      <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#1D212A]">
-                        <div
-                          className={cn("h-full transition-all", barColor(dstRttLevel))}
-                          style={{ width: `${dstFlowing && s.dst_rtt_ms > 0 ? dstRttPct : 0}%` }}
-                        />
-                      </div>
-                    </div>
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between text-[11px]">
+                    <span className="text-[#7C8596]">拉流时延 (告警阈值 {rttThreshold}ms)</span>
+                    <span className={cn("tabular", textTone(dstRttLevel))}>
+                      {s.dst_rtt_ms > 0 ? `${s.dst_rtt_ms.toFixed(0)} ms` : "-"}
+                    </span>
+                  </div>
+                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#1D212A]">
+                    <div
+                      className={cn("h-full transition-all", barColor(dstRttLevel))}
+                      style={{ width: `${dstFlowing && s.dst_rtt_ms > 0 ? dstRttPct : 0}%` }}
+                    />
+                  </div>
+                </div>
 
-                    <div className="grid grid-cols-3 gap-1.5 pt-0.5">
-                      <div className="rounded border border-[#1E222B] bg-[#13161B] px-2 py-1.5">
-                        <div className="text-[10px] text-[#757E8F]">网络丢包</div>
-                        <div className="tabular text-[12.5px] font-medium text-[#E6E9EF]">{s.dst_lost}</div>
-                      </div>
-                      <div className="rounded border border-[#1E222B] bg-[#13161B] px-2 py-1.5">
-                        <div className="text-[10px] text-[#757E8F]">重传救回</div>
-                        <div className="tabular text-[12.5px] font-medium text-[#FBBF24]">{s.dst_retrans}</div>
-                      </div>
-                      <div className="rounded border border-[#1E222B] bg-[#13161B] px-2 py-1.5">
-                        <div className="text-[10px] text-[#757E8F]">未恢复弃包</div>
-                        <div
-                          className={cn(
-                            "tabular text-[12.5px] font-medium",
-                            s.dst_dropped > 0 ? "text-[#F87171]" : dstFlowing ? "text-[#4ADE80]" : "text-[#98A1B0]"
-                          )}
-                        >
-                          {s.dst_dropped}
-                        </div>
-                      </div>
-                    </div>
-                  </>
-                ) : (
-                  <div className="grid grid-cols-3 gap-1.5 mt-auto">
-                    <div className="rounded border border-[#1E222B] bg-[#13161B] px-2 py-1.5">
-                      <div className="text-[10px] text-[#757E8F]">请求重发</div>
-                      <div className="tabular text-[12.5px] font-medium text-[#E6E9EF]">{s.dst_nak_count}</div>
-                    </div>
-                    <div className="rounded border border-[#1E222B] bg-[#13161B] px-2 py-1.5">
-                      <div className="text-[10px] text-[#757E8F]">重传救回</div>
-                      <div className="tabular text-[12.5px] font-medium text-[#FBBF24]">{s.src_retrans}</div>
-                    </div>
-                    <div className="rounded border border-[#1E222B] bg-[#13161B] px-2 py-1.5">
-                      <div className="text-[10px] text-[#757E8F]">未恢复弃包</div>
-                      <div
-                        className={cn(
-                          "tabular text-[12.5px] font-medium",
-                          s.src_dropped > 0 ? "text-[#F87171]" : srcFlowing ? "text-[#4ADE80]" : "text-[#98A1B0]"
-                        )}
-                      >
-                        {s.src_dropped}
-                      </div>
+                <div className="grid grid-cols-3 gap-1.5 pt-0.5">
+                  <div className="rounded border border-[#1E222B] bg-[#13161B] px-2 py-1.5">
+                    <div className="text-[10px] text-[#757E8F]">网络丢包</div>
+                    <div className="tabular text-[12.5px] font-medium text-[#E6E9EF]">{s.dst_lost}</div>
+                  </div>
+                  <div className="rounded border border-[#1E222B] bg-[#13161B] px-2 py-1.5">
+                    <div className="text-[10px] text-[#757E8F]">重传救回</div>
+                    <div className="tabular text-[12.5px] font-medium text-[#FBBF24]">{s.dst_retrans}</div>
+                  </div>
+                  <div className="rounded border border-[#1E222B] bg-[#13161B] px-2 py-1.5">
+                    <div className="text-[10px] text-[#757E8F]">未恢复弃包</div>
+                    <div
+                      className={cn(
+                        "tabular text-[12.5px] font-medium",
+                        s.dst_dropped > 0 ? "text-[#F87171]" : dstFlowing ? "text-[#4ADE80]" : "text-[#98A1B0]"
+                      )}
+                    >
+                      {s.dst_dropped}
                     </div>
                   </div>
-                )}
+                </div>
               </div>
             </div>
           </div>

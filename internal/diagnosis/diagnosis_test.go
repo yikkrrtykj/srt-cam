@@ -127,37 +127,29 @@ func TestDiagnoseChannelAllScenarios(t *testing.T) {
 			wantCode: model.FaultNoNativeStats, wantLayer: "none",
 		},
 		{
-			name: "Mode B passthrough healthy",
+			name: "V4 egress application queue drops trigger downstream degraded",
 			sample: model.ChannelSample{
-				NodeID: "vps-1", ChannelID: "srt-pass1", Mode: model.ModeUDPPassthrough,
+				NodeID: "vps-1", ChannelID: "srt-cam5", Mode: model.ModeSRTRelay,
 				ProcessState: "running", HasNativeStats: true, PathMedium: "WAN",
-				SrcMbps: 15.0, SrcRetrans: 2, DstNAKCount: 1,
-			},
-			host: healthyHost, cctx: cctx,
-			wantCode: model.FaultHealthy, wantLayer: "none",
-		},
-		{
-			name: "Mode B passthrough NAK spike",
-			sample: model.ChannelSample{
-				NodeID: "vps-1", ChannelID: "srt-pass1", Mode: model.ModeUDPPassthrough,
-				ProcessState: "running", HasNativeStats: true, PathMedium: "WAN",
-				SrcMbps: 15.0, SrcRetrans: 45, DstNAKCount: 30,
+				SrcConnected: true, SrcMbps: 12.0, SrcRTTMs: 40, SrcTSBPDMs: 250,
+				DstConnected: true, DstMbps: 11.8, DstRTTMs: 45, AppQueueDrops: 5,
 			},
 			host: healthyHost, cctx: cctx,
 			wantCode: model.FaultDownstreamDegraded, wantLayer: "downstream",
 		},
 		{
-			name: "Mode B passthrough DropReq unrecovered drop",
+			name: "V4 egress application send errors trigger downstream degraded",
 			sample: model.ChannelSample{
-				NodeID: "vps-1", ChannelID: "srt-pass1", Mode: model.ModeUDPPassthrough,
+				NodeID: "vps-1", ChannelID: "srt-cam5", Mode: model.ModeSRTRelay,
 				ProcessState: "running", HasNativeStats: true, PathMedium: "WAN",
-				SrcMbps: 15.0, SrcRetrans: 5, DstNAKCount: 4, SrcDropped: 2,
+				SrcConnected: true, SrcMbps: 12.0, SrcRTTMs: 40, SrcTSBPDMs: 250,
+				DstConnected: true, DstMbps: 11.8, DstRTTMs: 45, AppSendErrs: 2,
 			},
 			host: healthyHost, cctx: cctx,
 			wantCode: model.FaultDownstreamDegraded, wantLayer: "downstream",
 		},
 		{
-			name: "Mode A TSBPD buffer margin exhausted (4xRTT > TSBPD)",
+			name: "TSBPD buffer margin exhausted (4xRTT > TSBPD)",
 			sample: model.ChannelSample{
 				NodeID: "vps-1", ChannelID: "srt-cam5", Mode: model.ModeSRTRelay,
 				ProcessState: "running", HasNativeStats: true, PathMedium: "WAN",
@@ -194,11 +186,11 @@ func TestEvaluateSignalGroupRedundancy(t *testing.T) {
 	// Primary offline, backup healthy -> DEGRADED_PROTECTED
 	sev, summary, protector := EvaluateSignalGroup(grp, []model.LegLiveView{
 		{
-			Role: "primary", NodeID: "vps-1", ChannelID: "srt-pass1", Carrier: "电信", NodeOnline: true,
+			Role: "primary", NodeID: "vps-1", ChannelID: "srt-cam1", Carrier: "电信", NodeOnline: true,
 			Sample: model.ChannelSample{FaultCode: model.FaultUpstreamOffline, FaultSummary: "电信上行中断"},
 		},
 		{
-			Role: "backup", NodeID: "vps-3", ChannelID: "srt-pass1", Carrier: "联通", NodeOnline: true,
+			Role: "backup", NodeID: "vps-3", ChannelID: "srt-cam1", Carrier: "联通", NodeOnline: true,
 			Sample: model.ChannelSample{FaultCode: model.FaultHealthy, FaultSummary: "联通正常"},
 		},
 	})
@@ -212,11 +204,11 @@ func TestEvaluateSignalGroupRedundancy(t *testing.T) {
 	// Both legs offline -> CRITICAL_OUTAGE
 	sev2, _, _ := EvaluateSignalGroup(grp, []model.LegLiveView{
 		{
-			Role: "primary", NodeID: "vps-1", ChannelID: "srt-pass1", Carrier: "电信", NodeOnline: false,
+			Role: "primary", NodeID: "vps-1", ChannelID: "srt-cam1", Carrier: "电信", NodeOnline: false,
 			Sample: model.ChannelSample{FaultCode: model.FaultNodeUnreachable, FaultSummary: "VPS-1 失联"},
 		},
 		{
-			Role: "backup", NodeID: "vps-3", ChannelID: "srt-pass1", Carrier: "联通", NodeOnline: true,
+			Role: "backup", NodeID: "vps-3", ChannelID: "srt-cam1", Carrier: "联通", NodeOnline: true,
 			Sample: model.ChannelSample{FaultCode: model.FaultUpstreamOffline, FaultSummary: "联通中断"},
 		},
 	})

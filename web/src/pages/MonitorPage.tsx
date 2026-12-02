@@ -338,10 +338,9 @@ export function MonitorPage({
   const activeFps = formatVideoFps(activeLeg);
   const activeAudio = formatAudioSummary(activeLeg);
   const activeLoss = channelLossSummary(activeLeg);
-  const isPass = activeLeg?.mode === "udp-passthrough";
   const hostAddr = activeLeg ? resolveNodeHost(overview.nodes, activeLeg.node_id) : "";
   const pushUrl = activeLeg ? `srt://${hostAddr}:${activeLeg.in_port}` : "";
-  const pullUrl = activeLeg && !isPass ? `srt://${hostAddr}:${activeLeg.out_port}` : "";
+  const pullUrl = activeLeg ? `srt://${hostAddr}:${activeLeg.out_port}` : "";
 
   const isTvWall = wallFullscreen && viewMode === "multiviewer";
   const wallGrid = computeWallGrid(filtered.length);
@@ -567,9 +566,7 @@ export function MonitorPage({
                             <>
                               {s.src_mbps.toFixed(1)} Mb/s
                               {fps.text !== "-" && fps.text !== "探测中" ? ` · ${fps.text}` : ""}
-                              {leg.mode !== "udp-passthrough" && s.src_rtt_ms > 0
-                                ? ` · ${s.src_rtt_ms.toFixed(0)}ms`
-                                : ""}
+                              {s.src_rtt_ms > 0 ? ` · ${s.src_rtt_ms.toFixed(0)}ms` : ""}
                             </>
                           ) : (
                             <span>{st.label}</span>
@@ -710,11 +707,11 @@ export function MonitorPage({
                         <KpiCell
                           label="往返时延"
                           value={
-                            !isPass && activeLeg.sample.src_rtt_ms > 0
+                            activeLeg.sample.src_rtt_ms > 0
                               ? activeLeg.sample.src_rtt_ms.toFixed(0)
                               : "-"
                           }
-                          unit={!isPass && activeLeg.sample.src_rtt_ms > 0 ? "ms" : ""}
+                          unit={activeLeg.sample.src_rtt_ms > 0 ? "ms" : ""}
                         />
                       </div>
 
@@ -884,7 +881,7 @@ export function MonitorPage({
                   const audio = formatAudioSummary(leg);
                   const loss = channelLossSummary(leg);
                   const rttText =
-                    flowing && leg && leg.mode !== "udp-passthrough" && s && s.src_rtt_ms > 0
+                    flowing && s && s.src_rtt_ms > 0
                       ? `${s.src_rtt_ms.toFixed(0)} ms`
                       : "-";
                   const borderTone =

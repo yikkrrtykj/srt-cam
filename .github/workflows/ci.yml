@@ -3,21 +3,14 @@ on:
   push:
   pull_request:
 jobs:
-  offline-tests:
+  scripts:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Shell syntax
+      - name: Shell syntax & dry-run check
         run: |
-          bash -n install.sh
-          bash -n scripts/init-v2-node.sh
-      - name: Python syntax and unit tests
-        run: |
-          python3 -m py_compile srt-status
-          python3 -m unittest discover -s tests -v
-      - name: Expected compose layout
-        run: |
-          python3 tests/check_compose.py
+          bash -n scripts/init-node.sh
+          bash scripts/init-node.sh --tune-only --dry-run
 
   go-and-web:
     runs-on: ubuntu-latest
@@ -36,9 +29,9 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-      - name: Go unit tests and zero-CGO single-binary build
+      - name: Go vet, race tests, and binary build
         run: |
-          go test -v ./...
+          go vet ./...
+          go test -race -count=1 ./...
           CGO_ENABLED=0 go build -o /tmp/srt-camd ./cmd/srt-camd
-          CGO_ENABLED=0 go build -o /tmp/srt-passd ./cmd/srt-passd
           CGO_ENABLED=0 go build -o /tmp/srt-relayd ./cmd/srt-relayd

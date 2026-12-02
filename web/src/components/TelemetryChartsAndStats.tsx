@@ -99,17 +99,13 @@ function legRetransMbps(mbps: number, pkts: number, retrans: number, dtSec: numb
   return (retrans * 1360 * 8) / (Math.max(dtSec, 2) * 1e6);
 }
 
-function calcRetransMbps(s: ChannelSample, isPass: boolean, dtSec: number): number {
+function calcRetransMbps(s: ChannelSample, dtSec: number): number {
   const srcVal = legRetransMbps(s.src_mbps, s.src_packets ?? 0, s.src_retrans, dtSec);
-  if (isPass) return Number(srcVal.toFixed(3));
   const dstVal = legRetransMbps(s.dst_mbps, s.dst_packets ?? 0, s.dst_retrans, dtSec);
   return Number((srcVal + dstVal).toFixed(3));
 }
 
-function calcRateAndFpsAxes(
-  samples: ChannelSample[],
-  isPass: boolean
-): {
+function calcRateAndFpsAxes(samples: ChannelSample[]): {
   rateMax: number;
   rateInterval: number;
   fpsMin: number;
@@ -122,7 +118,7 @@ function calcRateAndFpsAxes(
     const s = samples[i];
     if (s.src_mbps > maxRate) maxRate = s.src_mbps;
     const dt = i > 0 ? Math.max(s.ts - samples[i - 1].ts, 2) : 2;
-    const r = calcRetransMbps(s, isPass, dt);
+    const r = calcRetransMbps(s, dt);
     if (r > maxRate) maxRate = r;
     const f = s.video_fps ?? 0;
     if (f > maxFps) maxFps = f;
@@ -200,7 +196,6 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
 
   const safeIdx = legIdx < group.legs.length ? legIdx : 0;
   const activeLeg = group.legs[safeIdx];
-  const isPass = activeLeg?.mode === "udp-passthrough";
 
   // Initial history load + light 60s SQLite reconciliation; live 2s ticks come from SSE below.
   useEffect(() => {
@@ -362,80 +357,58 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
     // Chart 1: Delay & Buffer (ms)
     const leftSeries: echarts.SeriesOption[] = [];
     let leftHasPositive = false;
-    if (!isPass) {
-      if (showLatency) {
-        leftSeries.push({
-          name: "设定缓冲 (ms)",
-          type: "line",
-          showSymbol: false,
-          itemStyle: { color: COLOR_AMBER },
-          lineStyle: { width: 1.5, color: COLOR_AMBER },
-          data: toSeries(samples, gapThresholdSec, (s) => {
-            if (s.src_tsbpd_ms > 0) leftHasPositive = true;
-            return Number(s.src_tsbpd_ms.toFixed(0));
-          }),
-        });
-      }
-      if (showRecvBuf) {
-        leftSeries.push({
-          name: "接收缓冲 (ms)",
-          type: "line",
-          showSymbol: false,
-          itemStyle: { color: COLOR_TEAL },
-          lineStyle: { width: 1.5, color: COLOR_TEAL },
-          data: toSeries(samples, gapThresholdSec, (s) => {
-            const v = s.src_buf_ms ?? 0;
-            if (v > 0) leftHasPositive = true;
-            return Number(v.toFixed(1));
-          }),
-        });
-      }
-      if (showRtt) {
-        leftSeries.push({
-          name: "入站 RTT (ms)",
-          type: "line",
-          showSymbol: false,
-          itemStyle: { color: COLOR_WHITE },
-          lineStyle: { width: 1.7, color: COLOR_WHITE },
-          data: toSeries(samples, gapThresholdSec, (s) => {
-            if (s.src_rtt_ms > 0) leftHasPositive = true;
-            return Number(s.src_rtt_ms.toFixed(1));
-          }),
-        });
-      }
-      if (showDstRtt) {
-        leftSeries.push({
-          name: "出站 RTT (ms)",
-          type: "line",
-          showSymbol: false,
-          itemStyle: { color: COLOR_CYAN },
-          lineStyle: { width: 1.3, type: "dashed", color: COLOR_CYAN },
-          data: toSeries(samples, gapThresholdSec, (s) => {
-            if (s.dst_rtt_ms > 0) leftHasPositive = true;
-            return Number(s.dst_rtt_ms.toFixed(1));
-          }),
-        });
-      }
-    } else {
-      if (showRtt) {
-        leftSeries.push({
-          name: "解码端请求重发 (包)",
-          type: "line",
-          showSymbol: false,
-          itemStyle: { color: COLOR_AMBER },
-          lineStyle: { width: 1.6, color: COLOR_AMBER },
-          data: toSeries(samples, gapThresholdSec, (s) => s.dst_nak_count),
-        });
-      }
-      if (showLatency) {
-        leftSeries.push({
-          name: "未恢复弃包 (包)",
-          type: "bar",
-          barMaxWidth: 5,
-          itemStyle: { color: COLOR_CRIMSON },
-          data: toSeries(samples, gapThresholdSec, (s) => s.src_dropped),
-        });
-      }
+    if (showLatency) {
+      leftSeries.push({
+        name: "设定缓冲 (ms)",
+        type: "line",
+        showSymbol: false,
+        itemStyle: { color: COLOR_AMBER },
+        lineStyle: { width: 1.5, color: COLOR_AMBER },
+        data: toSeries(samples, gapThresholdSec, (s) => {
+          if (s.src_tsbpd_ms > 0) leftHasPositive = true;
+          return Number(s.src_tsbpd_ms.toFixed(0));
+        }),
+      });
+    }
+    if (showRecvBuf) {
+      leftSeries.push({
+        name: "接收缓冲 (ms)",
+        type: "line",
+        showSymbol: false,
+        itemStyle: { color: COLOR_TEAL },
+        lineStyle: { width: 1.5, color: COLOR_TEAL },
+        data: toSeries(samples, gapThresholdSec, (s) => {
+          const v = s.src_buf_ms ?? 0;
+          if (v > 0) leftHasPositive = true;
+          return Number(v.toFixed(1));
+        }),
+      });
+    }
+    if (showRtt) {
+      leftSeries.push({
+        name: "入站 RTT (ms)",
+        type: "line",
+        showSymbol: false,
+        itemStyle: { color: COLOR_WHITE },
+        lineStyle: { width: 1.7, color: COLOR_WHITE },
+        data: toSeries(samples, gapThresholdSec, (s) => {
+          if (s.src_rtt_ms > 0) leftHasPositive = true;
+          return Number(s.src_rtt_ms.toFixed(1));
+        }),
+      });
+    }
+    if (showDstRtt) {
+      leftSeries.push({
+        name: "出站 RTT (ms)",
+        type: "line",
+        showSymbol: false,
+        itemStyle: { color: COLOR_CYAN },
+        lineStyle: { width: 1.3, type: "dashed", color: COLOR_CYAN },
+        data: toSeries(samples, gapThresholdSec, (s) => {
+          if (s.dst_rtt_ms > 0) leftHasPositive = true;
+          return Number(s.dst_rtt_ms.toFixed(1));
+        }),
+      });
     }
 
     cLeft.setOption(
@@ -446,16 +419,12 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
         xAxis,
         yAxis: {
           type: "value",
-          name: isPass ? "包" : "ms",
+          name: "ms",
           nameGap: 6,
           nameTextStyle: { color: labelColor, fontSize: 10 },
           min: 0,
           minInterval: 1,
-          ...(isPass
-            ? { max: (v: { max: number }) => Math.max(v.max, 10) }
-            : !leftHasPositive
-            ? { max: 100 }
-            : {}),
+          ...(!leftHasPositive ? { max: 100 } : {}),
           splitLine: { lineStyle: { color: splitColor } },
           axisLabel: { color: labelColor, fontSize: 10 },
         },
@@ -477,7 +446,7 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
         data: toSeries(samples, gapThresholdSec, (s) => Number(s.src_mbps.toFixed(2))),
       });
     }
-    if (!isPass && showFps) {
+    if (showFps) {
       rightSeries.push({
         name: "实时帧率 (fps)",
         type: "line",
@@ -495,85 +464,58 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
         showSymbol: false,
         itemStyle: { color: COLOR_AMBER },
         lineStyle: { width: 1.5, color: COLOR_AMBER },
-        data: toSeries(samples, gapThresholdSec, (s, dt) => calcRetransMbps(s, isPass, dt)),
+        data: toSeries(samples, gapThresholdSec, (s, dt) => calcRetransMbps(s, dt)),
       });
     }
     if (showDropped) {
       rightSeries.push({
         name: "未恢复弃包 (包)",
         type: "bar",
-        yAxisIndex: isPass ? 1 : 2,
+        yAxisIndex: 2,
         barMaxWidth: 5,
         itemStyle: { color: "rgba(239, 68, 68, 0.85)" },
-        data: toSeries(samples, gapThresholdSec, (s) =>
-          isPass ? s.src_dropped : s.src_dropped + s.dst_dropped
-        ),
+        data: toSeries(samples, gapThresholdSec, (s) => s.src_dropped + s.dst_dropped),
       });
     }
 
-    const axes = calcRateAndFpsAxes(samples, isPass);
-    const rightYAxis: echarts.YAXisComponentOption[] = isPass
-      ? [
-          {
-            type: "value",
-            name: "Mb/s",
-            nameGap: 6,
-            nameTextStyle: { color: COLOR_TEAL, fontSize: 10 },
-            min: 0,
-            max: axes.rateMax,
-            interval: axes.rateInterval,
-            splitLine: { lineStyle: { color: splitColor } },
-            axisLabel: { color: COLOR_TEAL, fontSize: 10 },
-          },
-          {
-            type: "value",
-            name: "包",
-            nameGap: 6,
-            nameTextStyle: { color: labelColor, fontSize: 10 },
-            min: 0,
-            max: (v: { max: number }) => Math.max(v.max, 10),
-            minInterval: 1,
-            splitLine: { show: false },
-            axisLabel: { color: labelColor, fontSize: 10 },
-          },
-        ]
-      : [
-          {
-            type: "value",
-            name: "Mb/s",
-            nameGap: 6,
-            nameTextStyle: { color: COLOR_TEAL, fontSize: 10 },
-            min: 0,
-            max: axes.rateMax,
-            interval: axes.rateInterval,
-            splitLine: { lineStyle: { color: splitColor } },
-            axisLabel: { color: COLOR_TEAL, fontSize: 10 },
-          },
-          {
-            type: "value",
-            name: "fps",
-            nameGap: 6,
-            nameTextStyle: { color: COLOR_WHITE, fontSize: 10 },
-            min: axes.fpsMin,
-            max: axes.fpsMax,
-            interval: axes.fpsInterval,
-            splitLine: { show: false },
-            axisLabel: { color: COLOR_WHITE, fontSize: 10 },
-          },
-          {
-            type: "value",
-            show: false,
-            min: 0,
-            max: (v: { max: number }) => Math.max(v.max, 10),
-            minInterval: 1,
-          },
-        ];
+    const axes = calcRateAndFpsAxes(samples);
+    const rightYAxis: echarts.YAXisComponentOption[] = [
+      {
+        type: "value",
+        name: "Mb/s",
+        nameGap: 6,
+        nameTextStyle: { color: COLOR_TEAL, fontSize: 10 },
+        min: 0,
+        max: axes.rateMax,
+        interval: axes.rateInterval,
+        splitLine: { lineStyle: { color: splitColor } },
+        axisLabel: { color: COLOR_TEAL, fontSize: 10 },
+      },
+      {
+        type: "value",
+        name: "fps",
+        nameGap: 6,
+        nameTextStyle: { color: COLOR_WHITE, fontSize: 10 },
+        min: axes.fpsMin,
+        max: axes.fpsMax,
+        interval: axes.fpsInterval,
+        splitLine: { show: false },
+        axisLabel: { color: COLOR_WHITE, fontSize: 10 },
+      },
+      {
+        type: "value",
+        show: false,
+        min: 0,
+        max: (v: { max: number }) => Math.max(v.max, 10),
+        minInterval: 1,
+      },
+    ];
 
     cRight.setOption(
       {
         animation: false,
         tooltip: tooltipStyle,
-        grid: { left: 40, right: isPass ? 46 : 40, top: 22, bottom: 20 },
+        grid: { left: 40, right: 40, top: 22, bottom: 20 },
         xAxis,
         yAxis: rightYAxis,
         series: rightSeries,
@@ -594,7 +536,6 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
     timeline,
     activeLegHistory,
     windowSec,
-    isPass,
     layout,
     showRtt,
     showDstRtt,
@@ -640,7 +581,6 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
   const winDstLost = hasHist ? histSamples.reduce((acc, x) => acc + x.dst_lost, 0) : s.dst_lost;
   const winDstRetrans = hasHist ? histSamples.reduce((acc, x) => acc + x.dst_retrans, 0) : s.dst_retrans;
   const winDstDropped = hasHist ? histSamples.reduce((acc, x) => acc + x.dst_dropped, 0) : s.dst_dropped;
-  const winDstNak = hasHist ? histSamples.reduce((acc, x) => acc + x.dst_nak_count, 0) : s.dst_nak_count;
   const winDstReconnects = hasHist
     ? histSamples.reduce((acc, x) => acc + (x.dst_reconnects ?? 0), 0)
     : s.dst_reconnects ?? 0;
@@ -651,7 +591,7 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
   const srcFlowing = activeLeg.node_online && s.src_mbps >= 0.1;
   const dstFlowing = activeLeg.node_online && s.dst_mbps >= 0.1;
 
-  const hasTSBPD = !isPass && s.src_tsbpd_ms > 0;
+  const hasTSBPD = s.src_tsbpd_ms > 0;
   const marginPct = hasTSBPD ? Math.round(((s.src_rtt_ms * 4) / s.src_tsbpd_ms) * 100) : 0;
   const marginCls =
     marginPct > 100 ? "text-[#F87171]" : marginPct >= 75 ? "text-[#FBBF24]" : "text-[#4ADE80]";
@@ -665,7 +605,7 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
 
   const hostAddr = resolveNodeHost(nodes, activeLeg.node_id);
   const pushUrl = `srt://${hostAddr}:${activeLeg.in_port}`;
-  const pullUrl = !isPass ? `srt://${hostAddr}:${activeLeg.out_port}` : "";
+  const pullUrl = `srt://${hostAddr}:${activeLeg.out_port}`;
 
   async function copyUrl(key: string, label: string, text: string) {
     const ok = await copyToClipboard(text);
@@ -729,22 +669,11 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
         <div className="space-y-3">
           <div className="rounded-md border border-[#1E222B] bg-[#0D0F12] p-2.5">
             <div className="flex flex-wrap items-center justify-between gap-1 mb-1">
-              <span className="text-[11.5px] font-medium text-[#C8CFD9]">
-                {isPass ? "SRT 控制与丢包 · 包" : "时延与缓冲 · ms"}
-              </span>
+              <span className="text-[11.5px] font-medium text-[#C8CFD9]">时延与缓冲 · ms</span>
               <div className="flex flex-wrap items-center gap-1">
-                {!isPass ? (
-                  <>
-                    {legendBtn(showRtt, COLOR_WHITE, "RTT", () => setShowRtt((v) => !v))}
-                    {legendBtn(showRecvBuf, COLOR_TEAL, "缓冲", () => setShowRecvBuf((v) => !v))}
-                    {legendBtn(showLatency, COLOR_AMBER, "上限", () => setShowLatency((v) => !v))}
-                  </>
-                ) : (
-                  <>
-                    {legendBtn(showRtt, COLOR_AMBER, "NAK", () => setShowRtt((v) => !v))}
-                    {legendBtn(showLatency, COLOR_CRIMSON, "弃包", () => setShowLatency((v) => !v))}
-                  </>
-                )}
+                {legendBtn(showRtt, COLOR_WHITE, "RTT", () => setShowRtt((v) => !v))}
+                {legendBtn(showRecvBuf, COLOR_TEAL, "缓冲", () => setShowRecvBuf((v) => !v))}
+                {legendBtn(showLatency, COLOR_AMBER, "上限", () => setShowLatency((v) => !v))}
               </div>
             </div>
             <div ref={leftChartRef} className="w-full h-[142px]" />
@@ -752,12 +681,10 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
 
           <div className="rounded-md border border-[#1E222B] bg-[#0D0F12] p-2.5">
             <div className="flex flex-wrap items-center justify-between gap-1 mb-1">
-              <span className="text-[11.5px] font-medium text-[#C8CFD9]">
-                {isPass ? "码率与重传 · Mb/s" : "码率、帧率与丢包"}
-              </span>
+              <span className="text-[11.5px] font-medium text-[#C8CFD9]">码率、帧率与丢包</span>
               <div className="flex flex-wrap items-center gap-1">
                 {legendBtn(showRate, COLOR_TEAL, "码率", () => setShowRate((v) => !v))}
-                {!isPass && legendBtn(showFps, COLOR_WHITE, "帧率", () => setShowFps((v) => !v))}
+                {legendBtn(showFps, COLOR_WHITE, "帧率", () => setShowFps((v) => !v))}
                 {legendBtn(showRetrans, COLOR_AMBER, "重传", () => setShowRetrans((v) => !v))}
                 {legendBtn(showDropped, COLOR_CRIMSON, "弃包", () => setShowDropped((v) => !v))}
               </div>
@@ -782,7 +709,7 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
               <div>
                 <div className="text-[#6F7889]">RTT</div>
                 <div className="tabular text-[12px] font-medium text-[#F1F3F6]">
-                  {!isPass && s.src_rtt_ms > 0 ? `${s.src_rtt_ms.toFixed(0)} ms` : "-"}
+                  {s.src_rtt_ms > 0 ? `${s.src_rtt_ms.toFixed(0)} ms` : "-"}
                 </div>
               </div>
               <div>
@@ -823,33 +750,31 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
               <div>
                 <div className="text-[#6F7889]">RTT</div>
                 <div className="tabular text-[12px] font-medium text-[#F1F3F6]">
-                  {!isPass && s.dst_rtt_ms > 0 ? `${s.dst_rtt_ms.toFixed(0)} ms` : "-"}
+                  {s.dst_rtt_ms > 0 ? `${s.dst_rtt_ms.toFixed(0)} ms` : "-"}
                 </div>
               </div>
               <div>
                 <div className="text-[#6F7889]">丢包 / 弃包</div>
                 <div className="tabular text-[12px] font-medium text-[#F1F3F6]">
-                  {isPass ? winDstNak : winDstLost} /{" "}
-                  <span className={(isPass ? winSrcDropped : winDstDropped) > 0 ? "text-[#F87171]" : "text-[#4ADE80]"}>
-                    {isPass ? winSrcDropped : winDstDropped}
+                  {winDstLost} /{" "}
+                  <span className={winDstDropped > 0 ? "text-[#F87171]" : "text-[#4ADE80]"}>
+                    {winDstDropped}
                   </span>
                 </div>
               </div>
             </div>
-            {!isPass && pullUrl && (
-              <div className="flex items-center justify-between gap-2 rounded-md border border-[#1E222B] bg-[#0D0F12] px-2.5 py-1.5">
-                <span className="text-[11px] text-[#757E8F] shrink-0">拉流</span>
-                <code className="tabular text-[11.5px] text-[#D7DCE4] truncate flex-1">{pullUrl}</code>
-                <button
-                  type="button"
-                  onClick={() => void copyUrl("pull", "拉流地址", pullUrl)}
-                  className="inline-flex items-center gap-1 rounded border border-[#2A2F3A] bg-[#171A21] px-2 py-0.5 text-[10.5px] text-[#C8CFD9] hover:text-white hover:border-[#3A4150] cursor-pointer shrink-0"
-                >
-                  {copiedKey === "pull" ? <Check className="h-3 w-3 text-[#4ADE80]" /> : <Copy className="h-3 w-3" />}
-                  {copiedKey === "pull" ? "已复制" : "复制"}
-                </button>
-              </div>
-            )}
+            <div className="flex items-center justify-between gap-2 rounded-md border border-[#1E222B] bg-[#0D0F12] px-2.5 py-1.5">
+              <span className="text-[11px] text-[#757E8F] shrink-0">拉流</span>
+              <code className="tabular text-[11.5px] text-[#D7DCE4] truncate flex-1">{pullUrl}</code>
+              <button
+                type="button"
+                onClick={() => void copyUrl("pull", "拉流地址", pullUrl)}
+                className="inline-flex items-center gap-1 rounded border border-[#2A2F3A] bg-[#171A21] px-2 py-0.5 text-[10.5px] text-[#C8CFD9] hover:text-white hover:border-[#3A4150] cursor-pointer shrink-0"
+              >
+                {copiedKey === "pull" ? <Check className="h-3 w-3 text-[#4ADE80]" /> : <Copy className="h-3 w-3" />}
+                {copiedKey === "pull" ? "已复制" : "复制"}
+              </button>
+            </div>
           </div>
         </div>
 
@@ -896,8 +821,8 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
           </div>
 
           <span className="tabular pb-2 text-[11px] text-[#6B7485]">
-            {activeLeg.src_device || "发端"} → {activeLeg.node_id} (:{activeLeg.in_port}
-            {!isPass ? ` / :${activeLeg.out_port}` : ""}) → {activeLeg.dst_device || "收端"}
+            {activeLeg.src_device || "发端"} → {activeLeg.node_id} (:{activeLeg.in_port} / :
+            {activeLeg.out_port}) → {activeLeg.dst_device || "收端"}
           </span>
         </div>
 
@@ -905,23 +830,12 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
           {/* Left Chart */}
           <div className="p-4">
             <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
-              <span className="text-[12px] font-medium text-[#D7DCE4]">
-                {isPass ? "SRT 控制与丢包事件 · 包" : "传输时延与缓冲 · ms"}
-              </span>
+              <span className="text-[12px] font-medium text-[#D7DCE4]">传输时延与缓冲 · ms</span>
               <div className="flex flex-wrap items-center gap-1">
-                {!isPass ? (
-                  <>
-                    {legendBtn(showRtt, COLOR_WHITE, "入站 RTT", () => setShowRtt((v) => !v))}
-                    {legendBtn(showDstRtt, COLOR_CYAN, "出站 RTT", () => setShowDstRtt((v) => !v))}
-                    {legendBtn(showRecvBuf, COLOR_TEAL, "接收缓冲", () => setShowRecvBuf((v) => !v))}
-                    {legendBtn(showLatency, COLOR_AMBER, "设定缓冲", () => setShowLatency((v) => !v))}
-                  </>
-                ) : (
-                  <>
-                    {legendBtn(showRtt, COLOR_AMBER, "请求重发 (NAK)", () => setShowRtt((v) => !v))}
-                    {legendBtn(showLatency, COLOR_CRIMSON, "未恢复弃包", () => setShowLatency((v) => !v))}
-                  </>
-                )}
+                {legendBtn(showRtt, COLOR_WHITE, "入站 RTT", () => setShowRtt((v) => !v))}
+                {legendBtn(showDstRtt, COLOR_CYAN, "出站 RTT", () => setShowDstRtt((v) => !v))}
+                {legendBtn(showRecvBuf, COLOR_TEAL, "接收缓冲", () => setShowRecvBuf((v) => !v))}
+                {legendBtn(showLatency, COLOR_AMBER, "设定缓冲", () => setShowLatency((v) => !v))}
               </div>
             </div>
             <div className="relative w-full h-[210px]">
@@ -937,12 +851,10 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
           {/* Right Chart */}
           <div className="p-4">
             <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
-              <span className="text-[12px] font-medium text-[#D7DCE4]">
-                {isPass ? "码率与重传丢包 · Mb/s" : "码率、帧率与丢包"}
-              </span>
+              <span className="text-[12px] font-medium text-[#D7DCE4]">码率、帧率与丢包</span>
               <div className="flex flex-wrap items-center gap-1">
                 {legendBtn(showRate, COLOR_TEAL, "实时码率", () => setShowRate((v) => !v))}
-                {!isPass && legendBtn(showFps, COLOR_WHITE, "实时帧率", () => setShowFps((v) => !v))}
+                {legendBtn(showFps, COLOR_WHITE, "实时帧率", () => setShowFps((v) => !v))}
                 {legendBtn(showRetrans, COLOR_AMBER, "重传带宽", () => setShowRetrans((v) => !v))}
                 {legendBtn(showDropped, COLOR_CRIMSON, "未恢复弃包", () => setShowDropped((v) => !v))}
               </div>
@@ -981,70 +893,56 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
             <StatRow label="入站码率">
               <span className="tabular text-[#F1F3F6] font-medium">{s.src_mbps.toFixed(2)} Mb/s</span>
             </StatRow>
-            {!isPass && (
-              <>
-                <StatRow label="入站时延 RTT">
-                  <span className="tabular text-[#E6E9EF]">
-                    {s.src_rtt_ms > 0 ? `${s.src_rtt_ms.toFixed(0)} ms` : "-"}
-                    {srcRttRange && (
-                      <span className="ml-1.5 text-[11px] text-[#757E8F]">
-                        ({srcRttRange[0].toFixed(0)}–{srcRttRange[1].toFixed(0)})
-                      </span>
-                    )}
+            <StatRow label="入站时延 RTT">
+              <span className="tabular text-[#E6E9EF]">
+                {s.src_rtt_ms > 0 ? `${s.src_rtt_ms.toFixed(0)} ms` : "-"}
+                {srcRttRange && (
+                  <span className="ml-1.5 text-[11px] text-[#757E8F]">
+                    ({srcRttRange[0].toFixed(0)}–{srcRttRange[1].toFixed(0)})
                   </span>
-                </StatRow>
-                <StatRow label="设定缓冲 / 当前缓冲">
-                  <span className="tabular text-[#E6E9EF]">
-                    {hasTSBPD ? (
-                      <>
-                        {s.src_tsbpd_ms.toFixed(0)} / {(s.src_buf_ms ?? 0).toFixed(0)} ms
-                        <span className={cn("ml-1.5 text-[11px]", marginCls)}>
-                          (4×RTT 占 {marginPct}%)
-                        </span>
-                      </>
-                    ) : (
-                      "-"
-                    )}
-                  </span>
-                </StatRow>
-              </>
-            )}
+                )}
+              </span>
+            </StatRow>
+            <StatRow label="设定缓冲 / 当前缓冲">
+              <span className="tabular text-[#E6E9EF]">
+                {hasTSBPD ? (
+                  <>
+                    {s.src_tsbpd_ms.toFixed(0)} / {(s.src_buf_ms ?? 0).toFixed(0)} ms
+                    <span className={cn("ml-1.5 text-[11px]", marginCls)}>
+                      (4×RTT 占 {marginPct}%)
+                    </span>
+                  </>
+                ) : (
+                  "-"
+                )}
+              </span>
+            </StatRow>
             <StatRow label="累计收包 / 流量">
               <span className="tabular text-[#E6E9EF]">
                 {winSrcPackets > 0 ? `${winSrcPackets.toLocaleString()} 包` : "-"}
                 {winSrcBytes > 0 && <span className="ml-1.5 text-[#757E8F]">· {formatBytes(winSrcBytes)}</span>}
               </span>
             </StatRow>
-            {!isPass ? (
-              <>
-                <StatRow label="网络丢包 / 重传救回">
-                  <span className="tabular text-[#E6E9EF]">
-                    {winSrcLost.toLocaleString()} ({formatPct(winSrcLost, winSrcPackets)}) /{" "}
-                    {winSrcRetrans.toLocaleString()} ({formatPct(winSrcRetrans, winSrcPackets)})
-                  </span>
-                </StatRow>
-                <StatRow label="未恢复弃包 / 迟到包">
-                  <span
-                    className={cn(
-                      "tabular font-medium",
-                      winSrcDropped > 0 ? "text-[#F87171]" : srcFlowing ? "text-[#4ADE80]" : "text-[#98A1B0]"
-                    )}
-                  >
-                    {winSrcDropped.toLocaleString()}
-                    <span className="ml-1.5 font-normal text-[#757E8F]">
-                      / 迟到 {winSrcBelated.toLocaleString()}
-                    </span>
-                  </span>
-                </StatRow>
-              </>
-            ) : (
-              <StatRow label="透传加密模式">
-                <span className="text-[#4ADE80]">
-                  {s.encrypted ? "端到端 AES 加密透传" : "L4 原包直通透传"}
+            <StatRow label="网络丢包 / 重传救回">
+              <span className="tabular text-[#E6E9EF]">
+                {winSrcLost.toLocaleString()} ({formatPct(winSrcLost, winSrcPackets)}) /{" "}
+                {winSrcRetrans.toLocaleString()} ({formatPct(winSrcRetrans, winSrcPackets)})
+              </span>
+            </StatRow>
+            <StatRow label="未恢复弃包 / 迟到包">
+              <span
+                className={cn(
+                  "tabular font-medium",
+                  winSrcDropped > 0 ? "text-[#F87171]" : srcFlowing ? "text-[#4ADE80]" : "text-[#98A1B0]"
+                )}
+              >
+                {winSrcDropped.toLocaleString()}
+                <span className="ml-1.5 font-normal text-[#757E8F]">
+                  / 迟到 {winSrcBelated.toLocaleString()}
                 </span>
-              </StatRow>
-            )}
-            <StatRow label={isPass ? "握手次数" : "推流重连次数"}>
+              </span>
+            </StatRow>
+            <StatRow label="推流重连次数">
               <span className={cn("tabular", winSrcReconnects > 0 ? "text-[#FBBF24]" : "text-[#E6E9EF]")}>
                 {winSrcReconnects} 次
               </span>
@@ -1062,76 +960,53 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
           </div>
           <div className="divide-y divide-[#1C2028] text-[12px]">
             <StatRow label="收端连接 IP">
-              <span className="tabular text-[#E6E9EF]">{s.dst_peer_ip || activeLeg.target_addr || "-"}</span>
+              <span className="tabular text-[#E6E9EF]">{s.dst_peer_ip || "-"}</span>
             </StatRow>
             <StatRow label="出站码率">
               <span className="tabular text-[#F1F3F6] font-medium">{s.dst_mbps.toFixed(2)} Mb/s</span>
             </StatRow>
-            {!isPass ? (
-              <>
-                <StatRow label="出站时延 RTT">
-                  <span className="tabular text-[#E6E9EF]">
-                    {s.dst_rtt_ms > 0 ? `${s.dst_rtt_ms.toFixed(0)} ms` : "-"}
-                    {dstRttRange && (
-                      <span className="ml-1.5 text-[11px] text-[#757E8F]">
-                        ({dstRttRange[0].toFixed(0)}–{dstRttRange[1].toFixed(0)})
-                      </span>
-                    )}
+            <StatRow label="出站时延 RTT">
+              <span className="tabular text-[#E6E9EF]">
+                {s.dst_rtt_ms > 0 ? `${s.dst_rtt_ms.toFixed(0)} ms` : "-"}
+                {dstRttRange && (
+                  <span className="ml-1.5 text-[11px] text-[#757E8F]">
+                    ({dstRttRange[0].toFixed(0)}–{dstRttRange[1].toFixed(0)})
                   </span>
-                </StatRow>
-                <StatRow label="发送缓冲深度">
-                  <span className="tabular text-[#E6E9EF]">
-                    {s.dst_connected ? `${(s.dst_buf_ms ?? 0).toFixed(0)} ms` : "-"}
-                  </span>
-                </StatRow>
-                <StatRow label="累计发包 / 流量">
-                  <span className="tabular text-[#E6E9EF]">
-                    {winDstPackets > 0 ? `${winDstPackets.toLocaleString()} 包` : "-"}
-                    {winDstBytes > 0 && <span className="ml-1.5 text-[#757E8F]">· {formatBytes(winDstBytes)}</span>}
-                  </span>
-                </StatRow>
-                <StatRow label="下行丢包 / 重传救回">
-                  <span className="tabular text-[#E6E9EF]">
-                    {winDstLost.toLocaleString()} ({formatPct(winDstLost, winDstPackets)}) /{" "}
-                    {winDstRetrans.toLocaleString()}
-                  </span>
-                </StatRow>
-                <StatRow label="下行未恢复弃包">
-                  <span
-                    className={cn(
-                      "tabular font-medium",
-                      winDstDropped > 0 ? "text-[#F87171]" : dstFlowing ? "text-[#4ADE80]" : "text-[#98A1B0]"
-                    )}
-                  >
-                    {winDstDropped.toLocaleString()}
-                  </span>
-                </StatRow>
-                <StatRow label="拉流重连次数">
-                  <span className={cn("tabular", winDstReconnects > 0 ? "text-[#FBBF24]" : "text-[#E6E9EF]")}>
-                    {winDstReconnects} 次
-                  </span>
-                </StatRow>
-              </>
-            ) : (
-              <>
-                <StatRow label="解码端请求重发 (NAK)">
-                  <span className="tabular text-[#E6E9EF]">{winDstNak.toLocaleString()} 包</span>
-                </StatRow>
-                <StatRow label="ARQ 重传救回">
-                  <span className="tabular text-[#E6E9EF]">{winSrcRetrans.toLocaleString()} 包</span>
-                </StatRow>
-                <StatRow label="未恢复弃包 (DropReq)">
-                  <span
-                    className={cn(
-                      "tabular font-medium",
-                      winSrcDropped > 0 ? "text-[#F87171]" : srcFlowing ? "text-[#4ADE80]" : "text-[#98A1B0]"
-                    )}
-                  >
-                    {winSrcDropped.toLocaleString()} 包
-                  </span>
-                </StatRow>
-              </>
-            )}
+                )}
+              </span>
+            </StatRow>
+            <StatRow label="发送缓冲深度">
+              <span className="tabular text-[#E6E9EF]">
+                {s.dst_connected ? `${(s.dst_buf_ms ?? 0).toFixed(0)} ms` : "-"}
+              </span>
+            </StatRow>
+            <StatRow label="累计发包 / 流量">
+              <span className="tabular text-[#E6E9EF]">
+                {winDstPackets > 0 ? `${winDstPackets.toLocaleString()} 包` : "-"}
+                {winDstBytes > 0 && <span className="ml-1.5 text-[#757E8F]">· {formatBytes(winDstBytes)}</span>}
+              </span>
+            </StatRow>
+            <StatRow label="下行丢包 / 重传救回">
+              <span className="tabular text-[#E6E9EF]">
+                {winDstLost.toLocaleString()} ({formatPct(winDstLost, winDstPackets)}) /{" "}
+                {winDstRetrans.toLocaleString()}
+              </span>
+            </StatRow>
+            <StatRow label="下行未恢复弃包">
+              <span
+                className={cn(
+                  "tabular font-medium",
+                  winDstDropped > 0 ? "text-[#F87171]" : dstFlowing ? "text-[#4ADE80]" : "text-[#98A1B0]"
+                )}
+              >
+                {winDstDropped.toLocaleString()}
+              </span>
+            </StatRow>
+            <StatRow label="拉流重连次数">
+              <span className={cn("tabular", winDstReconnects > 0 ? "text-[#FBBF24]" : "text-[#E6E9EF]")}>
+                {winDstReconnects} 次
+              </span>
+            </StatRow>
             <StatRow label="中转服务器">
               <span
                 className={cn(

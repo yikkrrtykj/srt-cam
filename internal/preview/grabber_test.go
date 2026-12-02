@@ -65,7 +65,6 @@ func TestSyncEventSheetAutoPreviewAndHealthzPreflight(t *testing.T) {
 				Legs: []config.LegConfig{
 					{NodeID: "vps-1", ChannelID: "srt-cam1", Mode: model.ModeSRTRelay, InPort: 20001},
 					{NodeID: "vps-1", ChannelID: "srt-cam5", Mode: model.ModeSRTRelay, InPort: 21115},
-					{NodeID: "vps-1", ChannelID: "srt-pass1", Mode: model.ModeUDPPassthrough, InPort: 31111},
 				},
 			},
 		},
@@ -74,17 +73,13 @@ func TestSyncEventSheetAutoPreviewAndHealthzPreflight(t *testing.T) {
 	mgr.mu.RLock()
 	newTarget, okNew := mgr.targets["srt-cam1"]
 	autoTarget, okRelay := mgr.targets["srt-cam5"]
-	_, okPass := mgr.targets["srt-pass1"]
 	mgr.mu.RUnlock()
 
 	if !okNew || newTarget.InputURL != "http://127.0.0.1:28001/ts" {
-		t.Fatalf("new v2 preview target = (%v, %+v), want http://127.0.0.1:28001/ts", okNew, newTarget)
+		t.Fatalf("v4 preview target = (%v, %+v), want http://127.0.0.1:28001/ts", okNew, newTarget)
 	}
 	if !okRelay || autoTarget.InputURL != "http://127.0.0.1:29115/ts" {
-		t.Fatalf("legacy preview target = (%v, %+v), want http://127.0.0.1:29115/ts", okRelay, autoTarget)
-	}
-	if okPass {
-		t.Fatalf("Mode B passthrough must not auto-register /ts preview target")
+		t.Fatalf("alt preview target = (%v, %+v), want http://127.0.0.1:29115/ts", okRelay, autoTarget)
 	}
 	if !mgr.isLocalTapFlowing(context.Background(), tap.URL+"/ts") {
 		t.Fatalf("expected /healthz preflight flowing=true")
@@ -95,17 +90,17 @@ func TestRenderDemoMonitorSVGStates(t *testing.T) {
 	now := time.Unix(1730000000, 0).UTC()
 
 	offline := string(RenderDemoMonitorSVG("EN-PGM", model.ChannelSample{
-		ChannelID: "srt-pass1", SrcConnected: false, SrcMbps: 0, FaultCode: model.FaultUpstreamOffline,
+		ChannelID: "srt-cam1", SrcConnected: false, SrcMbps: 0, FaultCode: model.FaultUpstreamOffline,
 	}, now))
 	if !strings.Contains(offline, "NO SIGNAL") {
 		t.Fatalf("expected NO SIGNAL in offline SVG")
 	}
 
 	encrypted := string(RenderDemoMonitorSVG("EN-PGM", model.ChannelSample{
-		ChannelID: "srt-pass1", Mode: model.ModeUDPPassthrough, Encrypted: true, SrcConnected: true, SrcMbps: 12.1,
+		ChannelID: "srt-cam1", Mode: model.ModeSRTRelay, Encrypted: true, SrcConnected: true, SrcMbps: 12.1,
 	}, now))
-	if !strings.Contains(encrypted, "AES PASSTHROUGH") {
-		t.Fatalf("expected AES PASSTHROUGH in encrypted Mode B SVG")
+	if !strings.Contains(encrypted, "AES ENCRYPTED") {
+		t.Fatalf("expected AES ENCRYPTED in encrypted SRT SVG")
 	}
 
 	stopped := string(RenderDemoMonitorSVG("CAM9", model.ChannelSample{

@@ -16,19 +16,6 @@ x-srt-relay-base: &srt-relay-base
       max-size: "20m"
       max-file: "3"
 
-x-srt-pass-base: &srt-pass-base
-  image: local-srt-pass:v2
-  build:
-    context: ..
-    dockerfile: deploy/Dockerfile.pass
-  network_mode: "host"
-  restart: unless-stopped
-  logging:
-    driver: "json-file"
-    options:
-      max-size: "10m"
-      max-file: "2"
-
 services:
   # =========================================================================
   # Mode A: Dual-Caller SRT Relay (20001-20010 ingest -> 21001-21010 egress)
@@ -107,27 +94,3 @@ services:
     environment:
       - PREVIEW_HTTP_ADDR=127.0.0.1:28010
     command: ["-stats:250", "-statspf:json", "srt://:20010?rcvbuf=33554432", "srt://:21010?rcvbuf=33554432"]
-
-  # =========================================================================
-  # Mode B (Optional): Pure L4 UDP Passthrough for Makito X4 Path Redundancy
-  # Deploy identical channel IDs on VPS-A (Path 1) and VPS-B (Path 2) pointing
-  # to the Makito X4 Decoder's Listener public IP + Port 1 / Redundancy Port 2.
-  # Uncomment and replace <DECODER_PUBLIC_IP> when enabling Mode B channels.
-  # =========================================================================
-  # srt-pass1:
-  #   <<: *srt-pass-base
-  #   container_name: srt-pass1
-  #   command:
-  #     - "--id=srt-pass1"
-  #     - "--listen=:31111"
-  #     - "--target=<HUB_DECODER_PUBLIC_IP>:41111"
-  #     - "--metrics=127.0.0.1:19101"
-  #
-  # srt-pass2:
-  #   <<: *srt-pass-base
-  #   container_name: srt-pass2
-  #   command:
-  #     - "--id=srt-pass2"
-  #     - "--listen=:31112"
-  #     - "--target=<VENUE_DECODER_PUBLIC_IP>:41111"
-  #     - "--metrics=127.0.0.1:19102"
