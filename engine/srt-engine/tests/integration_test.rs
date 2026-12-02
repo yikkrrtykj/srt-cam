@@ -10,6 +10,9 @@ use srt_engine::pipeline::EngineHandle;
 use srt_engine::srt::{connect_live_caller, create_live_listener, SocketOpts};
 use srt_engine::telemetry::{HealthSnapshot, StatsSnapshot};
 
+#[path = "qualification_impairment/matrix.rs"]
+mod timing_matrix;
+
 fn test_engine_config(queue_cap: usize) -> EngineConfig {
     EngineConfig {
         channel_id: "srt-cam-test".to_string(),

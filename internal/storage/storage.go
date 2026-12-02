@@ -456,8 +456,7 @@ ORDER BY ts ASC, rowid ASC`, nodeID, channelID, fromTS, toTS)
 	} else {
 		rows, err = s.db.QueryContext(ctx, `
 WITH samples AS (
-	SELECT *, rowid AS sample_row, (ts / ?) * ? AS bucket_ts,
-		CASE WHEN json_valid(v4_ext_json) THEN v4_ext_json ELSE '{}' END AS ext,
+	SELECT rowid AS sample_row, ts, (ts / ?) * ? AS bucket_ts,
 		CASE fault_code
 			WHEN 'CLOUD_PROCESS_DOWN' THEN 5
 			WHEN 'UPSTREAM_OFFLINE' THEN 5
@@ -476,8 +475,18 @@ WITH samples AS (
 		END AS fault_rank
 	FROM channel_samples
 	WHERE node_id = ? AND channel_id = ? AND ts >= ? AND ts <= ?
-), aggregate AS (
-	SELECT bucket_ts, COUNT(*) AS sample_count,
+), ranked AS (
+	SELECT sample_row, bucket_ts,
+		FIRST_VALUE(sample_row) OVER (PARTITION BY bucket_ts ORDER BY ts DESC, sample_row DESC) AS latest_row,
+		FIRST_VALUE(sample_row) OVER (PARTITION BY bucket_ts ORDER BY fault_rank DESC, ts DESC, sample_row DESC) AS fault_row
+	FROM samples
+), bucket_samples AS (
+	SELECT r.latest_row, r.fault_row, r.bucket_ts, s.*,
+		CASE WHEN json_valid(s.v4_ext_json) THEN s.v4_ext_json ELSE '{}' END AS ext
+	FROM ranked AS r
+	JOIN channel_samples AS s ON s.rowid = r.sample_row
+), aggregate AS MATERIALIZED (
+	SELECT bucket_ts, MIN(latest_row) AS latest_row, MIN(fault_row) AS fault_row, COUNT(*) AS sample_count,
 		SUM(has_native_stats) AS native_count,
 		COUNT(DISTINCT NULLIF(instance_id, '')) > 1 AS changed_instance,
 		COALESCE(AVG(CASE WHEN has_native_stats <> 0 THEN src_mbps END), 0) AS src_rate,
@@ -527,14 +536,7 @@ WITH samples AS (
 		SUM(json_extract(ext, '$.app_interval_accounting.byte_imbalance')) AS interval_byte_imbalance,
 		MAX(queue_peak) AS queue_peak, SUM(ingest_ts_cc_errors) AS ingest_cc, SUM(egress_ts_cc_errors) AS egress_cc,
 		MAX(ingest_ts_cc_errors + egress_ts_cc_errors) AS peak_cc
-	FROM samples GROUP BY bucket_ts
-), latest AS (
-	SELECT *, ROW_NUMBER() OVER (PARTITION BY bucket_ts ORDER BY ts DESC, sample_row DESC) AS rank
-	FROM samples
-), faults AS (
-	SELECT bucket_ts, ts, fault_code, fault_layer, fault_summary,
-		ROW_NUMBER() OVER (PARTITION BY bucket_ts ORDER BY fault_rank DESC, ts DESC, sample_row DESC) AS rank
-	FROM samples
+	FROM bucket_samples GROUP BY bucket_ts
 )
 SELECT a.bucket_ts, l.node_id, l.channel_id, l.mode, l.process_state, l.restart_count, l.uptime_sec,
 	l.src_connected, a.src_rate, a.src_rtt, a.src_packets, a.src_lost, a.src_retrans, a.src_dropped, a.src_belated, a.src_bytes, l.src_buf_ms, l.src_tsbpd_ms, l.src_link_bw_mbps, l.src_max_bw_mbps, a.src_reconnects, l.src_peer_ip,
@@ -545,7 +547,7 @@ SELECT a.bucket_ts, l.node_id, l.channel_id, l.mode, l.process_state, l.restart_
 	a.app_reconnect_flush_pkts, a.app_reconnect_flush_bytes, a.app_rx_errors, a.app_connect_errors,
 	l.app_conservation_ok, a.queue_peak, a.ingest_cc, a.egress_cc,
 	a.peak_src_lost, a.peak_src_drop, a.peak_dst_drop, a.peak_cc,
-	json_set(l.ext, '$.app_shutdown_drop_pkts', a.shutdown_pkts, '$.app_shutdown_drop_bytes', a.shutdown_bytes,
+	json_set(CASE WHEN json_valid(l.v4_ext_json) THEN l.v4_ext_json ELSE '{}' END, '$.app_shutdown_drop_pkts', a.shutdown_pkts, '$.app_shutdown_drop_bytes', a.shutdown_bytes,
 		'$.src_protocol_packets', a.src_protocol_packets, '$.dst_protocol_packets', a.dst_protocol_packets,
 		'$.protocol_counters_version', a.protocol_counters_version,
 		'$.app_interval_accounting', json(CASE WHEN a.interval_samples = a.sample_count AND NOT a.changed_instance
@@ -574,8 +576,8 @@ SELECT a.bucket_ts, l.node_id, l.channel_id, l.mode, l.process_state, l.restart_
 		'non_ts_payloads', a.egress_non_ts_payloads,
 		'partial_ts_bytes', a.egress_partial_ts_bytes) END
 FROM aggregate AS a
-JOIN latest AS l ON l.bucket_ts = a.bucket_ts AND l.rank = 1
-JOIN faults AS f ON f.bucket_ts = a.bucket_ts AND f.rank = 1
+JOIN channel_samples AS l ON l.rowid = a.latest_row
+JOIN channel_samples AS f ON f.rowid = a.fault_row
 ORDER BY a.bucket_ts ASC`, bucket, bucket, nodeID, channelID, fromTS, toTS)
 	}
 	if err != nil {

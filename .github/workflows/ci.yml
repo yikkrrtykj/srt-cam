@@ -71,6 +71,9 @@ jobs:
         run: |
           RUSTFLAGS="-D warnings" cargo test --workspace
           cargo build --release --bin srt-engine
+      - name: Measure live SRT recovery across RTT and random loss profiles
+        working-directory: engine
+        run: RUSTFLAGS="-D warnings" cargo test --test integration_test qualification_delay_and_loss_matrix -- --ignored --nocapture
       - name: Smoke-check the paired load harness
         env:
           SRT_BENCH_CHANNELS: 2
