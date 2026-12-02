@@ -11,7 +11,13 @@ config="$scratch/config"
 compose="$root/deploy/docker-compose.yml"
 old_compose="$scratch/base/deploy/docker-compose.yml"
 qualified_docker=0
+stats_blocked=0
+media_pids=()
 cleanup() {
+  if (( stats_blocked )); then
+    sudo iptables -w -D OUTPUT -o lo -p tcp --dport 28001 -j REJECT || true
+  fi
+  for pid in "${media_pids[@]}"; do kill "$pid" 2>/dev/null || true; done
   if (( qualified_docker )); then
     docker rm -f srt-camd >/dev/null 2>&1 || true
     docker compose -p "$project" -f "$compose" down >/dev/null 2>&1 || true
@@ -92,6 +98,59 @@ send_media() {
     -of csv=p=0 "$scratch/$phase.ts" | grep -F mpeg2video
 }
 
+peer_channel() {
+  curl -fsS --connect-timeout 1 --max-time 2 \
+    -H 'Authorization: Bearer qualification-only-cluster-token' \
+    http://127.0.0.1:18080/api/peer/live
+}
+
+wait_for_channel() {
+  local query=$1
+  for _ in {1..15}; do
+    if peer_channel | jq -e ".channels[\"srt-cam1\"] | $query" >/dev/null; then return; fi
+    sleep 1
+  done
+  peer_channel | jq '.channels["srt-cam1"]'
+  return 1
+}
+
+check_telemetry_isolation() {
+  local instance first size
+  instance=$(curl -fsS http://127.0.0.1:28001/v1/stats | jq -er '.instance_id')
+  timeout 40 ffmpeg -nostdin -hide_banner -loglevel error \
+    -i 'srt://127.0.0.1:21001?mode=caller&transtype=live' -t 28 -c copy -flush_packets 1 \
+    -y "$scratch/telemetry-isolation.ts" &
+  media_pids+=("$!")
+  timeout 45 ffmpeg -nostdin -hide_banner -loglevel error -re \
+    -f lavfi -i 'testsrc2=size=320x180:rate=25' -t 35 -c:v mpeg2video -b:v 900k \
+    -f mpegts 'srt://127.0.0.1:20001?mode=caller&transtype=live&pkt_size=1316' &
+  media_pids+=("$!")
+
+  wait_for_channel '.src_connected and .dst_connected and .stats_status == "ok" and .src_mbps > 0.1 and .dst_mbps > 0.1'
+  sudo iptables -w -I OUTPUT 1 -o lo -p tcp --dport 28001 -j REJECT
+  stats_blocked=1
+  if curl -fsS --max-time 1 http://127.0.0.1:28001/v1/stats; then
+    echo "Statistics API remained reachable" >&2
+    return 1
+  fi
+  wait_for_channel '.process_state == "running" and .stats_status == "unavailable" and .fault_code == "NO_NATIVE_STATS"'
+  first=$(stat -c '%s' "$scratch/telemetry-isolation.ts")
+  sleep 3
+  size=$(stat -c '%s' "$scratch/telemetry-isolation.ts")
+  (( first > 0 && size > first ))
+  echo "While channel 1 stats were unavailable, receiver grew from $first to $size bytes"
+
+  sudo iptables -w -D OUTPUT -o lo -p tcp --dport 28001 -j REJECT
+  stats_blocked=0
+  wait_for_channel '.src_connected and .dst_connected and .stats_status == "ok" and .dst_mbps > 0.1'
+  [[ $(curl -fsS http://127.0.0.1:28001/v1/stats | jq -er '.instance_id') == "$instance" ]]
+  wait "${media_pids[0]}"
+  wait "${media_pids[1]}"
+  media_pids=()
+  ffprobe -v error -select_streams v:0 -show_entries stream=codec_name \
+    -of csv=p=0 "$scratch/telemetry-isolation.ts" | grep -F mpeg2video
+}
+
 docker compose -p "$project" -f "$old_compose" up -d --no-build --pull never
 start_camd "$old_camd"
 check_engines "$old_engine_id" srt-engine/4.0.0
@@ -129,6 +188,7 @@ start_camd "$new_camd"
 SRT_CAM_ENGINE_IMAGE="$new_engine" docker compose -p "$project" -f "$compose" up -d --no-build --pull never
 check_engines "$new_engine_id" srt-engine/4.0.1
 send_media upgraded-again
+check_telemetry_isolation
 docker rm -f srt-camd
 [[ $(sqlite3 "$state/telemetry.db" 'PRAGMA quick_check;') == ok ]]
 [[ $(sqlite3 "$state/telemetry.db" 'SELECT COUNT(*) FROM channel_samples;') -gt "$old_count" ]]

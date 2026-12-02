@@ -593,6 +593,82 @@ fn native_srt_bonding_broadcast_deduplicates_group_stats_and_survives_link_failu
 }
 
 #[test]
+fn live_ingest_single_broadcast_single_broadcast_keeps_counters_and_media() {
+    let mut engine = EngineHandle::start(test_engine_config(256)).expect("start engine");
+    let api_addr = engine.api_addr();
+    let ingest_addr = engine.ingest_addr();
+    let opts = test_client_opts();
+    let receiver = connect_live_caller(
+        &[engine.egress_listen_addr().expect("egress listener")],
+        BondingMode::None,
+        &opts,
+    )
+    .expect("connect receiver");
+    let instance = engine.instance_id().to_owned();
+    const MESSAGES: usize = 20;
+    let phases = [
+        (BondingMode::None, 20, 0),
+        (BondingMode::Broadcast, 20, 20),
+        (BondingMode::None, 40, 20),
+        (BondingMode::Broadcast, 40, 40),
+    ];
+
+    for (phase, (mode, single_total, group_total)) in phases.into_iter().enumerate() {
+        let expect_group = matches!(mode, BondingMode::Broadcast);
+        let endpoints = if expect_group {
+            vec![ingest_addr, ingest_addr]
+        } else {
+            vec![ingest_addr]
+        };
+        let sender = connect_live_caller(&endpoints, mode, &opts).expect("connect phase sender");
+        assert!(wait_until(Duration::from_secs(4), || {
+            let s = fetch_stats(api_addr);
+            s.ingest.connected
+                && s.egress.connected
+                && s.ingest.reconnects_total == phase as u64 + 1
+                && s.ingest.is_bonding == expect_group
+                && (!expect_group || s.ingest_bonding.members.len() == 2)
+        }), "phase {phase} never established its expected session");
+
+        let start = phase * MESSAGES;
+        let end = start + MESSAGES;
+        for seq in start..end {
+            sender
+                .send_msg(&make_mpegts_video_datagram(seq, &[0, 3, 1, 2]))
+                .expect("send");
+            thread::sleep(Duration::from_millis(7));
+        }
+        let mut buf = [0; 2048];
+        let mut received = Vec::with_capacity(MESSAGES);
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while received.len() < MESSAGES && Instant::now() < deadline {
+            match receiver.recv_msg(&mut buf) {
+                Ok(1316) => received.push(u32::from_be_bytes(buf[18..22].try_into().unwrap())),
+                Ok(n) => panic!("unexpected media message length: {n}"),
+                Err(e) if e.is_timeout_or_wouldblock() => continue,
+                Err(e) => panic!("receive phase {phase}: {e}"),
+            }
+        }
+        assert_eq!(received, (start as u32..end as u32).collect::<Vec<_>>());
+        assert!(wait_until(Duration::from_secs(2), || {
+            let s = fetch_stats(api_addr);
+            s.instance_id == instance
+                && s.ingest.pkt_unique_total == end as u64
+                && s.ingest.single_pkt_total == single_total
+                && s.ingest_bonding.native_group.unique_pkts_total == group_total
+                && s.app.rx_ok_pkts == end as u64
+                && s.app.tx_ok_pkts == end as u64
+                && s.app.conservation_ok
+        }), "phase {phase} counter mismatch: {:?}", fetch_stats(api_addr));
+        drop(sender);
+        assert!(wait_until(Duration::from_secs(6), || !fetch_stats(api_addr).ingest.connected),
+            "phase {phase} did not disconnect");
+    }
+
+    engine.stop();
+}
+
+#[test]
 fn simultaneous_bidirectional_bonding_ingest_and_egress_with_backup_failover() {
     let pass = "srt-cam-v401-dual-bond".to_string();
     let dst_opts = SocketOpts {

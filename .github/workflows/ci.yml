@@ -78,6 +78,6 @@ jobs:
       - name: Install isolated deployment test dependencies
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq ffmpeg sqlite3
+          sudo apt-get install -y -qq ffmpeg sqlite3 iptables
       - name: Test ten-channel Docker upgrade, rollback, and re-upgrade
         run: bash tests/docker-rollback.sh 8b9a4abb10330f4995fe2b0667f3b606d6bf5f78
