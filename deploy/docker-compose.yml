@@ -8,9 +8,7 @@
 
 x-srt-engine-base: &srt-engine-base
   image: local-srt-engine:v4
-  build:
-    context: ..
-    dockerfile: deploy/Dockerfile.engine
+  pull_policy: never
   network_mode: "host"
   restart: unless-stopped
   logging:
@@ -22,6 +20,11 @@ x-srt-engine-base: &srt-engine-base
 services:
   srt-cam1:
     <<: *srt-engine-base
+    # Build the shared local-srt-engine:v4 image exactly once here (avoiding
+    # 10-way concurrent export races on BuildKit/containerd image stores).
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.engine
     container_name: srt-cam1
     command:
       - "--channel-id=srt-cam1"
