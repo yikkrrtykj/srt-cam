@@ -117,7 +117,7 @@ wait_for_channel() {
 check_telemetry_isolation() {
   local instance first size
   instance=$(curl -fsS http://127.0.0.1:28001/v1/stats | jq -er '.instance_id')
-  timeout 40 ffmpeg -nostdin -hide_banner -loglevel error \
+  timeout 40 ffmpeg -nostdin -hide_banner -loglevel error -probesize 32768 -analyzeduration 500000 \
     -i 'srt://127.0.0.1:21001?mode=caller&transtype=live' -t 28 -c copy -flush_packets 1 \
     -y "$scratch/telemetry-isolation.ts" &
   media_pids+=("$!")
@@ -127,6 +127,11 @@ check_telemetry_isolation() {
   media_pids+=("$!")
 
   wait_for_channel '.src_connected and .dst_connected and .stats_status == "ok" and .src_mbps > 0.1 and .dst_mbps > 0.1'
+  for _ in {1..10}; do
+    [[ ! -s "$scratch/telemetry-isolation.ts" ]] || break
+    sleep 1
+  done
+  test -s "$scratch/telemetry-isolation.ts"
   sudo iptables -w -I OUTPUT 1 -o lo -p tcp --dport 28001 -j REJECT
   stats_blocked=1
   if curl -fsS --max-time 1 http://127.0.0.1:28001/v1/stats; then
@@ -143,7 +148,13 @@ check_telemetry_isolation() {
   sudo iptables -w -D OUTPUT -o lo -p tcp --dport 28001 -j REJECT
   stats_blocked=0
   wait_for_channel '.src_connected and .dst_connected and .stats_status == "ok" and .dst_mbps > 0.1'
+  first=$(stat -c '%s' "$scratch/telemetry-isolation.ts")
+  start_camd "$new_camd"
+  wait_for_channel '.src_connected and .dst_connected and .stats_status == "ok" and .dst_mbps > 0.1'
+  size=$(stat -c '%s' "$scratch/telemetry-isolation.ts")
+  (( size > first ))
   [[ $(curl -fsS http://127.0.0.1:28001/v1/stats | jq -er '.instance_id') == "$instance" ]]
+  echo "While restarting the control plane, the same engine delivered at least $((size-first)) receiver bytes"
   wait "${media_pids[0]}"
   wait "${media_pids[1]}"
   media_pids=()

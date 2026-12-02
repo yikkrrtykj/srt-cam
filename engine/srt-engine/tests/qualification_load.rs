@@ -127,6 +127,8 @@ fn compare_bin() {
     assert!(hz > 0.0);
     let relays: Vec<_> = (1..=channels).map(|index| Relay::start(&bin, index, seconds + 5)).collect();
     let opts = SocketOpts {
+        rcvbuf_bytes: 2 * 1024 * 1024,
+        sndbuf_bytes: 2 * 1024 * 1024,
         latency_ms: 120,
         rcv_timeout_ms: 200,
         snd_timeout_ms: 200,

@@ -1,0 +1,70 @@
+name: SRT sustained load qualification
+on:
+  push:
+    branches:
+      - feat/v4.0.1-telemetry-hardening
+    paths:
+      - .github/workflows/sustained-load.yml
+      - engine/srt-engine/tests/qualification_load.rs
+      - tests/compare-load.sh
+jobs:
+  paired-load:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        rep: [1, 2, 3]
+        profile:
+          - {name: one-10, channels: 1, mbps: 10, seconds: 60, stats_ms: 2000, preview: 0}
+          - {name: ten-10, channels: 10, mbps: 10, seconds: 1800, stats_ms: 2000, preview: 0}
+          - {name: ten-20, channels: 10, mbps: 20, seconds: 1800, stats_ms: 2000, preview: 0}
+          - {name: ten-10-preview, channels: 10, mbps: 10, seconds: 1800, stats_ms: 2000, preview: 1}
+          - {name: ten-10-stats-500ms, channels: 10, mbps: 10, seconds: 1800, stats_ms: 500, preview: 0}
+    name: ${{ matrix.profile.name }} / repeat ${{ matrix.rep }}
+    env:
+      SRT_BENCH_CHANNELS: ${{ matrix.profile.channels }}
+      SRT_BENCH_MBPS: ${{ matrix.profile.mbps }}
+      SRT_BENCH_SECONDS: ${{ matrix.profile.seconds }}
+      SRT_BENCH_STATS_MS: ${{ matrix.profile.stats_ms }}
+      SRT_BENCH_PREVIEW: ${{ matrix.profile.preview }}
+      SRT_BENCH_ORDER: ${{ matrix.rep == 2 && 'candidate-first' || 'base-first' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build Haivision libsrt 1.5.4
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential cmake pkg-config libssl-dev tclsh
+          git clone --depth 1 --branch v1.5.4 https://github.com/Haivision/srt.git "$RUNNER_TEMP/libsrt"
+          cmake -S "$RUNNER_TEMP/libsrt" -B "$RUNNER_TEMP/libsrt/build" \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX=/usr/local -DENABLE_APPS=OFF -DENABLE_BONDING=ON \
+            -DENABLE_SHARED=ON -DENABLE_STATIC=OFF -DENABLE_UNITTESTS=OFF
+          cmake --build "$RUNNER_TEMP/libsrt/build" -j"$(nproc)"
+          sudo cmake --install "$RUNNER_TEMP/libsrt/build"
+          sudo ldconfig
+      - name: Build exact baseline and candidate
+        run: |
+          base=8b9a4abb10330f4995fe2b0667f3b606d6bf5f78
+          git fetch --depth=1 origin "$base"
+          git worktree add --detach "$RUNNER_TEMP/srt-v400" "$base"
+          cargo build --release --bin srt-engine --manifest-path "$RUNNER_TEMP/srt-v400/engine/Cargo.toml"
+          cargo build --release --bin srt-engine --manifest-path engine/Cargo.toml
+      - name: Check both binaries before the timed run
+        run: |
+          SRT_BENCH_SECONDS=4 bash tests/compare-load.sh "$RUNNER_TEMP/srt-v400/engine/target/release/srt-engine" \
+            engine/target/release/srt-engine "$RUNNER_TEMP/srt-bench-preflight"
+      - name: Run both binaries on this host
+        run: |
+          bash tests/compare-load.sh "$RUNNER_TEMP/srt-v400/engine/target/release/srt-engine" \
+            engine/target/release/srt-engine "$RUNNER_TEMP/srt-bench"
+      - name: Upload raw matched results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: load-${{ matrix.profile.name }}-rep-${{ matrix.rep }}
+          path: |
+            ${{ runner.temp }}/srt-bench
+            ${{ runner.temp }}/srt-bench-preflight
+          if-no-files-found: ignore
