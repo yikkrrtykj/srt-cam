@@ -57,24 +57,34 @@ impl EngineHandle {
             snd_timeout_ms: 200,
         };
 
-        // 1. Bind ingest listener synchronously so callers (and tests) know the bound port immediately.
+        // 1. Bind ingest listener & register epoll synchronously before returning so a caller
+        // connecting immediately after startup can never beat epoll registration.
         let ingest_listener = create_live_listener(cfg.ingest_listen, &base_opts)
             .map_err(|e| format!("bind ingest listener {}: {e}", cfg.ingest_listen))?;
+        let _ = ingest_listener.set_bool(SRTO_RCVSYN, false);
+        let ingest_epoll = SrtEpoll::new().map_err(|e| format!("ingest epoll create: {e}"))?;
+        ingest_epoll
+            .add(&ingest_listener, SRT_EPOLL_IN | SRT_EPOLL_ERR)
+            .map_err(|e| format!("ingest epoll add: {e}"))?;
         let ingest_addr = ingest_listener
             .local_addr()
             .unwrap_or(cfg.ingest_listen);
         telemetry.set_src_buf(ingest_listener.inspect_buffers(cfg.rcvbuf_bytes, cfg.sndbuf_bytes));
 
-        // 2. Bind egress listener synchronously if running in Listener mode.
-        let (egress_listener, egress_listen_addr) = match &cfg.egress {
+        // 2. Bind egress listener & register epoll synchronously if running in Listener mode.
+        let (egress_listener, egress_epoll, egress_listen_addr) = match &cfg.egress {
             EgressMode::Listener(addr) => {
                 let ln = create_live_listener(*addr, &base_opts)
                     .map_err(|e| format!("bind egress listener {addr}: {e}"))?;
+                let _ = ln.set_bool(SRTO_RCVSYN, false);
+                let ep = SrtEpoll::new().map_err(|e| format!("egress epoll create: {e}"))?;
+                ep.add(&ln, SRT_EPOLL_IN | SRT_EPOLL_ERR)
+                    .map_err(|e| format!("egress epoll add: {e}"))?;
                 let bound = ln.local_addr().unwrap_or(*addr);
                 telemetry.set_dst_buf(ln.inspect_buffers(cfg.rcvbuf_bytes, cfg.sndbuf_bytes));
-                (Some(ln), Some(bound))
+                (Some(ln), Some(ep), Some(bound))
             }
-            EgressMode::Caller(_) => (None, None),
+            EgressMode::Caller(_) => (None, None, None),
         };
 
         // 3. Start loopback HTTP API server (/v1/stats, /v1/ts, /v1/healthz).
@@ -106,6 +116,7 @@ impl EngineHandle {
                 .spawn(move || {
                     ingest_loop(
                         ingest_listener,
+                        ingest_epoll,
                         rcvbuf,
                         sndbuf,
                         fps_meter,
@@ -134,6 +145,7 @@ impl EngineHandle {
                 .spawn(move || {
                     egress_loop(
                         egress_listener,
+                        egress_epoll,
                         egress_mode,
                         bonding_mode,
                         opts,
@@ -217,6 +229,7 @@ impl Drop for EngineHandle {
 #[allow(clippy::too_many_arguments)]
 fn ingest_loop(
     listener: SrtSocket,
+    epoll: SrtEpoll,
     rcvbuf: i32,
     sndbuf: i32,
     mut fps_meter: TsFpsMeter,
@@ -226,29 +239,29 @@ fn ingest_loop(
     active_ingest: Arc<RwLock<Option<SrtSocket>>>,
     shutdown: Arc<AtomicBool>,
 ) {
-    let Ok(epoll) = SrtEpoll::new() else {
-        eprintln!("[srt-engine] failed to create ingest epoll");
-        return;
-    };
-    if let Err(e) = epoll.add(&listener, SRT_EPOLL_IN | SRT_EPOLL_ERR) {
-        eprintln!("[srt-engine] failed to add ingest listener to epoll: {e}");
-        return;
-    }
-
     let mut recv_buf = vec![0u8; 2048];
 
     while !shutdown.load(Ordering::Relaxed) {
-        let events = match epoll.wait(200) {
-            Ok(ev) => ev,
-            Err(_) => continue,
+        let accepted = match listener.accept() {
+            Ok(pair) => pair,
+            Err(_) => {
+                let events = match epoll.wait(150) {
+                    Ok(ev) => ev,
+                    Err(_) => continue,
+                };
+                if events.is_empty() {
+                    continue;
+                }
+                match listener.accept() {
+                    Ok(pair) => pair,
+                    Err(_) => continue,
+                }
+            }
         };
-        if events.is_empty() {
-            continue;
-        }
-        let Ok((sock, peer_opt)) = listener.accept() else {
-            continue;
-        };
+        let (sock, peer_opt) = accepted;
 
+        let _ = sock.set_bool(SRTO_RCVSYN, true);
+        let _ = sock.set_bool(SRTO_SNDSYN, true);
         sock.set_io_timeouts(200, 200);
         let raw_fd = sock.raw();
         let is_group = sock.is_group();
@@ -323,6 +336,7 @@ fn ingest_loop(
 #[allow(clippy::too_many_arguments)]
 fn egress_loop(
     listener_opt: Option<SrtSocket>,
+    epoll_opt: Option<SrtEpoll>,
     mode: EgressMode,
     bonding_mode: BondingMode,
     opts: SocketOpts,
@@ -333,29 +347,28 @@ fn egress_loop(
 ) {
     match mode {
         EgressMode::Listener(_) => {
-            let Some(listener) = listener_opt else {
+            let (Some(listener), Some(epoll)) = (listener_opt, epoll_opt) else {
                 return;
             };
-            let Ok(epoll) = SrtEpoll::new() else {
-                eprintln!("[srt-engine] failed to create egress epoll");
-                return;
-            };
-            if let Err(e) = epoll.add(&listener, SRT_EPOLL_IN | SRT_EPOLL_ERR) {
-                eprintln!("[srt-engine] failed to add egress listener to epoll: {e}");
-                return;
-            }
 
             while !shutdown.load(Ordering::Relaxed) {
-                let events = match epoll.wait(200) {
-                    Ok(ev) => ev,
-                    Err(_) => continue,
+                let accepted = match listener.accept() {
+                    Ok(pair) => pair,
+                    Err(_) => {
+                        let events = match epoll.wait(150) {
+                            Ok(ev) => ev,
+                            Err(_) => continue,
+                        };
+                        if events.is_empty() {
+                            continue;
+                        }
+                        match listener.accept() {
+                            Ok(pair) => pair,
+                            Err(_) => continue,
+                        }
+                    }
                 };
-                if events.is_empty() {
-                    continue;
-                }
-                let Ok((sock, peer_opt)) = listener.accept() else {
-                    continue;
-                };
+                let (sock, peer_opt) = accepted;
                 run_egress_session(
                     sock,
                     peer_opt.map(|a| a.ip().to_string()),
@@ -408,6 +421,8 @@ fn run_egress_session(
     active_egress: &Arc<RwLock<Option<SrtSocket>>>,
     shutdown: &Arc<AtomicBool>,
 ) {
+    let _ = sock.set_bool(SRTO_RCVSYN, true);
+    let _ = sock.set_bool(SRTO_SNDSYN, true);
     sock.set_io_timeouts(200, 200);
     let raw_fd = sock.raw();
     let is_group = sock.is_group();
