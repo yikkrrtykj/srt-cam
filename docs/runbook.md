@@ -122,3 +122,14 @@ docker run --rm -v "$PWD/deploy:/etc/srt-cam:ro" "$SRT_CAM_CAMD_IMAGE" \
 降采样点的时间为区间标签。区间内增量求和，码率取有效样本均值，RTT 和短时弃包峰值取最大值。连接状态、实例、成员、队列积压及延迟直方图摘要来自区间最后一次观测。故障码、层和摘要来自同一条最高严重度记录，严重度相同时采用最新记录。接口通过 `timeline_bucket` 返回样本数、有效采样数、最后观测和故障时间，以及区间内是否见到实例变化。
 
 `app_conservation_ok` 记录引擎观测时的一致性校验。分析区间收发时，需计入从区间开始到结束的队列及在途变化。延迟百分位表示代表样本的滚动窗口，不能跨区间平均。
+
+### 隔离负载对照
+
+在隔离 Linux 主机以同一份 `libsrt 1.5.4` 构建 V4.0.0 与候选版的 release 可执行文件。对照脚本在同一主机依次运行两版，使用相同的发送、接收与采集程序。报告目录包含可执行文件 SHA‑256、主机配置、每通道原始 JSONL 和日志。
+
+```bash
+SRT_BENCH_CHANNELS=10 SRT_BENCH_MBPS=20 SRT_BENCH_SECONDS=1800 \
+  bash tests/compare-load.sh /path/to/v400/srt-engine /path/to/candidate/srt-engine ./load-20m-rep1
+```
+
+分别用 10 Mb/s 与 20 Mb/s，每个负载运行三次，中间一轮设置 `SRT_BENCH_ORDER=candidate-first`。用 `SRT_BENCH_PREVIEW=1` 开启 HTTP TS 预览读取，用 `SRT_BENCH_STATS_MS` 调整客户端采样间隔。逐包比对有效载荷和顺序，并保留 CPU、RSS、统计 API 大小与耗时、应用层计数及延迟样本。CI 的短跑只验证脚本和计数口径。

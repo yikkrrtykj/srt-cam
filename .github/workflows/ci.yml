@@ -66,7 +66,27 @@ jobs:
         run: |
           RUSTFLAGS="-D warnings" cargo test --workspace
           cargo build --release --bin srt-engine
+      - name: Smoke-check the paired load harness
+        env:
+          SRT_BENCH_CHANNELS: 2
+          SRT_BENCH_SECONDS: 4
+          SRT_BENCH_MBPS: 10
+          SRT_BENCH_PREVIEW: 1
+        run: |
+          base=8b9a4abb10330f4995fe2b0667f3b606d6bf5f78
+          git fetch --depth=1 origin "$base"
+          git worktree add --detach "$RUNNER_TEMP/srt-v400" "$base"
+          cargo build --release --bin srt-engine --manifest-path "$RUNNER_TEMP/srt-v400/engine/Cargo.toml"
+          bash tests/compare-load.sh "$RUNNER_TEMP/srt-v400/engine/target/release/srt-engine" \
+            engine/target/release/srt-engine "$RUNNER_TEMP/srt-bench-smoke"
 
+      - name: Preserve load smoke evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: paired-load-smoke
+          path: ${{ runner.temp }}/srt-bench-smoke
+          if-no-files-found: ignore
 
   docker-rollback:
     runs-on: ubuntu-latest
