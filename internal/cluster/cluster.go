@@ -454,8 +454,14 @@ func (m *Manager) simulateDemoPeers(sheet config.EventSheet) {
 					ProcessState:   procState,
 					RestartCount:   0,
 					UptimeSec:      uptime,
+					EngineVersion:  "srt-engine/4.0.0",
 					HasNativeStats: !stopped,
 					PathMedium:     "WAN",
+					SrcBufReqBytes: 33554432,
+					SrcBufEffBytes: 33554432,
+					DstBufReqBytes: 33554432,
+					DstBufEffBytes: 33554432,
+					QueueCap:       512,
 				}
 				if !stopped && grp.ExpectedActive {
 					s.SrcPeerIP = srcPeerIP
@@ -466,8 +472,11 @@ func (m *Manager) simulateDemoPeers(sheet config.EventSheet) {
 					s.DstMbps = s.SrcMbps
 					s.SrcPackets = int64(s.SrcMbps * 180)
 					s.DstPackets = int64(s.DstMbps * 180)
+					s.AppSentPkts = s.DstPackets
 					s.SrcBytes = int64(s.SrcMbps * 250000)
 					s.DstBytes = int64(s.DstMbps * 250000)
+					s.AppSentBytes = s.DstBytes
+					s.QueueDepth = 2
 					s.SrcRTTMs = 37.0 + 3.5*math.Sin(elapsed/8.0+float64(pIdx))
 					s.DstRTTMs = 43.0 + 4.0*math.Cos(elapsed/9.0+float64(pIdx))
 					s.SrcBufMs = 42.0 + 6.0*math.Sin(elapsed/7.0+float64(pIdx))

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Generate a ready-to-run SRT-CAM v2 node config.json for direct IP:port + password access.
+# Generate a ready-to-run SRT-CAM V4 node config.json for direct IP:port + password access.
 # Safe by default: refuses to overwrite an existing config.json unless --force is passed.
 set -euo pipefail
 export PATH="${PATH}:/usr/sbin:/sbin"
@@ -33,7 +33,7 @@ Usage: bash scripts/init-node.sh [options]
   --cluster-token <tok>   Shared cluster token across VPS nodes (random if omitted)
   --out-dir <dir>         Output directory (default: deploy)
   --up                    Apply kernel network tuning, add UFW rules if active,
-                          start all 10 SRT relay channels (srt-cam1..10), and launch srt-camd
+                          start all 10 native Rust SRT channels (srt-cam1..10), and launch srt-camd
   --tune-only             Only apply VPS kernel network tuning (UDP buffers + FQ/BBR)
                           without touching configs or running containers
   --no-tune               Skip kernel sysctl tuning during --up
@@ -204,11 +204,11 @@ fi
 HASH=""
 if [[ -x "./bin/srt-camd" ]]; then
   HASH="$(./bin/srt-camd hash-password --password "$PASSWORD")"
-elif command -v docker >/dev/null 2>&1 && docker image inspect srt-camd:v2 >/dev/null 2>&1; then
-  HASH="$(docker run --rm srt-camd:v2 hash-password --password "$PASSWORD")"
+elif command -v docker >/dev/null 2>&1 && docker image inspect srt-camd:v4 >/dev/null 2>&1; then
+  HASH="$(docker run --rm srt-camd:v4 hash-password --password "$PASSWORD")"
 else
-  echo "错误：未找到 ./bin/srt-camd 或本地镜像 srt-camd:v2，请先执行：" >&2
-  echo "  docker build -f deploy/Dockerfile.camd -t srt-camd:v2 ." >&2
+  echo "错误：未找到 ./bin/srt-camd 或本地镜像 srt-camd:v4，请先执行：" >&2
+  echo "  docker build -f deploy/Dockerfile.camd -t srt-camd:v4 ." >&2
   exit 1
 fi
 
@@ -283,16 +283,16 @@ if [[ "$BRING_UP" -eq 1 ]]; then
     run_priv ufw allow 21001:21010/udp >/dev/null
     run_priv ufw allow "${LISTEN_PORT}/tcp" >/dev/null
   fi
-  echo "[srt-cam] 启动全部 10 路 SRT 中转通道 (srt-cam1..10)..."
-  docker compose -f deploy/docker-compose.v2.yml up -d --build
+  echo "[srt-cam] 启动全部 10 路原生 Rust SRT 中转通道 (srt-cam1..10)..."
+  docker compose -f deploy/docker-compose.yml up -d --build
   run_priv mkdir -p /var/lib/srt-cam 2>/dev/null || mkdir -p /var/lib/srt-cam
   docker rm -f srt-camd >/dev/null 2>&1 || true
   docker run -d --name srt-camd --restart unless-stopped --network host \
     -v /var/run/docker.sock:/var/run/docker.sock \
     -v "${MOUNT_SRC}:/etc/srt-cam" \
     -v /var/lib/srt-cam:/var/lib/srt-cam \
-    srt-camd:v2 --config /etc/srt-cam/config.json --events /etc/srt-cam/event-sheet.json >/dev/null
-  echo "[srt-cam] 完成！全部 10 路通道及控制面 srt-camd 均已运行。"
+    srt-camd:v4 --config /etc/srt-cam/config.json --events /etc/srt-cam/event-sheet.json >/dev/null
+  echo "[srt-cam] 完成！全部 10 路原生通道及控制面 srt-camd 均已运行。"
 fi
 
 cat <<EOF
@@ -302,12 +302,12 @@ cat <<EOF
   - 登录账号     : ${USERNAME}
   - Cluster Token: ${CLUSTER_TOKEN}  (多台 VPS 互通时填相同 Token)
 
-如需手动启动 10 路中转通道与控制台（或直接加 --up 参数一键拉起）：
+如需手动启动 10 路原生中转通道与控制台（或直接加 --up 参数一键拉起）：
   # 0. 应用 VPS 内核网络优化 (32MB UDP 缓冲上限 + 队列 + FQ/BBR)
   sudo bash scripts/init-node.sh --tune-only
 
-  # 1. 启动全部 10 路 SRT 中转容器 (推流 UDP 20001-20010 / 拉流 UDP 21001-21010)
-  docker compose -f deploy/docker-compose.v2.yml up -d --build
+  # 1. 启动全部 10 路原生 Rust SRT 引擎容器 (推流 UDP 20001-20010 / 拉流 UDP 21001-21010)
+  docker compose -f deploy/docker-compose.yml up -d --build
 
   # 2. 如本机开启 UFW 防火墙，记得放行端口（云厂商安全组同样需要放行）
   ufw allow 20001:20010/udp && ufw allow 21001:21010/udp && ufw allow ${LISTEN_PORT}/tcp
@@ -318,5 +318,5 @@ cat <<EOF
     -v /var/run/docker.sock:/var/run/docker.sock \\
     -v "${MOUNT_SRC}:/etc/srt-cam" \\
     -v /var/lib/srt-cam:/var/lib/srt-cam \\
-    srt-camd:v2 --config /etc/srt-cam/config.json --events /etc/srt-cam/event-sheet.json
+    srt-camd:v4 --config /etc/srt-cam/config.json --events /etc/srt-cam/event-sheet.json
 EOF

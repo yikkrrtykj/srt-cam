@@ -59,7 +59,7 @@ function buildPeerInstallCmd(opts: {
   args.push("--up");
   return [
     `git clone https://github.com/yikkrrtykj/srt-cam.git ~/srt-cam 2>/dev/null || (cd ~/srt-cam && git pull --ff-only origin main)`,
-    `cd ~/srt-cam && docker build -f deploy/Dockerfile.camd -t srt-camd:v2 . && bash scripts/init-v2-node.sh ${args.join(" ")}`,
+    `cd ~/srt-cam && docker build -f deploy/Dockerfile.camd -t srt-camd:v4 . && bash scripts/init-node.sh ${args.join(" ")}`,
   ].join("\n");
 }
 

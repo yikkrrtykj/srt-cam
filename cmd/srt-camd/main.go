@@ -222,7 +222,7 @@ func runCycle(
 			sample := samples[i]
 			if sample.Mode == model.ModeSRTRelay && sample.SrcConnected && sample.SrcMbps >= 0.1 {
 				if meta, ok := previewMgr.VideoMeta(cid, 35*time.Second); ok {
-					// Prefer live TS-measured FPS from srt-relayd /healthz; fall back to ffmpeg probe FPS.
+					// Prefer inline PTS-exact FPS from srt-engine /v1/stats; fall back to ffmpeg probe FPS.
 					if sample.VideoFPS <= 0 && meta.FPS > 0 {
 						sample.VideoFPS = meta.FPS
 					}

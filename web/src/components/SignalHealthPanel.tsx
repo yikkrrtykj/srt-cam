@@ -45,6 +45,32 @@ function textTone(tone: BroadcastTone): string {
   return "text-[#98A1B0]";
 }
 
+function formatBufBytes(bytes?: number): string {
+  if (!bytes || bytes <= 0) return "-";
+  if (bytes >= 1024 * 1024) {
+    const mb = bytes / (1024 * 1024);
+    return Number.isInteger(mb) ? `${mb} MB` : `${mb.toFixed(1)} MB`;
+  }
+  return `${Math.round(bytes / 1024)} KB`;
+}
+
+function bondingModeLabel(mode?: string): string {
+  if (!mode) return "";
+  const m = mode.toLowerCase();
+  if (m === "broadcast") return "双发合流";
+  if (m === "backup" || m === "mainbackup") return "主备无缝";
+  if (m === "balancing") return "负载均衡";
+  return mode;
+}
+
+function memberStatusMeta(status: string): { label: string; tone: BroadcastTone } {
+  const st = status.toLowerCase();
+  if (st === "running") return { label: "传输中", tone: "ok" };
+  if (st === "idle") return { label: "待命", tone: "idle" };
+  if (st === "pending") return { label: "建链中", tone: "warn" };
+  return { label: "断开", tone: "crit" };
+}
+
 export function SignalHealthPanel({ group, legStats, highRttMs, onRestartLeg }: Props) {
   const rttThreshold = highRttMs && highRttMs > 0 ? Math.round(highRttMs) : 250;
   const rttWarnThreshold = Math.round(rttThreshold * 0.75);
@@ -82,6 +108,13 @@ export function SignalHealthPanel({ group, legStats, highRttMs, onRestartLeg }: 
         const srcBadge = connBadge(s.src_connected, s.src_mbps);
         const dstBadge = connBadge(s.dst_connected, s.dst_mbps, s.fault_code === "DOWNSTREAM_OFFLINE");
 
+        const hasBufInfo = (s.src_buf_req_bytes ?? 0) > 0 || (s.dst_buf_req_bytes ?? 0) > 0;
+        const bufReq = Math.max(s.src_buf_req_bytes ?? 0, s.dst_buf_req_bytes ?? 0);
+        const bufEffCandidates = [s.src_buf_eff_bytes ?? 0, s.dst_buf_eff_bytes ?? 0].filter((v) => v > 0);
+        const bufEff = bufEffCandidates.length > 0 ? Math.min(...bufEffCandidates) : 0;
+        const appErrs = (s.app_send_errs ?? 0) + (s.app_queue_drops ?? 0);
+        const bondingMembers = s.bonding_members ?? [];
+
         return (
           <div
             key={key}
@@ -95,9 +128,44 @@ export function SignalHealthPanel({ group, legStats, highRttMs, onRestartLeg }: 
                   {roleLabel(leg.role)}
                   {leg.carrier ? ` · ${leg.carrier}` : ""}
                 </span>
-                <span className="rounded border border-[#262B35] bg-[#191C22] px-1.5 py-0.5 text-[10.5px] text-[#98A1B0]">
-                  SRT 中转
-                </span>
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <span className="rounded border border-[#262B35] bg-[#191C22] px-1.5 py-0.5 text-[10.5px] text-[#98A1B0]">
+                      SRT 原生引擎
+                    </span>
+                  </TooltipTrigger>
+                  <TooltipContent>
+                    {s.engine_version ? `数据面引擎：${s.engine_version}` : "Rust + libsrt 原生零跳转发引擎"}
+                  </TooltipContent>
+                </Tooltip>
+                {s.bonding_mode && (
+                  <span className="rounded border border-[#1E4645] bg-[#102627] px-1.5 py-0.5 text-[10.5px] text-[#2DD4BF]">
+                    Bonding · {bondingModeLabel(s.bonding_mode)}
+                  </span>
+                )}
+                {hasBufInfo && (
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <span
+                        className={cn(
+                          "tabular rounded border px-1.5 py-0.5 text-[10.5px]",
+                          s.buf_capped
+                            ? "border-[#5B4016] bg-[#251C0D] text-[#FBBF24]"
+                            : "border-[#1D402C] bg-[#102318] text-[#4ADE80]"
+                        )}
+                      >
+                        {s.buf_capped
+                          ? `缓冲受限 ${formatBufBytes(bufEff)}/${formatBufBytes(bufReq)}`
+                          : `缓冲 ${formatBufBytes(bufEff)} ✓`}
+                      </span>
+                    </TooltipTrigger>
+                    <TooltipContent>
+                      {s.buf_capped
+                        ? `内核 Socket 缓冲上限截断了申请值（入站 ${formatBufBytes(s.src_buf_eff_bytes)}/${formatBufBytes(s.src_buf_req_bytes)}，出站 ${formatBufBytes(s.dst_buf_eff_bytes)}/${formatBufBytes(s.dst_buf_req_bytes)}），请在 VPS 执行 sudo bash scripts/init-node.sh --tune-only`
+                        : `内核已生效：入站 ${formatBufBytes(s.src_buf_eff_bytes)} / 出站 ${formatBufBytes(s.dst_buf_eff_bytes)}`}
+                    </TooltipContent>
+                  </Tooltip>
+                )}
                 {s.encrypted && (
                   <Tooltip>
                     <TooltipTrigger asChild>
@@ -217,15 +285,30 @@ export function SignalHealthPanel({ group, legStats, highRttMs, onRestartLeg }: 
                     </div>
                   </div>
                   <div className="rounded border border-[#1E222B] bg-[#13161B] px-2 py-1.5">
-                    <div className="text-[10px] text-[#757E8F]">持续运行</div>
-                    <div className="tabular text-[12px] font-medium text-[#E6E9EF]">{formatUptime(s.uptime_sec)}</div>
-                  </div>
-                  <div className="rounded border border-[#1E222B] bg-[#13161B] px-2 py-1.5">
-                    <div className="text-[10px] text-[#757E8F]">系统缓冲丢包</div>
-                    <div className={cn("tabular text-[12px] font-medium", udpDrops === 0 ? "text-[#4ADE80]" : "text-[#F87171]")}>
-                      {udpDrops}
+                    <div className="text-[10px] text-[#757E8F]">发送队列</div>
+                    <div className={cn("tabular text-[12px] font-medium", appErrs > 0 ? "text-[#F87171]" : "text-[#E6E9EF]")}>
+                      {s.queue_depth ?? 0}/{s.queue_cap ?? 512}
                     </div>
                   </div>
+                  <div className="rounded border border-[#1E222B] bg-[#13161B] px-2 py-1.5">
+                    <div className="text-[10px] text-[#757E8F]">
+                      {appErrs > 0 ? "发包错 / 弃包" : "系统缓冲丢包"}
+                    </div>
+                    <div
+                      className={cn(
+                        "tabular text-[12px] font-medium",
+                        appErrs > 0 || udpDrops > 0 ? "text-[#F87171]" : "text-[#4ADE80]"
+                      )}
+                    >
+                      {appErrs > 0
+                        ? `${s.app_send_errs ?? 0} / ${s.app_queue_drops ?? 0}`
+                        : udpDrops}
+                    </div>
+                  </div>
+                </div>
+                <div className="flex items-center justify-between text-[10.5px] text-[#757E8F] tabular pt-0.5">
+                  <span>持续运行 {formatUptime(s.uptime_sec)}</span>
+                  {s.engine_version && <span className="truncate">{s.engine_version}</span>}
                 </div>
               </div>
 
@@ -288,6 +371,50 @@ export function SignalHealthPanel({ group, legStats, highRttMs, onRestartLeg }: 
                 </div>
               </div>
             </div>
+
+            {/* Native SRT Bonding Member Links */}
+            {bondingMembers.length > 0 && (
+              <div className="border-t border-[#1E222B] bg-[#0D1014] px-3.5 py-2.5">
+                <div className="mb-1.5 flex items-center justify-between text-[11px]">
+                  <span className="font-medium text-[#98A1B0]">
+                    SRT Bonding 成员链路
+                    {s.bonding_mode ? `（${bondingModeLabel(s.bonding_mode)}）` : ""}
+                  </span>
+                  <span className="tabular text-[#6F7889]">
+                    在线 {bondingMembers.filter((m) => m.status.toLowerCase() === "running").length} /{" "}
+                    {bondingMembers.length}
+                  </span>
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-1.5">
+                  {bondingMembers.map((m, idx) => {
+                    const st = memberStatusMeta(m.status);
+                    return (
+                      <div
+                        key={`${m.token}-${idx}`}
+                        className="flex items-center justify-between gap-2 rounded border border-[#1E222B] bg-[#13161B] px-2.5 py-1.5 text-[11px]"
+                      >
+                        <div className="flex items-center gap-2 min-w-0">
+                          <StatusBadge tone={st.tone}>{st.label}</StatusBadge>
+                          <span className="tabular text-[#E6E9EF] truncate">
+                            成员 #{idx + 1} · {m.peer_ip || `SID ${m.token}`}
+                          </span>
+                          {(m.weight ?? 0) > 0 && (
+                            <span className="tabular text-[10px] text-[#757E8F]">W{m.weight}</span>
+                          )}
+                        </div>
+                        <div className="tabular flex items-center gap-2.5 text-[#98A1B0] shrink-0">
+                          <span className="text-[#E6E9EF]">{m.mbps.toFixed(2)} M</span>
+                          <span>{m.rtt_ms > 0 ? `${m.rtt_ms.toFixed(0)}ms` : "-"}</span>
+                          <span className={m.dropped > 0 ? "text-[#F87171]" : "text-[#757E8F]"}>
+                            丢{m.lost}/弃{m.dropped}
+                          </span>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
           </div>
         );
       })}

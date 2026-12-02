@@ -83,3 +83,15 @@ func parseProcHexIPv4(addrPort string) net.IP {
 	// /proc/net/udp stores IPv4 in host little-endian byte order on x86_64/arm64 Linux.
 	return net.IPv4(byte(v), byte(v>>8), byte(v>>16), byte(v>>24))
 }
+
+func classifyIPMedium(ipStr string, hasLO, hasWAN *bool) {
+	ip := net.ParseIP(ipStr)
+	if ip == nil {
+		return
+	}
+	if ip.IsLoopback() {
+		*hasLO = true
+	} else {
+		*hasWAN = true
+	}
+}

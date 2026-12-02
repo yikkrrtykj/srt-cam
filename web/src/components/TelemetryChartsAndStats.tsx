@@ -172,6 +172,24 @@ function calcMinMaxPositive(samples: ChannelSample[], pick: (s: ChannelSample) =
   return [minV, maxV];
 }
 
+function formatBufBytes(bytes?: number): string {
+  if (!bytes || bytes <= 0) return "-";
+  if (bytes >= 1024 * 1024) {
+    const mb = bytes / (1024 * 1024);
+    return Number.isInteger(mb) ? `${mb} MB` : `${mb.toFixed(1)} MB`;
+  }
+  return `${Math.round(bytes / 1024)} KB`;
+}
+
+function bondingModeLabel(mode?: string): string {
+  if (!mode) return "";
+  const m = mode.toLowerCase();
+  if (m === "broadcast") return "双发合流";
+  if (m === "backup" || m === "mainbackup") return "主备无缝";
+  if (m === "balancing") return "负载均衡";
+  return mode;
+}
+
 export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props) {
   const [windowSec, setWindowSec] = useState(5 * 60);
   const [timeline, setTimeline] = useState<GroupTimelineResponse | null>(() =>
@@ -585,6 +603,22 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
     ? histSamples.reduce((acc, x) => acc + (x.dst_reconnects ?? 0), 0)
     : s.dst_reconnects ?? 0;
 
+  const winAppSent = hasHist
+    ? histSamples.reduce((acc, x) => acc + (x.app_sent_pkts ?? 0), 0)
+    : s.app_sent_pkts ?? 0;
+  const winAppSendErrs = hasHist
+    ? histSamples.reduce((acc, x) => acc + (x.app_send_errs ?? 0), 0)
+    : s.app_send_errs ?? 0;
+  const winAppQueueDrops = hasHist
+    ? histSamples.reduce((acc, x) => acc + (x.app_queue_drops ?? 0), 0)
+    : s.app_queue_drops ?? 0;
+  const hasAppIssues = winAppSendErrs > 0 || winAppQueueDrops > 0;
+  const hasSrcBuf = (s.src_buf_req_bytes ?? 0) > 0;
+  const hasDstBuf = (s.dst_buf_req_bytes ?? 0) > 0;
+  const srcBufCapped = hasSrcBuf && (s.src_buf_eff_bytes ?? 0) < (s.src_buf_req_bytes ?? 0);
+  const dstBufCapped = hasDstBuf && (s.dst_buf_eff_bytes ?? 0) < (s.dst_buf_req_bytes ?? 0);
+  const bondingMembers = s.bonding_members ?? [];
+
   const srcRttRange = calcMinMaxPositive(histSamples, (x) => x.src_rtt_ms);
   const dstRttRange = calcMinMaxPositive(histSamples, (x) => x.dst_rtt_ms);
 
@@ -695,6 +729,22 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
 
         {/* Concise Ingest & Egress Summary + Copyable URLs */}
         <div className="space-y-3 border-t border-[#1E222B] pt-3">
+          {(s.bonding_mode || s.buf_capped) && (
+            <div className="flex flex-wrap items-center gap-1.5 text-[10.5px]">
+              {s.bonding_mode && (
+                <span className="rounded border border-[#1E4645] bg-[#102627] px-1.5 py-0.5 text-[#2DD4BF]">
+                  Bonding · {bondingModeLabel(s.bonding_mode)}
+                  {bondingMembers.length > 0 ? ` (${bondingMembers.length} 成员)` : ""}
+                </span>
+              )}
+              {s.buf_capped && (
+                <span className="rounded border border-[#5B4016] bg-[#251C0D] px-1.5 py-0.5 text-[#FBBF24]">
+                  Socket 缓冲受限
+                </span>
+              )}
+            </div>
+          )}
+
           {/* Ingest block */}
           <div className="space-y-1.5">
             <div className="flex items-center justify-between text-[11.5px]">
@@ -763,6 +813,11 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
                 </div>
               </div>
             </div>
+            {hasAppIssues && (
+              <div className="tabular rounded-md border border-[#542228] bg-[#251316] px-2.5 py-1.5 text-[11px] text-[#FCA5A5]">
+                应用层发送错误 {winAppSendErrs} · 队列弃包 {winAppQueueDrops}（深度 {s.queue_depth ?? 0}/{s.queue_cap ?? 512}）
+              </div>
+            )}
             <div className="flex items-center justify-between gap-2 rounded-md border border-[#1E222B] bg-[#0D0F12] px-2.5 py-1.5">
               <span className="text-[11px] text-[#757E8F] shrink-0">拉流</span>
               <code className="tabular text-[11.5px] text-[#D7DCE4] truncate flex-1">{pullUrl}</code>
@@ -947,6 +1002,27 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
                 {winSrcReconnects} 次
               </span>
             </StatRow>
+            {hasSrcBuf && (
+              <StatRow label="Socket 接收缓冲">
+                <span className={cn("tabular", srcBufCapped ? "text-[#FBBF24]" : "text-[#4ADE80]")}>
+                  {formatBufBytes(s.src_buf_eff_bytes)} / {formatBufBytes(s.src_buf_req_bytes)}
+                  {srcBufCapped ? "（内核受限）" : " ✓"}
+                </span>
+              </StatRow>
+            )}
+            {(s.bonding_mode || bondingMembers.length > 0) && (
+              <StatRow label="SRT Bonding">
+                <span className="tabular text-[#2DD4BF]">
+                  {bondingModeLabel(s.bonding_mode) || "已启用"}
+                  {bondingMembers.length > 0 && (
+                    <span className="ml-1.5 text-[#98A1B0]">
+                      · {bondingMembers.filter((m) => m.status.toLowerCase() === "running").length}/
+                      {bondingMembers.length} 成员在线
+                    </span>
+                  )}
+                </span>
+              </StatRow>
+            )}
           </div>
         </div>
 
@@ -986,6 +1062,22 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
                 {winDstBytes > 0 && <span className="ml-1.5 text-[#757E8F]">· {formatBytes(winDstBytes)}</span>}
               </span>
             </StatRow>
+            <StatRow label="应用层出站发送">
+              <span className={cn("tabular", hasAppIssues ? "text-[#F87171] font-medium" : "text-[#E6E9EF]")}>
+                成功 {winAppSent.toLocaleString()} 包 · 错 {winAppSendErrs.toLocaleString()} · 队列弃{" "}
+                {winAppQueueDrops.toLocaleString()}
+                <span className="ml-1.5 font-normal text-[#757E8F]">
+                  (队列 {s.queue_depth ?? 0}/{s.queue_cap ?? 512})
+                </span>
+              </span>
+            </StatRow>
+            {s.last_send_error && (
+              <StatRow label="最近发送错误">
+                <span className="tabular text-[#FCA5A5]" title={s.last_send_error}>
+                  {s.last_send_error}
+                </span>
+              </StatRow>
+            )}
             <StatRow label="下行丢包 / 重传救回">
               <span className="tabular text-[#E6E9EF]">
                 {winDstLost.toLocaleString()} ({formatPct(winDstLost, winDstPackets)}) /{" "}
@@ -1007,6 +1099,14 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
                 {winDstReconnects} 次
               </span>
             </StatRow>
+            {hasDstBuf && (
+              <StatRow label="Socket 发送缓冲">
+                <span className={cn("tabular", dstBufCapped ? "text-[#FBBF24]" : "text-[#4ADE80]")}>
+                  {formatBufBytes(s.dst_buf_eff_bytes)} / {formatBufBytes(s.dst_buf_req_bytes)}
+                  {dstBufCapped ? "（内核受限）" : " ✓"}
+                </span>
+              </StatRow>
+            )}
             <StatRow label="中转服务器">
               <span
                 className={cn(

@@ -34,7 +34,6 @@ jobs:
           go vet ./...
           go test -race -count=1 ./...
           CGO_ENABLED=0 go build -o /tmp/srt-camd ./cmd/srt-camd
-          CGO_ENABLED=0 go build -o /tmp/srt-relayd ./cmd/srt-relayd
 
   rust-engine:
     runs-on: ubuntu-latest
