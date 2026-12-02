@@ -4,8 +4,7 @@ package model
 type ChannelMode string
 
 const (
-	ModeSRTRelay       ChannelMode = "srt-relay"
-	ModeUDPPassthrough ChannelMode = "udp-passthrough"
+	ModeSRTRelay ChannelMode = "srt-relay"
 )
 
 // Direction indicates whether a logical signal flows from remote venue to production hub or vice versa.
@@ -55,18 +54,31 @@ const (
 	SeverityCriticalOutage    GroupSeverity = "CRITICAL_OUTAGE"
 )
 
+// BondingMemberStatus describes one member link inside a native libsrt SRT_GROUP bonded session.
+type BondingMemberStatus struct {
+	Token     int     `json:"token"`
+	Status    string  `json:"status"` // pending, idle, running, broken
+	PeerIP    string  `json:"peer_ip,omitempty"`
+	Weight    int     `json:"weight,omitempty"`
+	Mbps      float64 `json:"mbps"`
+	RTTMs     float64 `json:"rtt_ms"`
+	Lost      int64   `json:"lost"`
+	Dropped   int64   `json:"dropped"`
+}
+
 // ChannelSample is a single point-in-time telemetry snapshot for one physical channel leg.
 // It powers Layer 1 (upstream), Layer 2 (process/host), Layer 3 (downstream), and Layer 4 (diagnosis).
 type ChannelSample struct {
 	Timestamp int64       `json:"ts"`
 	NodeID    string      `json:"node_id"`
-	ChannelID string      `json:"channel_id"` // e.g., "srt-cam1" or "srt-pass1"
+	ChannelID string      `json:"channel_id"` // e.g., "srt-cam1"
 	Mode      ChannelMode `json:"mode"`
 
 	// Layer 2: container / process health
-	ProcessState string `json:"process_state"` // running, exited, restarting, not_found
-	RestartCount int    `json:"restart_count"`
-	UptimeSec    int64  `json:"uptime_sec"`
+	ProcessState  string `json:"process_state"` // running, exited, restarting, not_found
+	RestartCount  int    `json:"restart_count"`
+	UptimeSec     int64  `json:"uptime_sec"`
+	EngineVersion string `json:"engine_version,omitempty"`
 
 	// Layer 1: upstream (Sender -> Cloud)
 	SrcConnected  bool    `json:"src_connected"`
@@ -101,11 +113,29 @@ type ChannelSample struct {
 	DstReconnects int64   `json:"dst_reconnects,omitempty"`
 	DstPeerIP     string  `json:"dst_peer_ip"`
 
+	// V4 Native Engine: independent application-layer egress counters & socket buffer verification
+	AppSentPkts    int64  `json:"app_sent_pkts,omitempty"`
+	AppSentBytes   int64  `json:"app_sent_bytes,omitempty"`
+	AppSendErrs    int64  `json:"app_send_errs,omitempty"`
+	AppQueueDrops  int64  `json:"app_queue_drops,omitempty"`
+	QueueDepth     int    `json:"queue_depth,omitempty"`
+	QueueCap       int    `json:"queue_cap,omitempty"`
+	LastSendError  string `json:"last_send_error,omitempty"`
+	SrcBufReqBytes int64  `json:"src_buf_req_bytes,omitempty"`
+	SrcBufEffBytes int64  `json:"src_buf_eff_bytes,omitempty"`
+	DstBufReqBytes int64  `json:"dst_buf_req_bytes,omitempty"`
+	DstBufEffBytes int64  `json:"dst_buf_eff_bytes,omitempty"`
+	BufCapped      bool   `json:"buf_capped,omitempty"`
+
+	// V4 Native SRT Bonding (libsrt SRT_GROUP) telemetry
+	BondingMode    string                `json:"bonding_mode,omitempty"` // none, broadcast, backup
+	BondingMembers []BondingMemberStatus `json:"bonding_members,omitempty"`
+
 	// Path metadata & telemetry quality
 	PathMedium       string  `json:"path_medium"`                  // WAN, LO, WAN+LO, -
-	HasNativeStats   bool    `json:"has_native_stats"`             // true if Mode A JSON stats or Mode B passd stats observed
+	HasNativeStats   bool    `json:"has_native_stats"`             // true if native libsrt API stats observed
 	Encrypted        bool    `json:"encrypted"`
-	VideoFPS         float64 `json:"video_fps,omitempty"`          // detected from Mode A preview stream probe
+	VideoFPS         float64 `json:"video_fps,omitempty"`          // measured from live MPEG-TS PTS
 	VideoResolution  string  `json:"video_resolution,omitempty"`   // e.g. "1920x1080"
 	VideoCodec       string  `json:"video_codec,omitempty"`        // e.g. "H.264", "HEVC"
 	AudioCodec       string  `json:"audio_codec,omitempty"`        // e.g. "AAC", "MP2", "AC-3"
@@ -113,7 +143,7 @@ type ChannelSample struct {
 	AudioBitrateKbps int     `json:"audio_bitrate_kbps,omitempty"` // kb/s, e.g. 192
 	AudioChannels    string  `json:"audio_channels,omitempty"`     // e.g. "stereo", "mono", "5.1"
 	AudioTracks      int     `json:"audio_tracks,omitempty"`       // count of detected audio tracks
-	AudioDetail      string  `json:"audio_detail,omitempty"`       // formatted per-track breakdown for hover tooltip
+	AudioDetail      string  `json:"audio_detail,omitempty"`       // formatted per-track breakdown
 
 	// Layer 4: single-channel automatic fault isolation
 	FaultCode    FaultCode `json:"fault_code"`

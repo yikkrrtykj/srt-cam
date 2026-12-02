@@ -215,13 +215,13 @@ export function formatVideoFps(leg?: LegLiveView): {
   if (!s.src_connected || s.src_mbps < 0.1) {
     return { text: "-", fullText: "-", compactFullText: "-", metaText: "", tooltip: "当前无视频信号" };
   }
-  if (leg.mode === "udp-passthrough" || s.encrypted) {
+  if (s.encrypted) {
     return {
       text: "-",
       fullText: "-",
       compactFullText: "-",
       metaText: "",
-      tooltip: "加密透传模式不解密视频载荷，无法探测帧率",
+      tooltip: "加密 SRT 流不解密载荷，无法探测视频帧率",
     };
   }
   const fps = s.video_fps ?? 0;
@@ -245,7 +245,7 @@ export function formatVideoFps(leg?: LegLiveView): {
       fullText: "探测中",
       compactFullText: "探测中",
       metaText: "",
-      tooltip: "正在随缩略图探测视频帧率与分辨率",
+      tooltip: "正在探测视频帧率与分辨率",
     };
   }
   const fpsNum = Math.abs(fps - Math.round(fps)) < 0.05 ? String(Math.round(fps)) : fps.toFixed(2);
@@ -289,14 +289,14 @@ export function formatAudioSummary(leg?: LegLiveView): {
       tooltip: "当前无音视频信号",
     };
   }
-  if (leg.mode === "udp-passthrough" || s.encrypted) {
+  if (s.encrypted) {
     return {
       text: "-",
       fullText: "-",
       compactFullText: "-",
       metaText: "",
       tone: "idle",
-      tooltip: "加密透传模式不解密载荷，无法读取音频采样率与码率",
+      tooltip: "加密 SRT 流不解密载荷，无法读取音频参数",
     };
   }
 
@@ -390,22 +390,6 @@ export function channelLossSummary(leg?: LegLiveView): ChannelLossSummary {
   const s = leg.sample;
   if (s.fault_code === "STREAM_STOPPED" || (!s.src_connected && s.src_mbps < 0.1)) {
     return { text: "0.0%", tone: "idle", lost: 0, drops: 0, detail: "当前无流传输" };
-  }
-
-  if (leg.mode === "udp-passthrough") {
-    const lost = Math.max(s.src_lost, s.dst_nak_count);
-    const drops = s.src_dropped;
-    const total = (s.src_packets ?? 0) + lost;
-    const pct = total > 0 ? ((drops > 0 ? drops : lost) / total) * 100 : 0;
-    const pctStr = `${pct.toFixed(1)}%`;
-    const detail = `透传：重传 ${s.src_retrans} · 请求重发 ${s.dst_nak_count} · 未恢复弃包 ${drops} / 总包 ${total}`;
-    if (drops > 0) {
-      return { text: `弃${drops} (${pctStr})`, tone: "crit", lost, drops, detail };
-    }
-    if (lost > 0 || s.src_retrans > 0) {
-      return { text: `${lost} (${pctStr})`, tone: "warn", lost, drops, detail };
-    }
-    return { text: "0 (0.0%)", tone: "ok", lost: 0, drops: 0, detail };
   }
 
   const upTotal = (s.src_packets ?? 0) + s.src_lost;

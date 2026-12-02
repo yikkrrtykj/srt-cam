@@ -12,11 +12,10 @@ import (
 	"github.com/yikkrrtykj/srt-cam/internal/config"
 	"github.com/yikkrrtykj/srt-cam/internal/diagnosis"
 	"github.com/yikkrrtykj/srt-cam/internal/model"
-	"github.com/yikkrrtykj/srt-cam/internal/passthrough"
 	"github.com/yikkrrtykj/srt-cam/internal/relaytee"
 )
 
-// Collector gathers local host metrics, Mode A Docker/SRT stats, and Mode B srt-passd stats.
+// Collector gathers local host metrics and SRT relay channel telemetry.
 type Collector struct {
 	cfg         config.NodeConfig
 	docker      *DockerClient
@@ -129,24 +128,7 @@ func demoLogsText(nodeID, channelID string, now time.Time) string {
 	t := func(offsetSec int) string {
 		return now.Add(-time.Duration(offsetSec) * time.Second).UTC().Format(time.RFC3339)
 	}
-	if len(channelID) >= 8 && channelID[:8] == "srt-pass" {
-		return fmt.Sprintf(`%s [srt-passd:%s] listening UDP :31111 -> 203.0.113.10:41111 (metrics http://127.0.0.1:19101/stats)
-%s [srt-passd:%s] SRT handshake observed from 198.51.100.41:52104 (AES encrypted payload passthrough)
-%s [srt-passd:%s] FLOW up=12.14Mb/s retrans=2 nak=2 drop_req=0 peer=198.51.100.41 medium=WAN
-%s [srt-passd:%s] WARN DropReq observed drop_req=2 retrans=24 nak=16 node=%s peer=198.51.100.41
-%s [srt-passd:%s] WARN upstream silent (>5s) node=%s peer=198.51.100.41
-%s [srt-passd:%s] SRT handshake observed from 198.51.100.41:52988 (reconnected)
-%s [srt-passd:%s] FLOW up=12.18Mb/s retrans=1 nak=0 drop_req=0 peer=198.51.100.41 medium=WAN`,
-			t(1200), channelID,
-			t(1195), channelID,
-			t(600), channelID,
-			t(495), channelID, nodeID,
-			t(480), channelID, nodeID,
-			t(358), channelID,
-			t(10), channelID,
-		)
-	}
-	return fmt.Sprintf(`%s Media path: 'srt://:21115?rcvbuf=33554432' --> 'srt://:11115?rcvbuf=33554432'
+	return fmt.Sprintf(`%s Media path: 'srt://:20001?rcvbuf=33554432' --> 'srt://:21001?rcvbuf=33554432'
 %s Accepted SRT source connection from 198.51.100.21:54312
 %s Accepted SRT target connection from 203.0.113.45:61204
 %s {"sid":101,"link":{"rtt":46.2},"recv":{"packets":1500,"packetsLost":0,"packetsRetransmitted":0,"packetsDropped":0,"msTsbPdDelay":250,"mbitRate":12.1},"send":{"packets":0}}
@@ -221,23 +203,12 @@ func (c *Collector) CollectOnce(ctx context.Context, sheet config.EventSheet) (m
 		}
 	}
 
-	// Index Mode B metrics URLs by channel ID
-	passTargets := make(map[string]config.PassTarget)
-	for _, pt := range c.cfg.Passthroughs {
-		passTargets[pt.ChannelID] = pt
-	}
-
 	udpPeers := InspectLocalUDPPeers(portsToCheck)
 	channelsMap := make(map[string]model.ChannelSample, len(localLegs))
 	samples := make([]model.ChannelSample, 0, len(localLegs))
 
 	for cid, entry := range localLegs {
-		var sample model.ChannelSample
-		if entry.leg.Mode == model.ModeUDPPassthrough {
-			sample = c.collectPassthrough(ctx, now, cid, passTargets[cid])
-		} else {
-			sample = c.collectRelay(ctx, now, cid, entry.leg, udpPeers)
-		}
+		sample := c.collectRelay(ctx, now, cid, entry.leg, udpPeers)
 
 		c.mu.Lock()
 		prevR, seen := c.prevRestarts[cid]
@@ -469,82 +440,6 @@ func (c *Collector) fetchRelayFPS(ctx context.Context, inPort int) float64 {
 	return snap.VideoFPS
 }
 
-func (c *Collector) collectPassthrough(ctx context.Context, now time.Time, cid string, pt config.PassTarget) model.ChannelSample {
-	sample := model.ChannelSample{
-		Timestamp:  now.Unix(),
-		NodeID:     c.cfg.NodeID,
-		ChannelID:  cid,
-		Mode:       model.ModeUDPPassthrough,
-		PathMedium: "-",
-	}
-
-	// Optional container inspection if Mode B runs inside Docker
-	if pt.Container != "" {
-		if info, err := c.docker.Inspect(ctx, pt.Container); err == nil {
-			sample.ProcessState = info.Status
-			sample.RestartCount = info.RestartCount
-			if info.Running && !info.StartedAt.IsZero() {
-				sample.UptimeSec = int64(now.Sub(info.StartedAt).Seconds())
-			}
-		}
-	}
-
-	if pt.MetricsURL == "" {
-		if sample.ProcessState == "" {
-			sample.ProcessState = "not_configured"
-		}
-		return sample
-	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, pt.MetricsURL, nil)
-	if err != nil {
-		sample.ProcessState = "unreachable"
-		return sample
-	}
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		if sample.ProcessState == "" || sample.ProcessState == "running" {
-			sample.ProcessState = "metrics_unreachable"
-		}
-		return sample
-	}
-	defer resp.Body.Close()
-
-	var snap passthrough.Snapshot
-	if err := json.NewDecoder(resp.Body).Decode(&snap); err != nil {
-		sample.ProcessState = "invalid_metrics"
-		return sample
-	}
-
-	sample.ProcessState = "running"
-	sample.UptimeSec = snap.UptimeSec
-	sample.HasNativeStats = true
-	sample.Encrypted = snap.Encrypted
-	sample.PathMedium = snap.PathMedium
-	sample.SrcPeerIP = snap.PeerIP
-	sample.DstPeerIP = snap.TargetAddr
-	sample.SrcConnected = snap.State == "FLOW" || snap.State == "IDLE"
-	sample.DstConnected = snap.State == "FLOW" || snap.LastDownstreamUnix > 0
-	sample.SrcMbps = snap.UpstreamMbps
-	sample.DstMbps = snap.UpstreamMbps // L4 passthrough forwards full media stream to decoder
-	sample.SrcPackets = int64(snap.UpstreamPackets)
-	sample.DstPackets = int64(snap.DownstreamPackets)
-	sample.SrcBytes = int64(snap.UpstreamMbps * 125000 * float64(maxInt(c.cfg.SampleIntervalSec, 1)))
-	sample.DstBytes = sample.SrcBytes
-	sample.SrcRetrans = int64(snap.RetransPackets)
-	sample.SrcDropped = int64(snap.DropReqPackets)
-	sample.DstNAKCount = int64(snap.NAKLostPackets)
-	sample.SrcReconnects = int64(snap.Handshakes)
-	return sample
-}
-
-func maxInt(a, b int) int {
-	if a > b {
-		return a
-	}
-	return b
-}
-
 // collectDemo generates realistic bidirectional broadcast telemetry (including a periodic
 // primary-path dip protected by a healthy backup path) for offline preview and UI testing.
 func (c *Collector) collectDemo(sheet config.EventSheet) (model.NodeLiveStatus, []model.ChannelSample) {
@@ -598,13 +493,18 @@ func (c *Collector) collectDemo(sheet config.EventSheet) (model.NodeLiveStatus, 
 				Timestamp:      now.Unix(),
 				NodeID:         c.cfg.NodeID,
 				ChannelID:      leg.ChannelID,
-				Mode:           leg.Mode,
+				Mode:           model.ModeSRTRelay,
 				ProcessState:   procState,
 				RestartCount:   0,
 				UptimeSec:      uptime,
+				EngineVersion:  "4.0.0-demo",
 				HasNativeStats: !stopped,
-				Encrypted:      leg.Mode == model.ModeUDPPassthrough,
 				PathMedium:     "WAN",
+				SrcBufReqBytes: 33554432,
+				SrcBufEffBytes: 33554432,
+				DstBufReqBytes: 33554432,
+				DstBufEffBytes: 33554432,
+				QueueCap:       512,
 			}
 
 			if !stopped && grp.ExpectedActive {
@@ -616,37 +516,37 @@ func (c *Collector) collectDemo(sheet config.EventSheet) (model.NodeLiveStatus, 
 				s.DstMbps = baseRate + jitter
 				s.SrcPackets = int64(s.SrcMbps * 180)
 				s.DstPackets = int64(s.DstMbps * 180)
+				s.AppSentPkts = s.DstPackets
 				s.SrcBytes = int64(s.SrcMbps * 250000)
 				s.DstBytes = int64(s.DstMbps * 250000)
-				if leg.Mode != model.ModeUDPPassthrough {
-					s.SrcRTTMs = 38.0 + 4.0*math.Sin(elapsed/7.0+float64(idx))
-					s.DstRTTMs = 46.0 + 5.0*math.Cos(elapsed/9.0+float64(idx))
-					s.SrcBufMs = 44.0 + 6.0*math.Sin(elapsed/8.0+float64(idx))
-					s.DstBufMs = 15.0 + 3.0*math.Cos(elapsed/9.0+float64(idx))
-					s.SrcTSBPDMs = 250
-					s.SrcLinkBWMbps = 45.0 + 4.5*math.Sin(elapsed/18.0+float64(idx))
-					s.DstLinkBWMbps = 42.0 + 3.5*math.Cos(elapsed/20.0+float64(idx))
-					s.SrcMaxBWMbps = 1000
-					s.DstMaxBWMbps = 1000
-					if idx%2 == 0 {
-						s.VideoFPS = 59.94
-					} else {
-						s.VideoFPS = 50
-					}
-					s.VideoResolution = "1920x1080"
-					s.VideoCodec = "H.264"
-					s.AudioCodec = "AAC"
-					s.AudioSampleRate = 48000
-					s.AudioChannels = "stereo"
-					if idx%3 == 0 {
-						s.AudioBitrateKbps = 256
-						s.AudioTracks = 2
-						s.AudioDetail = "音轨 #1: AAC · 48 kHz · stereo · 256 kb/s\n音轨 #2: AAC · 48 kHz · stereo · 192 kb/s"
-					} else {
-						s.AudioBitrateKbps = 192
-						s.AudioTracks = 1
-						s.AudioDetail = "音轨 #1: AAC · 48 kHz · stereo · 192 kb/s"
-					}
+				s.AppSentBytes = s.DstBytes
+				s.SrcRTTMs = 38.0 + 4.0*math.Sin(elapsed/7.0+float64(idx))
+				s.DstRTTMs = 46.0 + 5.0*math.Cos(elapsed/9.0+float64(idx))
+				s.SrcBufMs = 44.0 + 6.0*math.Sin(elapsed/8.0+float64(idx))
+				s.DstBufMs = 15.0 + 3.0*math.Cos(elapsed/9.0+float64(idx))
+				s.SrcTSBPDMs = 250
+				s.SrcLinkBWMbps = 45.0 + 4.5*math.Sin(elapsed/18.0+float64(idx))
+				s.DstLinkBWMbps = 42.0 + 3.5*math.Cos(elapsed/20.0+float64(idx))
+				s.SrcMaxBWMbps = 1000
+				s.DstMaxBWMbps = 1000
+				if idx%2 == 0 {
+					s.VideoFPS = 59.94
+				} else {
+					s.VideoFPS = 50
+				}
+				s.VideoResolution = "1920x1080"
+				s.VideoCodec = "H.264"
+				s.AudioCodec = "AAC"
+				s.AudioSampleRate = 48000
+				s.AudioChannels = "stereo"
+				if idx%3 == 0 {
+					s.AudioBitrateKbps = 256
+					s.AudioTracks = 2
+					s.AudioDetail = "音轨 #1: AAC · 48 kHz · stereo · 256 kb/s\n音轨 #2: AAC · 48 kHz · stereo · 192 kb/s"
+				} else {
+					s.AudioBitrateKbps = 192
+					s.AudioTracks = 1
+					s.AudioDetail = "音轨 #1: AAC · 48 kHz · stereo · 192 kb/s"
 				}
 
 				// Show ARQ recovery with 0 unrecovered drops on healthy routes so Recovered vs Dropped is clear
@@ -662,18 +562,11 @@ func (c *Collector) collectDemo(sheet config.EventSheet) (model.NodeLiveStatus, 
 				if grp.ID == "cam2" {
 					s.SrcRTTMs = 52.0 + 2.0*math.Sin(elapsed/6.0)
 				}
-				// Healthy baseline retrans/NAK on Mode B passthrough
-				if leg.Mode == model.ModeUDPPassthrough {
-					s.SrcRetrans = 2
-					s.DstNAKCount = 2
-					s.SrcDropped = 0
-				}
 
-				// Simulate Mode B DropReq degradation right before hard outage, and 20s failover window
+				// Simulate primary path degradation right before hard outage, and 20s failover window
 				if grp.ID == "en-pgm" && leg.Role == "primary" {
 					if cycle >= 25 && cycle < 40 {
 						s.SrcRetrans = 24
-						s.DstNAKCount = 16
 						s.SrcDropped = 2
 					} else if cycle >= 40 && cycle <= 62 {
 						s.SrcMbps = 0
@@ -683,7 +576,6 @@ func (c *Collector) collectDemo(sheet config.EventSheet) (model.NodeLiveStatus, 
 						s.SrcBytes = 0
 						s.DstBytes = 0
 						s.SrcRetrans = 0
-						s.DstNAKCount = 0
 						s.SrcDropped = 0
 						s.SrcConnected = false
 					}

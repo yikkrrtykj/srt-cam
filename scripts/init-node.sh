@@ -22,7 +22,7 @@ SYSCTL_FILE="${SRT_CAM_SYSCTL_FILE:-/etc/sysctl.d/98-srt-cam.conf}"
 
 usage() {
   cat <<'EOF'
-Usage: bash scripts/init-v2-node.sh [options]
+Usage: bash scripts/init-node.sh [options]
   --node-id <id>          Node ID (default: vps-1)
   --name <label>          Display name (default: <node-id>)
   --region <label>        Server region label (e.g. Singapore, LosAngeles)
@@ -102,10 +102,10 @@ SYSCTL
 
   if [[ "${EUID:-$(id -u)}" -ne 0 ]] && ! command -v sudo >/dev/null 2>&1; then
     if [[ "$strict" -eq 1 ]]; then
-      echo "[srt-cam] 错误：应用内核网络优化需要 root 权限，请使用 sudo bash scripts/init-v2-node.sh --tune-only" >&2
+      echo "[srt-cam] 错误：应用内核网络优化需要 root 权限，请使用 sudo bash scripts/init-node.sh --tune-only" >&2
       return 1
     fi
-    echo "[srt-cam] 提示：当前非 root 且未安装 sudo，跳过内核网络优化（可稍后以 root 执行 bash scripts/init-v2-node.sh --tune-only）。"
+    echo "[srt-cam] 提示：当前非 root 且未安装 sudo，跳过内核网络优化（可稍后以 root 执行 bash scripts/init-node.sh --tune-only）。"
     return 0
   fi
 
@@ -254,7 +254,6 @@ cfg = {
         "udp_buf_drop_trigger": 10,
     },
     "peers": [],
-    "passthroughs": [],
     "previews": [],
 }
 with open(out_path, "w", encoding="utf-8") as f:
@@ -305,7 +304,7 @@ cat <<EOF
 
 如需手动启动 10 路中转通道与控制台（或直接加 --up 参数一键拉起）：
   # 0. 应用 VPS 内核网络优化 (32MB UDP 缓冲上限 + 队列 + FQ/BBR)
-  sudo bash scripts/init-v2-node.sh --tune-only
+  sudo bash scripts/init-node.sh --tune-only
 
   # 1. 启动全部 10 路 SRT 中转容器 (推流 UDP 20001-20010 / 拉流 UDP 21001-21010)
   docker compose -f deploy/docker-compose.v2.yml up -d --build

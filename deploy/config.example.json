@@ -51,13 +51,6 @@
       "api_token": "REPLACE_WITH_RANDOM_32_CHAR_CLUSTER_TOKEN"
     }
   ],
-  "passthroughs": [
-    {
-      "channel_id": "srt-pass1",
-      "metrics_url": "http://127.0.0.1:19101/stats",
-      "container": "srt-pass1"
-    }
-  ],
   "previews": []
 }
 

@@ -113,7 +113,7 @@ export function RouteThumbnail({ leg, label, variant = "mini", className }: Prop
 
         if (res.status === 204) {
           replaceImgSrc(null);
-          if (leg.mode === "udp-passthrough" || s.encrypted) {
+          if (s.encrypted) {
             delayMs = 30000;
           } else if (allowFastRetry) {
             delayMs = 2000;

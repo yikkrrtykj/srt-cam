@@ -309,8 +309,13 @@ func seedDemoHistory(ctx context.Context, store *storage.Store, cfg config.NodeC
 					RestartCount:   0,
 					UptimeSec:      86400 * 4,
 					HasNativeStats: true,
-					Encrypted:      leg.Mode == model.ModeUDPPassthrough,
+					EngineVersion:  "v4-demo",
 					PathMedium:     "WAN",
+					SrcBufReqBytes: 33554432,
+					SrcBufEffBytes: 33554432,
+					DstBufReqBytes: 33554432,
+					DstBufEffBytes: 33554432,
+					QueueCap:       512,
 				}
 				if grp.ExpectedActive {
 					s.SrcPeerIP = srcPeerIP
@@ -323,30 +328,30 @@ func seedDemoHistory(ctx context.Context, store *storage.Store, cfg config.NodeC
 					s.DstPackets = int64(s.DstMbps * 450)
 					s.SrcBytes = int64(s.SrcMbps * 625000)
 					s.DstBytes = int64(s.DstMbps * 625000)
-					if leg.Mode != model.ModeUDPPassthrough {
-						s.SrcRTTMs = 39.0 + 4.0*math.Sin(t/25.0+float64(idx))
-						s.DstRTTMs = 47.0 + 5.0*math.Cos(t/28.0+float64(idx))
-						s.SrcBufMs = 48.0 + 8.0*math.Sin(t/18.0+float64(idx))
-						s.DstBufMs = 16.0 + 4.0*math.Cos(t/20.0+float64(idx))
-						s.SrcTSBPDMs = 250
-						s.SrcLinkBWMbps = 46.0 + 4.0*math.Sin(t/50.0+float64(idx))
-						s.DstLinkBWMbps = 43.0 + 3.5*math.Cos(t/55.0+float64(idx))
-						s.SrcMaxBWMbps = 1000
-						s.DstMaxBWMbps = 1000
-						if idx%2 == 0 {
-							// Simulate subtle 59 / 59.94 / 60 fps encoder cadence shifts for demo chart clarity
-							phase := (ts / 60) % 5
-							switch phase {
-							case 1:
-								s.VideoFPS = 60.0
-							case 3:
-								s.VideoFPS = 59.0
-							default:
-								s.VideoFPS = 59.94
-							}
-						} else {
-							s.VideoFPS = 50.0
+					s.AppSentPkts = s.DstPackets
+					s.AppSentBytes = s.DstBytes
+					s.SrcRTTMs = 39.0 + 4.0*math.Sin(t/25.0+float64(idx))
+					s.DstRTTMs = 47.0 + 5.0*math.Cos(t/28.0+float64(idx))
+					s.SrcBufMs = 48.0 + 8.0*math.Sin(t/18.0+float64(idx))
+					s.DstBufMs = 16.0 + 4.0*math.Cos(t/20.0+float64(idx))
+					s.SrcTSBPDMs = 250
+					s.SrcLinkBWMbps = 46.0 + 4.0*math.Sin(t/50.0+float64(idx))
+					s.DstLinkBWMbps = 43.0 + 3.5*math.Cos(t/55.0+float64(idx))
+					s.SrcMaxBWMbps = 1000
+					s.DstMaxBWMbps = 1000
+					if idx%2 == 0 {
+						// Simulate subtle 59 / 59.94 / 60 fps encoder cadence shifts for demo chart clarity
+						phase := (ts / 60) % 5
+						switch phase {
+						case 1:
+							s.VideoFPS = 60.0
+						case 3:
+							s.VideoFPS = 59.0
+						default:
+							s.VideoFPS = 59.94
 						}
+					} else {
+						s.VideoFPS = 50.0
 					}
 
 					if grp.ID == "id-pgm" {
@@ -356,7 +361,6 @@ func seedDemoHistory(ctx context.Context, store *storage.Store, cfg config.NodeC
 					if grp.ID == "en-pgm" && leg.Role == "primary" {
 						if ts >= incidentStart-30 && ts < incidentStart {
 							s.SrcRetrans = 24
-							s.DstNAKCount = 16
 							s.SrcDropped = 2
 						} else if ts >= incidentStart && ts <= incidentEnd {
 							s.SrcConnected = false
@@ -402,7 +406,7 @@ func seedDemoHistory(ctx context.Context, store *storage.Store, cfg config.NodeC
 		NodeID:        cfg.NodeID,
 		SignalGroupID: "en-pgm",
 		SignalName:    "EN-PGM",
-		ChannelID:     "srt-pass1",
+		ChannelID:     "srt-cam1",
 		Role:          "primary",
 		Severity:      model.SeverityDegradedProtected,
 		FaultCode:     model.FaultUpstreamOffline,

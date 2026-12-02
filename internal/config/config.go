@@ -29,7 +29,6 @@ type NodeConfig struct {
 	Feishu            FeishuConfig     `json:"feishu"`
 	Thresholds        ThresholdConfig  `json:"thresholds"`
 	Peers             []PeerNodeConfig `json:"peers"`
-	Passthroughs      []PassTarget     `json:"passthroughs"`
 	Previews          []PreviewTarget  `json:"previews,omitempty"`
 	DemoMode          bool             `json:"demo_mode,omitempty"`
 }
@@ -44,12 +43,12 @@ type AuthConfig struct {
 
 // FeishuConfig configures Feishu custom bot webhook notifications.
 type FeishuConfig struct {
-	Enabled         bool   `json:"enabled"`
-	WebhookURL      string `json:"webhook_url"`
-	Secret          string `json:"secret,omitempty"`
-	DebounceSec     int    `json:"debounce_sec"`
-	CooldownSec     int    `json:"cooldown_sec"`
-	WatchdogSec     int    `json:"watchdog_sec"` // backup node triggers direct alert if primary unreachable
+	Enabled          bool   `json:"enabled"`
+	WebhookURL       string `json:"webhook_url"`
+	Secret           string `json:"secret,omitempty"`
+	DebounceSec      int    `json:"debounce_sec"`
+	CooldownSec      int    `json:"cooldown_sec"`
+	WatchdogSec      int    `json:"watchdog_sec"` // backup node triggers direct alert if primary unreachable
 	DashboardBaseURL string `json:"dashboard_base_url,omitempty"`
 }
 
@@ -71,13 +70,6 @@ type PeerNodeConfig struct {
 	PublicIP    string `json:"public_ip"`
 	APIURL      string `json:"api_url"`
 	APIToken    string `json:"api_token"`
-}
-
-// PassTarget configures a local Mode B srt-passd metrics endpoint to poll on this VPS.
-type PassTarget struct {
-	ChannelID  string `json:"channel_id"`  // e.g., "srt-pass1"
-	MetricsURL string `json:"metrics_url"` // e.g., "http://127.0.0.1:19101/stats"
-	Container  string `json:"container,omitempty"`
 }
 
 // PreviewTarget configures optional low-CPU keyframe thumbnail snapshots for a channel.
@@ -128,7 +120,7 @@ func (g SignalGroupConfig) IsEnabled() bool {
 type LegConfig struct {
 	Role       string            `json:"role"`       // primary, backup, single
 	NodeID     string            `json:"node_id"`    // matches NodeConfig.NodeID or Peer.NodeID
-	ChannelID  string            `json:"channel_id"` // e.g., "srt-cam5" or "srt-pass1"
+	ChannelID  string            `json:"channel_id"` // e.g., "srt-cam1" .. "srt-cam10"
 	Mode       model.ChannelMode `json:"mode"`
 	Carrier    string            `json:"carrier"`    // e.g., "电信", "联通", "备用公网"
 	SrcDevice  string            `json:"src_device"` // e.g., "上海Encoder#1(主) Out1"
@@ -314,9 +306,8 @@ func ValidateEventSheet(sheet EventSheet) error {
 				usedPorts[inPortKey] = fmt.Sprintf("信号「%s」", g.Name)
 			}
 
-			// For Mode A (srt-relay), out_port is also bound locally on the VPS and must be unique.
-			// For Mode B (udp-passthrough), out_port is the remote studio decoder port, not bound on VPS.
-			if leg.Mode == model.ModeSRTRelay && leg.OutPort != 0 {
+			// out_port is bound locally on the VPS and must be unique per node.
+			if leg.OutPort != 0 {
 				if leg.OutPort < 1 || leg.OutPort > 65535 {
 					return fmt.Errorf("信号「%s」的拉流端口 %d 超出有效范围 (1-65535)", g.Name, leg.OutPort)
 				}
@@ -358,8 +349,8 @@ func validateEventSheetStructure(sheet EventSheet) error {
 			if leg.NodeID == "" || leg.ChannelID == "" {
 				return fmt.Errorf("signal_group %q leg[%d]: node_id and channel_id are required", g.ID, lidx)
 			}
-			if leg.Mode != model.ModeSRTRelay && leg.Mode != model.ModeUDPPassthrough {
-				return fmt.Errorf("signal_group %q leg[%d]: invalid mode %q", g.ID, lidx, leg.Mode)
+			if leg.Mode != model.ModeSRTRelay {
+				return fmt.Errorf("signal_group %q leg[%d]: unsupported mode %q (only srt-relay is supported in V4)", g.ID, lidx, leg.Mode)
 			}
 			roleCounts[leg.Role]++
 		}
