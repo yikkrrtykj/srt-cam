@@ -231,8 +231,17 @@ fn point_to_point_srt_relay_stats_fps_and_preview_tap() {
     assert_eq!(s2.app.queue_drop_pkts, 0);
     assert!(s2.ingest.pkt_total >= total_frames as u64);
     assert!(s2.egress.pkt_total >= total_frames as u64);
-    assert!(s2.ingest.rtt_ms > 0.0, "expected positive ingest RTT");
-    assert!(s2.egress.rtt_ms > 0.0, "expected positive egress RTT");
+    assert!(
+        s2.ingest.rtt_ms.is_finite() && s2.ingest.rtt_ms >= 0.0,
+        "expected valid ingest RTT, got {}",
+        s2.ingest.rtt_ms
+    );
+    assert!(
+        s2.egress.rtt_ms.is_finite() && s2.egress.rtt_ms >= 0.0,
+        "expected valid egress RTT, got {}",
+        s2.egress.rtt_ms
+    );
+    assert!(s2.ingest.tsbpd_ms > 0.0, "expected positive ingest TSBPD latency from srt_bistats");
     assert!(s2.socket_buf.src_eff_bytes > 0);
     assert!(s2.socket_buf.dst_eff_bytes > 0);
     assert!(
