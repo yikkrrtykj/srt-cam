@@ -1,0 +1,48 @@
+# SRT-CAM V4 Native Rust + Haivision libsrt 1.5.4 (ENABLE_BONDING=ON) Point-to-Point Media Engine
+# - Single native binary (`srt-engine`) per channel container (1 container = 1 channel = 1 blast radius).
+# - Zero local UDP hops, inline B-frame-safe PTS FPS metering, on-demand /v1/ts preview tap,
+#   and native libsrt srt_bistats / srt_group_data / socket-buffer verification on loopback /v1/stats.
+
+FROM rust:1-bookworm AS builder
+
+ARG SRT_VERSION=v1.5.4
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      build-essential cmake pkg-config git ca-certificates libssl-dev tclsh \
+ && rm -rf /var/lib/apt/lists/*
+
+# 1. Build Haivision libsrt 1.5.4 with native SRT Bonding enabled
+WORKDIR /src
+RUN git clone --depth 1 --branch "${SRT_VERSION}" https://github.com/Haivision/srt.git \
+ && cmake -S srt -B srt/build \
+      -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+      -DCMAKE_BUILD_TYPE=Release \
+      -DCMAKE_INSTALL_PREFIX=/usr/local \
+      -DENABLE_APPS=OFF \
+      -DENABLE_BONDING=ON \
+      -DENABLE_SHARED=ON \
+      -DENABLE_STATIC=OFF \
+      -DENABLE_UNITTESTS=OFF \
+ && cmake --build srt/build -j"$(nproc)" \
+ && cmake --install srt/build \
+ && ldconfig
+
+# 2. Build Rust srt-engine release binary linked directly against libsrt 1.5.4
+WORKDIR /src/engine
+COPY engine/Cargo.toml engine/Cargo.lock* ./
+COPY engine/srt-sys ./srt-sys
+COPY engine/srt-engine ./srt-engine
+RUN cargo build --release --bin srt-engine
+
+FROM debian:bookworm-slim
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends libssl3 libstdc++6 ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
+
+COPY --from=builder /usr/local/lib/libsrt.so* /usr/local/lib/
+COPY --from=builder /src/engine/target/release/srt-engine /usr/local/bin/srt-engine
+RUN ldconfig
+
+ENTRYPOINT ["/usr/local/bin/srt-engine"]

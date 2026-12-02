@@ -1,6 +1,6 @@
-.PHONY: test test-scripts test-go web-build build demo clean
+.PHONY: test test-scripts test-go test-rust web-build build build-engine demo clean
 
-test: test-scripts test-go
+test: test-scripts test-go test-rust
 
 test-scripts:
 	bash -n scripts/init-node.sh
@@ -8,6 +8,15 @@ test-scripts:
 test-go:
 	go vet ./...
 	go test -race -count=1 ./...
+
+test-rust:
+	cd engine && cargo test --workspace
+
+build-engine:
+	cd engine && cargo build --release --bin srt-engine
+	mkdir -p bin
+	cp engine/target/release/srt-engine bin/srt-engine
+	@echo "PASS: built Rust media engine -> bin/srt-engine"
 
 web-build:
 	cd web && npm install && npm run build
@@ -22,4 +31,4 @@ demo: build
 	./bin/srt-camd --demo --events deploy/event-sheet.example.json --listen 127.0.0.1:8080
 
 clean:
-	rm -rf bin
+	rm -rf bin engine/target

@@ -1,0 +1,9 @@
+[package]
+name = "srt-sys"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+links = "srt"
+
+[dependencies]
+libc = "0.2"
