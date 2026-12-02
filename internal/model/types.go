@@ -161,27 +161,53 @@ type LegTelemetry struct {
 	SampledAtMs int64  `json:"sampled_at_ms,omitempty"`
 }
 
+// AppIntervalAccounting measures the signed changes in queued and in-flight data
+// and the residual of the interval conservation equation.
+type AppIntervalAccounting struct {
+	PendingDeltaPkts  int64 `json:"pending_delta_pkts"`
+	PendingDeltaBytes int64 `json:"pending_delta_bytes"`
+	PktImbalance      int64 `json:"pkt_imbalance"`
+	ByteImbalance     int64 `json:"byte_imbalance"`
+}
+
+// TSIntervalCounters contains event totals for a history interval.
+type TSIntervalCounters struct {
+	TSPackets           int64 `json:"ts_packets"`
+	CCErrors            int64 `json:"cc_errors"`
+	SyncErrors          int64 `json:"sync_errors"`
+	TEIErrors           int64 `json:"tei_errors"`
+	DuplicatePackets    int64 `json:"duplicate_packets"`
+	DiscontinuityEvents int64 `json:"discontinuity_events"`
+	AdaptationOnlyPkts  int64 `json:"adaptation_only_pkts"`
+	NullPackets         int64 `json:"null_packets"`
+	NonTSPayloads       int64 `json:"non_ts_payloads"`
+	PartialTSBytes      int64 `json:"partial_ts_bytes"`
+}
+
 // TimelineBucket describes an aggregate with state copied from its latest
 // observation and fault metadata selected independently by severity.
 type TimelineBucket struct {
-	Samples         int   `json:"samples"`
-	NativeSamples   int   `json:"native_samples"`
-	LatestTS        int64 `json:"latest_ts"`
-	FaultTS         int64 `json:"fault_ts"`
-	InstanceChanged bool  `json:"instance_changed,omitempty"`
+	IngestTS        *TSIntervalCounters `json:"ingest_ts,omitempty"`
+	EgressTS        *TSIntervalCounters `json:"egress_ts,omitempty"`
+	Samples         int                 `json:"samples"`
+	NativeSamples   int                 `json:"native_samples"`
+	LatestTS        int64               `json:"latest_ts"`
+	FaultTS         int64               `json:"fault_ts"`
+	InstanceChanged bool                `json:"instance_changed,omitempty"`
 }
 
 // ChannelSample is a single point-in-time telemetry snapshot for one physical channel leg.
 // It powers Layer 1 (upstream), Layer 2 (process/host), Layer 3 (downstream), and Layer 4 (diagnosis).
 type ChannelSample struct {
-	ProtocolCountersVersion int             `json:"protocol_counters_version,omitempty"`
-	SrcProtocolPackets      int64           `json:"src_protocol_packets,omitempty"`
-	DstProtocolPackets      int64           `json:"dst_protocol_packets,omitempty"`
-	TimelineBucket          *TimelineBucket `json:"timeline_bucket,omitempty"`
-	Timestamp               int64           `json:"ts"`
-	NodeID                  string          `json:"node_id"`
-	ChannelID               string          `json:"channel_id"` // e.g., "srt-cam1"
-	Mode                    ChannelMode     `json:"mode"`
+	AppIntervalAccounting   *AppIntervalAccounting `json:"app_interval_accounting,omitempty"`
+	ProtocolCountersVersion int                    `json:"protocol_counters_version,omitempty"`
+	SrcProtocolPackets      int64                  `json:"src_protocol_packets,omitempty"`
+	DstProtocolPackets      int64                  `json:"dst_protocol_packets,omitempty"`
+	TimelineBucket          *TimelineBucket        `json:"timeline_bucket,omitempty"`
+	Timestamp               int64                  `json:"ts"`
+	NodeID                  string                 `json:"node_id"`
+	ChannelID               string                 `json:"channel_id"` // e.g., "srt-cam1"
+	Mode                    ChannelMode            `json:"mode"`
 
 	// Layer 2: container / process health & data freshness timestamps
 	ProcessState  string        `json:"process_state"` // running, exited, restarting, not_found

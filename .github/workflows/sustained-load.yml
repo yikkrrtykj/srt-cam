@@ -8,19 +8,35 @@ on:
       - engine/srt-engine/tests/qualification_load.rs
       - tests/compare-load.sh
 jobs:
+  profiles:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.select.outputs.matrix }}
+    steps:
+      - id: select
+        env:
+          PREVIEW_ONLY: ${{ contains(github.event.head_commit.message, 'Load profile: preview-only') }}
+        run: |
+          profiles='[
+            {"name":"one-10","channels":1,"mbps":10,"seconds":60,"stats_ms":2000,"preview":0},
+            {"name":"ten-10","channels":10,"mbps":10,"seconds":1800,"stats_ms":2000,"preview":0},
+            {"name":"ten-20","channels":10,"mbps":20,"seconds":1800,"stats_ms":2000,"preview":0},
+            {"name":"ten-10-preview","channels":10,"mbps":10,"seconds":1800,"stats_ms":2000,"preview":1},
+            {"name":"ten-10-stats-500ms","channels":10,"mbps":10,"seconds":1800,"stats_ms":500,"preview":0}
+          ]'
+          if [[ "$PREVIEW_ONLY" == true ]]; then
+            profiles=$(jq '[.[] | select(.preview == 1)]' <<< "$profiles")
+          fi
+          printf 'matrix=%s\n' "$(jq -c . <<< "$profiles")" >> "$GITHUB_OUTPUT"
   paired-load:
+    needs: profiles
     runs-on: ubuntu-latest
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
         rep: [1, 2, 3]
-        profile:
-          - {name: one-10, channels: 1, mbps: 10, seconds: 60, stats_ms: 2000, preview: 0}
-          - {name: ten-10, channels: 10, mbps: 10, seconds: 1800, stats_ms: 2000, preview: 0}
-          - {name: ten-20, channels: 10, mbps: 20, seconds: 1800, stats_ms: 2000, preview: 0}
-          - {name: ten-10-preview, channels: 10, mbps: 10, seconds: 1800, stats_ms: 2000, preview: 1}
-          - {name: ten-10-stats-500ms, channels: 10, mbps: 10, seconds: 1800, stats_ms: 500, preview: 0}
+        profile: ${{ fromJSON(needs.profiles.outputs.matrix) }}
     name: ${{ matrix.profile.name }} / repeat ${{ matrix.rep }}
     env:
       SRT_BENCH_CHANNELS: ${{ matrix.profile.channels }}

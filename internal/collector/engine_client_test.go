@@ -394,3 +394,34 @@ func TestProtocolCountersAcrossSingleAndGroupSessions(t *testing.T) {
 		}
 	}
 }
+
+func TestApplicationIntervalAccountingRequiresKnownPendingBoundary(t *testing.T) {
+	tr := NewEngineDeltaTracker()
+	tr.nowMs = func() int64 { return 10001 }
+	cur := EngineStats{InstanceID: "instance", SampledAtMs: 10000, SampleSeq: 1,
+		App: EngineAppStats{RxOKPkts: 5, RxOKBytes: 6580, TxOKPkts: 2, TxOKBytes: 2632,
+			QueuePendingPkts: 2, QueuePendingBytes: 2632, InflightPkts: 1, InflightBytes: 1316, ConservationOK: true}}
+	var first model.ChannelSample
+	tr.Apply("cam", cur, &first)
+	if first.AppIntervalAccounting != nil {
+		t.Fatal("initial sample had no opening boundary")
+	}
+
+	cur.SampleSeq++
+	cur.App.TxOKPkts, cur.App.TxOKBytes = 5, 6580
+	cur.App.QueuePendingPkts, cur.App.QueuePendingBytes = 0, 0
+	cur.App.InflightPkts, cur.App.InflightBytes = 0, 0
+	var drained model.ChannelSample
+	tr.Apply("cam", cur, &drained)
+	if got := drained.AppIntervalAccounting; got == nil || got.PendingDeltaPkts != -3 || got.PendingDeltaBytes != -3948 || got.PktImbalance != 0 || got.ByteImbalance != 0 {
+		t.Fatalf("queue drain interval: %+v", got)
+	}
+	cur.SampleSeq++
+	cur.InstanceID = "restarted"
+	cur.App = EngineAppStats{}
+	var restarted model.ChannelSample
+	tr.Apply("cam", cur, &restarted)
+	if restarted.AppIntervalAccounting != nil {
+		t.Fatal("cross-instance interval must have unknown opening boundary")
+	}
+}

@@ -17,36 +17,38 @@ import (
 // v4ExtBlob persists structured V4.0.1 telemetry payloads cleanly alongside numeric SQLite columns
 // without schema bloat, preserving bidirectional Bonding, MPEG-TS CC details, and latency percentiles.
 type v4ExtBlob struct {
-	AppConservationKnown    bool                       `json:"app_conservation_known,omitempty"`
-	ProtocolCountersVersion int                        `json:"protocol_counters_version,omitempty"`
-	SrcProtocolPackets      int64                      `json:"src_protocol_packets,omitempty"`
-	DstProtocolPackets      int64                      `json:"dst_protocol_packets,omitempty"`
-	IngestStats             *model.LegTelemetry        `json:"ingest_stats,omitempty"`
-	EgressStats             *model.LegTelemetry        `json:"egress_stats,omitempty"`
-	StatsStatus             string                     `json:"stats_status,omitempty"`
-	StatsAgeMs              int64                      `json:"stats_age_ms,omitempty"`
-	StatsStale              bool                       `json:"stats_stale,omitempty"`
-	EgressRemoteRcvStatus   string                     `json:"egress_remote_rcv_status,omitempty"`
-	AppQueuePendingPkts     int64                      `json:"app_queue_pending_pkts,omitempty"`
-	AppQueuePendingBytes    int64                      `json:"app_queue_pending_bytes,omitempty"`
-	AppInflightPkts         int64                      `json:"app_inflight_pkts,omitempty"`
-	AppInflightBytes        int64                      `json:"app_inflight_bytes,omitempty"`
-	AppShutdownDropPkts     int64                      `json:"app_shutdown_drop_pkts,omitempty"`
-	AppShutdownDropBytes    int64                      `json:"app_shutdown_drop_bytes,omitempty"`
-	AppPktImbalance         int64                      `json:"app_pkt_imbalance,omitempty"`
-	AppByteImbalance        int64                      `json:"app_byte_imbalance,omitempty"`
-	LastSendError           string                     `json:"last_send_error,omitempty"`
-	LastRxError             string                     `json:"last_rx_error,omitempty"`
-	LastConnectError        string                     `json:"last_connect_error,omitempty"`
-	IngestBonding           *model.BondingGroupStatus  `json:"ingest_bonding,omitempty"`
-	EgressBonding           *model.BondingGroupStatus  `json:"egress_bonding,omitempty"`
-	IngestTS                *model.TSContinuitySample  `json:"ingest_ts,omitempty"`
-	EgressTS                *model.TSContinuitySample  `json:"egress_ts,omitempty"`
-	EngineLatency           *model.EngineLatencySample `json:"engine_latency,omitempty"`
+	AppIntervalAccounting   *model.AppIntervalAccounting `json:"app_interval_accounting,omitempty"`
+	AppConservationKnown    bool                         `json:"app_conservation_known,omitempty"`
+	ProtocolCountersVersion int                          `json:"protocol_counters_version,omitempty"`
+	SrcProtocolPackets      int64                        `json:"src_protocol_packets,omitempty"`
+	DstProtocolPackets      int64                        `json:"dst_protocol_packets,omitempty"`
+	IngestStats             *model.LegTelemetry          `json:"ingest_stats,omitempty"`
+	EgressStats             *model.LegTelemetry          `json:"egress_stats,omitempty"`
+	StatsStatus             string                       `json:"stats_status,omitempty"`
+	StatsAgeMs              int64                        `json:"stats_age_ms,omitempty"`
+	StatsStale              bool                         `json:"stats_stale,omitempty"`
+	EgressRemoteRcvStatus   string                       `json:"egress_remote_rcv_status,omitempty"`
+	AppQueuePendingPkts     int64                        `json:"app_queue_pending_pkts,omitempty"`
+	AppQueuePendingBytes    int64                        `json:"app_queue_pending_bytes,omitempty"`
+	AppInflightPkts         int64                        `json:"app_inflight_pkts,omitempty"`
+	AppInflightBytes        int64                        `json:"app_inflight_bytes,omitempty"`
+	AppShutdownDropPkts     int64                        `json:"app_shutdown_drop_pkts,omitempty"`
+	AppShutdownDropBytes    int64                        `json:"app_shutdown_drop_bytes,omitempty"`
+	AppPktImbalance         int64                        `json:"app_pkt_imbalance,omitempty"`
+	AppByteImbalance        int64                        `json:"app_byte_imbalance,omitempty"`
+	LastSendError           string                       `json:"last_send_error,omitempty"`
+	LastRxError             string                       `json:"last_rx_error,omitempty"`
+	LastConnectError        string                       `json:"last_connect_error,omitempty"`
+	IngestBonding           *model.BondingGroupStatus    `json:"ingest_bonding,omitempty"`
+	EgressBonding           *model.BondingGroupStatus    `json:"egress_bonding,omitempty"`
+	IngestTS                *model.TSContinuitySample    `json:"ingest_ts,omitempty"`
+	EgressTS                *model.TSContinuitySample    `json:"egress_ts,omitempty"`
+	EngineLatency           *model.EngineLatencySample   `json:"engine_latency,omitempty"`
 }
 
 func encodeV4Ext(c model.ChannelSample) string {
 	b := v4ExtBlob{
+		AppIntervalAccounting:   c.AppIntervalAccounting,
 		AppConservationKnown:    c.AppConservationKnown,
 		ProtocolCountersVersion: c.ProtocolCountersVersion,
 		SrcProtocolPackets:      c.SrcProtocolPackets,
@@ -92,6 +94,7 @@ func decodeV4Ext(raw string, c *model.ChannelSample) {
 	c.ProtocolCountersVersion = b.ProtocolCountersVersion
 	c.SrcProtocolPackets = b.SrcProtocolPackets
 	c.DstProtocolPackets = b.DstProtocolPackets
+	c.AppIntervalAccounting = b.AppIntervalAccounting
 	c.AppConservationKnown = b.AppConservationKnown
 	c.IngestStats = b.IngestStats
 	c.EgressStats = b.EgressStats
@@ -497,6 +500,31 @@ WITH samples AS (
 		SUM(CASE WHEN json_extract(ext, '$.protocol_counters_version') = 1 THEN COALESCE(json_extract(ext, '$.src_protocol_packets'), 0) ELSE src_packets END) AS src_protocol_packets,
 		SUM(CASE WHEN json_extract(ext, '$.protocol_counters_version') = 1 THEN COALESCE(json_extract(ext, '$.dst_protocol_packets'), 0) ELSE dst_packets END) AS dst_protocol_packets,
 		MAX(COALESCE(json_extract(ext, '$.protocol_counters_version'), 0)) AS protocol_counters_version,
+		COUNT(json_extract(ext, '$.ingest_ts')) AS ingest_ts_samples,
+		SUM(COALESCE(json_extract(ext, '$.ingest_ts.ts_packets'), 0)) AS ingest_ts_packets,
+		SUM(COALESCE(json_extract(ext, '$.ingest_ts.sync_errors'), 0)) AS ingest_sync_errors,
+		SUM(COALESCE(json_extract(ext, '$.ingest_ts.tei_errors'), 0)) AS ingest_tei_errors,
+		SUM(COALESCE(json_extract(ext, '$.ingest_ts.duplicate_packets'), 0)) AS ingest_duplicate_packets,
+		SUM(COALESCE(json_extract(ext, '$.ingest_ts.discontinuity_events'), 0)) AS ingest_discontinuity_events,
+		SUM(COALESCE(json_extract(ext, '$.ingest_ts.adaptation_only_pkts'), 0)) AS ingest_adaptation_only_pkts,
+		SUM(COALESCE(json_extract(ext, '$.ingest_ts.null_packets'), 0)) AS ingest_null_packets,
+		SUM(COALESCE(json_extract(ext, '$.ingest_ts.non_ts_payloads'), 0)) AS ingest_non_ts_payloads,
+		SUM(COALESCE(json_extract(ext, '$.ingest_ts.partial_ts_bytes'), 0)) AS ingest_partial_ts_bytes,
+		COUNT(json_extract(ext, '$.egress_ts')) AS egress_ts_samples,
+		SUM(COALESCE(json_extract(ext, '$.egress_ts.ts_packets'), 0)) AS egress_ts_packets,
+		SUM(COALESCE(json_extract(ext, '$.egress_ts.sync_errors'), 0)) AS egress_sync_errors,
+		SUM(COALESCE(json_extract(ext, '$.egress_ts.tei_errors'), 0)) AS egress_tei_errors,
+		SUM(COALESCE(json_extract(ext, '$.egress_ts.duplicate_packets'), 0)) AS egress_duplicate_packets,
+		SUM(COALESCE(json_extract(ext, '$.egress_ts.discontinuity_events'), 0)) AS egress_discontinuity_events,
+		SUM(COALESCE(json_extract(ext, '$.egress_ts.adaptation_only_pkts'), 0)) AS egress_adaptation_only_pkts,
+		SUM(COALESCE(json_extract(ext, '$.egress_ts.null_packets'), 0)) AS egress_null_packets,
+		SUM(COALESCE(json_extract(ext, '$.egress_ts.non_ts_payloads'), 0)) AS egress_non_ts_payloads,
+		SUM(COALESCE(json_extract(ext, '$.egress_ts.partial_ts_bytes'), 0)) AS egress_partial_ts_bytes,
+		COUNT(json_extract(ext, '$.app_interval_accounting')) AS interval_samples,
+		SUM(json_extract(ext, '$.app_interval_accounting.pending_delta_pkts')) AS interval_pending_delta_pkts,
+		SUM(json_extract(ext, '$.app_interval_accounting.pending_delta_bytes')) AS interval_pending_delta_bytes,
+		SUM(json_extract(ext, '$.app_interval_accounting.pkt_imbalance')) AS interval_pkt_imbalance,
+		SUM(json_extract(ext, '$.app_interval_accounting.byte_imbalance')) AS interval_byte_imbalance,
 		MAX(queue_peak) AS queue_peak, SUM(ingest_ts_cc_errors) AS ingest_cc, SUM(egress_ts_cc_errors) AS egress_cc,
 		MAX(ingest_ts_cc_errors + egress_ts_cc_errors) AS peak_cc
 	FROM samples GROUP BY bucket_ts
@@ -519,8 +547,32 @@ SELECT a.bucket_ts, l.node_id, l.channel_id, l.mode, l.process_state, l.restart_
 	a.peak_src_lost, a.peak_src_drop, a.peak_dst_drop, a.peak_cc,
 	json_set(l.ext, '$.app_shutdown_drop_pkts', a.shutdown_pkts, '$.app_shutdown_drop_bytes', a.shutdown_bytes,
 		'$.src_protocol_packets', a.src_protocol_packets, '$.dst_protocol_packets', a.dst_protocol_packets,
-		'$.protocol_counters_version', a.protocol_counters_version),
-	a.sample_count, a.native_count, l.ts, f.ts, a.changed_instance
+		'$.protocol_counters_version', a.protocol_counters_version,
+		'$.app_interval_accounting', json(CASE WHEN a.interval_samples = a.sample_count AND NOT a.changed_instance
+			THEN json_object('pending_delta_pkts', a.interval_pending_delta_pkts, 'pending_delta_bytes', a.interval_pending_delta_bytes, 'pkt_imbalance', a.interval_pkt_imbalance, 'byte_imbalance', a.interval_byte_imbalance) END)),
+	a.sample_count, a.native_count, l.ts, f.ts, a.changed_instance,
+	CASE WHEN a.ingest_ts_samples > 0 OR a.ingest_cc > 0 THEN json_object(
+		'ts_packets', a.ingest_ts_packets,
+		'cc_errors', a.ingest_cc,
+		'sync_errors', a.ingest_sync_errors,
+		'tei_errors', a.ingest_tei_errors,
+		'duplicate_packets', a.ingest_duplicate_packets,
+		'discontinuity_events', a.ingest_discontinuity_events,
+		'adaptation_only_pkts', a.ingest_adaptation_only_pkts,
+		'null_packets', a.ingest_null_packets,
+		'non_ts_payloads', a.ingest_non_ts_payloads,
+		'partial_ts_bytes', a.ingest_partial_ts_bytes) END,
+	CASE WHEN a.egress_ts_samples > 0 OR a.egress_cc > 0 THEN json_object(
+		'ts_packets', a.egress_ts_packets,
+		'cc_errors', a.egress_cc,
+		'sync_errors', a.egress_sync_errors,
+		'tei_errors', a.egress_tei_errors,
+		'duplicate_packets', a.egress_duplicate_packets,
+		'discontinuity_events', a.egress_discontinuity_events,
+		'adaptation_only_pkts', a.egress_adaptation_only_pkts,
+		'null_packets', a.egress_null_packets,
+		'non_ts_payloads', a.egress_non_ts_payloads,
+		'partial_ts_bytes', a.egress_partial_ts_bytes) END
 FROM aggregate AS a
 JOIN latest AS l ON l.bucket_ts = a.bucket_ts AND l.rank = 1
 JOIN faults AS f ON f.bucket_ts = a.bucket_ts AND f.rank = 1
@@ -537,6 +589,7 @@ ORDER BY a.bucket_ts ASC`, bucket, bucket, nodeID, channelID, fromTS, toTS)
 		var modeStr, fcStr, extJSON string
 		var srcConn, dstConn, hasStats, enc, bufCap, consOK int
 		var inCC, outCC int64
+		var inHistoryTS, outHistoryTS sql.NullString
 		columns := []any{
 			&c.Timestamp, &c.NodeID, &c.ChannelID, &modeStr, &c.ProcessState, &c.RestartCount, &c.UptimeSec,
 			&srcConn, &c.SrcMbps, &c.SrcRTTMs, &c.SrcPackets, &c.SrcLost, &c.SrcRetrans, &c.SrcDropped, &c.SrcBelated, &c.SrcBytes, &c.SrcBufMs, &c.SrcTSBPDMs, &c.SrcLinkBWMbps, &c.SrcMaxBWMbps, &c.SrcReconnects, &c.SrcPeerIP,
@@ -550,7 +603,7 @@ ORDER BY a.bucket_ts ASC`, bucket, bucket, nodeID, channelID, fromTS, toTS)
 		}
 		if bucket > 1 {
 			h := &model.TimelineBucket{}
-			columns = append(columns, &h.Samples, &h.NativeSamples, &h.LatestTS, &h.FaultTS, &h.InstanceChanged)
+			columns = append(columns, &h.Samples, &h.NativeSamples, &h.LatestTS, &h.FaultTS, &h.InstanceChanged, &inHistoryTS, &outHistoryTS)
 			c.TimelineBucket = h
 		}
 		err := rows.Scan(columns...)
@@ -567,14 +620,24 @@ ORDER BY a.bucket_ts ASC`, bucket, bucket, nodeID, channelID, fromTS, toTS)
 		c.BufCapped = bufCap != 0
 		c.AppConservationOK = consOK != 0
 		decodeV4Ext(extJSON, &c)
-		// In downsampled buckets, preserve summed TS CC errors even if v4_ext_json held one representative row.
-		if inCC > 0 || c.IngestTS != nil {
+		if c.TimelineBucket != nil {
+			if inHistoryTS.Valid {
+				if err := json.Unmarshal([]byte(inHistoryTS.String), &c.TimelineBucket.IngestTS); err != nil {
+					return nil, fmt.Errorf("decode ingest TS history: %w", err)
+				}
+			}
+			if outHistoryTS.Valid {
+				if err := json.Unmarshal([]byte(outHistoryTS.String), &c.TimelineBucket.EgressTS); err != nil {
+					return nil, fmt.Errorf("decode egress TS history: %w", err)
+				}
+			}
+		} else if inCC > 0 || c.IngestTS != nil {
 			if c.IngestTS == nil {
 				c.IngestTS = &model.TSContinuitySample{}
 			}
 			c.IngestTS.CCErrors = inCC
 		}
-		if outCC > 0 || c.EgressTS != nil {
+		if c.TimelineBucket == nil && (outCC > 0 || c.EgressTS != nil) {
 			if c.EgressTS == nil {
 				c.EgressTS = &model.TSContinuitySample{}
 			}

@@ -381,7 +381,9 @@ func TestTimelineUsesCoherentLatestStateAndSeveritySelectedFault(t *testing.T) {
 			{Timestamp: from + 1, InstanceID: "z-old", ProcessState: "running", HasNativeStats: true,
 				StatsStatus: "ok", SrcMbps: 12, AppShutdownDropPkts: 2, AppQueuePendingPkts: 7,
 				FaultCode: model.FaultUpstreamOffline, FaultLayer: "upstream", FaultSummary: "original outage",
-				IngestBonding: &model.BondingGroupStatus{Enabled: true, GroupState: "degraded"}},
+				IngestBonding:         &model.BondingGroupStatus{Enabled: true, GroupState: "degraded"},
+				IngestTS:              &model.TSContinuitySample{TSPackets: 99, CCErrors: 2, SyncErrors: 3, TEIErrors: 5},
+				AppIntervalAccounting: &model.AppIntervalAccounting{PendingDeltaPkts: 7}},
 			{Timestamp: from + 1, InstanceID: "a-new", ProcessState: "running",
 				StatsStatus: "stale", AppShutdownDropPkts: 3, AppQueuePendingPkts: 1,
 				FaultCode: model.FaultStatsStale, FaultLayer: "cloud", FaultSummary: "z-latest stale"},
@@ -404,8 +406,37 @@ func TestTimelineUsesCoherentLatestStateAndSeveritySelectedFault(t *testing.T) {
 			t.Fatalf("span %d incoherent bucket: %+v", span, x)
 		}
 		if h := x.TimelineBucket; h == nil || h.Samples != 2 || h.NativeSamples != 1 || !h.InstanceChanged ||
-			h.LatestTS != from+1 || h.FaultTS != from+1 {
+			h.LatestTS != from+1 || h.FaultTS != from+1 || h.IngestTS == nil ||
+			h.IngestTS.TSPackets != 99 || h.IngestTS.CCErrors != 2 || h.IngestTS.SyncErrors != 3 || h.IngestTS.TEIErrors != 5 ||
+			x.IngestTS != nil || x.AppIntervalAccounting != nil {
 			t.Fatalf("span %d metadata: %+v", span, h)
 		}
+	}
+}
+
+func TestTimelineIntervalAccountingAggregatesSignedPendingChange(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(filepath.Join(t.TempDir(), "interval.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	const start = 1728000000
+	first := model.ChannelSample{
+		Timestamp: start + 1, NodeID: "vps", ChannelID: "cam", InstanceID: "same",
+		AppIntervalAccounting: &model.AppIntervalAccounting{PendingDeltaPkts: 3, PendingDeltaBytes: 3948},
+	}
+	second := first
+	second.Timestamp++
+	second.AppIntervalAccounting = &model.AppIntervalAccounting{PendingDeltaPkts: -2, PendingDeltaBytes: -2632}
+	if err := st.InsertSamples(ctx, model.HostSample{NodeID: "vps", Timestamp: start}, []model.ChannelSample{first, second}); err != nil {
+		t.Fatal(err)
+	}
+	out, err := st.QueryChannelTimeline(ctx, "vps", "cam", start, start+300, 10)
+	if err != nil || len(out) != 1 {
+		t.Fatalf("history: %v %v", out, err)
+	}
+	if got := out[0].AppIntervalAccounting; got == nil || got.PendingDeltaPkts != 1 || got.PendingDeltaBytes != 1316 || got.PktImbalance != 0 || got.ByteImbalance != 0 {
+		t.Fatalf("aggregate interval accounting: %+v", got)
 	}
 }

@@ -117,7 +117,21 @@ export interface ChannelSample {
   protocol_counters_version?: number;
   src_protocol_packets?: number;
   dst_protocol_packets?: number;
-  timeline_bucket?: { samples: number; native_samples: number; latest_ts: number; fault_ts: number; instance_changed?: boolean };
+  timeline_bucket?: {
+    samples: number;
+    native_samples: number;
+    latest_ts: number;
+    fault_ts: number;
+    instance_changed?: boolean;
+    ingest_ts?: Omit<TSContinuitySample, "active_pids" | "has_ts_lock">;
+    egress_ts?: Omit<TSContinuitySample, "active_pids" | "has_ts_lock">;
+  };
+  app_interval_accounting?: {
+    pending_delta_pkts: number;
+    pending_delta_bytes: number;
+    pkt_imbalance: number;
+    byte_imbalance: number;
+  };
   src_connected: boolean;
   src_mbps: number;
   ingest_logical_mbps?: number;

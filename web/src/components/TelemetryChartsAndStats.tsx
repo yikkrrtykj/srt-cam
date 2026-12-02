@@ -49,6 +49,10 @@ function statsUnavailable(s: ChannelSample): boolean {
   return s.fault_code === "NO_NATIVE_STATS" || s.fault_code === "STATS_STALE";
 }
 
+function intervalTS(s: ChannelSample, side: "ingest_ts" | "egress_ts") {
+  return s.timeline_bucket ? s.timeline_bucket[side] : s[side];
+}
+
 function protocolPackets(s: ChannelSample, side: "src" | "dst"): number {
   if (s.protocol_counters_version === 1) return s[`${side}_protocol_packets`] ?? 0;
   return s[`${side}_packets`] ?? 0;
@@ -642,34 +646,34 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
     ? histSamples.reduce((acc, x) => acc + (x.app_connect_errors ?? 0), 0)
     : s.app_connect_errors ?? 0;
   const winInTSPackets = hasHist
-    ? histSamples.reduce((acc, x) => acc + (x.ingest_ts?.ts_packets ?? 0), 0)
+    ? histSamples.reduce((acc, x) => acc + (intervalTS(x, "ingest_ts")?.ts_packets ?? 0), 0)
     : s.ingest_ts?.ts_packets ?? 0;
   const winInTSCC = hasHist
-    ? histSamples.reduce((acc, x) => acc + (x.ingest_ts?.cc_errors ?? 0), 0)
+    ? histSamples.reduce((acc, x) => acc + (intervalTS(x, "ingest_ts")?.cc_errors ?? 0), 0)
     : s.ingest_ts?.cc_errors ?? 0;
   const winInTSSync = hasHist
-    ? histSamples.reduce((acc, x) => acc + (x.ingest_ts?.sync_errors ?? 0), 0)
+    ? histSamples.reduce((acc, x) => acc + (intervalTS(x, "ingest_ts")?.sync_errors ?? 0), 0)
     : s.ingest_ts?.sync_errors ?? 0;
   const winInTSTEI = hasHist
-    ? histSamples.reduce((acc, x) => acc + (x.ingest_ts?.tei_errors ?? 0), 0)
+    ? histSamples.reduce((acc, x) => acc + (intervalTS(x, "ingest_ts")?.tei_errors ?? 0), 0)
     : s.ingest_ts?.tei_errors ?? 0;
   const winInTSDup = hasHist
-    ? histSamples.reduce((acc, x) => acc + (x.ingest_ts?.duplicate_packets ?? 0), 0)
+    ? histSamples.reduce((acc, x) => acc + (intervalTS(x, "ingest_ts")?.duplicate_packets ?? 0), 0)
     : s.ingest_ts?.duplicate_packets ?? 0;
   const winInTSDiscont = hasHist
-    ? histSamples.reduce((acc, x) => acc + (x.ingest_ts?.discontinuity_events ?? 0), 0)
+    ? histSamples.reduce((acc, x) => acc + (intervalTS(x, "ingest_ts")?.discontinuity_events ?? 0), 0)
     : s.ingest_ts?.discontinuity_events ?? 0;
   const winOutTSPackets = hasHist
-    ? histSamples.reduce((acc, x) => acc + (x.egress_ts?.ts_packets ?? 0), 0)
+    ? histSamples.reduce((acc, x) => acc + (intervalTS(x, "egress_ts")?.ts_packets ?? 0), 0)
     : s.egress_ts?.ts_packets ?? 0;
   const winOutTSCC = hasHist
-    ? histSamples.reduce((acc, x) => acc + (x.egress_ts?.cc_errors ?? 0), 0)
+    ? histSamples.reduce((acc, x) => acc + (intervalTS(x, "egress_ts")?.cc_errors ?? 0), 0)
     : s.egress_ts?.cc_errors ?? 0;
   const winOutTSSync = hasHist
-    ? histSamples.reduce((acc, x) => acc + (x.egress_ts?.sync_errors ?? 0), 0)
+    ? histSamples.reduce((acc, x) => acc + (intervalTS(x, "egress_ts")?.sync_errors ?? 0), 0)
     : s.egress_ts?.sync_errors ?? 0;
   const winOutTSTEI = hasHist
-    ? histSamples.reduce((acc, x) => acc + (x.egress_ts?.tei_errors ?? 0), 0)
+    ? histSamples.reduce((acc, x) => acc + (intervalTS(x, "egress_ts")?.tei_errors ?? 0), 0)
     : s.egress_ts?.tei_errors ?? 0;
 
   const hasAppIssues =

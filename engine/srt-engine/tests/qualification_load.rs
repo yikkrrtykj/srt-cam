@@ -1,5 +1,5 @@
 //! Linux loopback load driver for comparing exact srt-engine binaries.
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::process::{Child, Command};
 use std::thread;
@@ -88,22 +88,39 @@ fn ts_message(seq: u64) -> [u8; MESSAGE_BYTES] {
 }
 
 fn open_preview(addr: SocketAddr, deadline: Instant) -> u64 {
-    let mut socket = TcpStream::connect(addr).expect("preview connection");
-    socket.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
-    socket
-        .write_all(b"GET /v1/ts HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-        .unwrap();
-    let mut bytes = 0;
-    let mut buf = [0; 8192];
     while Instant::now() < deadline {
-        match socket.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => bytes += n as u64,
-            Err(e) if matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) => {}
-            Err(e) => panic!("preview read: {e}"),
+        let mut socket = TcpStream::connect(addr).expect("preview connection");
+        socket.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+        socket
+            .write_all(b"GET /v1/ts HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut stream = BufReader::new(socket);
+        let mut line = String::new();
+        stream.read_line(&mut line).expect("preview status line");
+        if line.starts_with("HTTP/1.1 503 ") {
+            thread::sleep(Duration::from_millis(25));
+            continue;
         }
+        assert!(line.starts_with("HTTP/1.1 200 "), "preview status: {line}");
+        loop {
+            line.clear();
+            let n = stream.read_line(&mut line).expect("preview headers");
+            assert!(n > 0, "preview closed before emitting the header delimiter");
+            if line == "\r\n" { break; }
+        }
+        let mut bytes = 0;
+        let mut buf = [0; 8192];
+        while Instant::now() < deadline {
+            match stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => bytes += n as u64,
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) => {}
+                Err(e) => panic!("preview read: {e}"),
+            }
+        }
+        return bytes;
     }
-    bytes
+    0
 }
 
 fn setting(name: &str, default: u64) -> u64 {

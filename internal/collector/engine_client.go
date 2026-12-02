@@ -436,6 +436,18 @@ func (t *EngineDeltaTracker) Apply(channelID string, cur EngineStats, sample *mo
 	sample.AppInflightBytes = int64(cur.App.InflightBytes)
 	sample.AppRxErrors = delta(cur.App.RxErrorsTotal, prev.App.RxErrorsTotal)
 	sample.AppConnectErrors = delta(cur.App.ConnectErrorsTotal, prev.App.ConnectErrorsTotal)
+	if !restarted && cur.InstanceID != "" && cur.InstanceID == prev.InstanceID && cur.App.monotonicSince(prev.App) {
+		pkts := int64(cur.App.QueuePendingPkts+cur.App.InflightPkts) - int64(prev.App.QueuePendingPkts+prev.App.InflightPkts)
+		bytes := int64(cur.App.QueuePendingBytes+cur.App.InflightBytes) - int64(prev.App.QueuePendingBytes+prev.App.InflightBytes)
+		sample.AppIntervalAccounting = &model.AppIntervalAccounting{
+			PendingDeltaPkts:  pkts,
+			PendingDeltaBytes: bytes,
+			PktImbalance: sample.AppRxOKPkts - sample.AppSentPkts - sample.AppSendErrs - sample.AppQueueDrops -
+				sample.AppReconnectFlushPkts - sample.AppShutdownDropPkts - pkts,
+			ByteImbalance: sample.AppRxOKBytes - sample.AppSentBytes - sample.AppSendErrBytes - sample.AppQueueDropBytes -
+				sample.AppReconnectFlushBytes - sample.AppShutdownDropBytes - bytes,
+		}
+	}
 	sample.AppConservationKnown = cur.InstanceID != ""
 	sample.AppConservationOK = cur.App.ConservationOK
 	sample.AppPktImbalance = cur.App.PktImbalance
@@ -609,4 +621,13 @@ func (t *EngineDeltaTracker) Apply(channelID string, cur EngineStats, sample *mo
 		tsCC += sample.EgressTS.CCErrors
 	}
 	sample.PeakTSCCErrors = tsCC
+}
+
+func (a EngineAppStats) monotonicSince(b EngineAppStats) bool {
+	return a.RxOKPkts >= b.RxOKPkts && a.RxOKBytes >= b.RxOKBytes &&
+		a.TxOKPkts >= b.TxOKPkts && a.TxOKBytes >= b.TxOKBytes &&
+		a.TxFailedPkts >= b.TxFailedPkts && a.TxFailedBytes >= b.TxFailedBytes &&
+		a.QueueDropPkts >= b.QueueDropPkts && a.QueueDropBytes >= b.QueueDropBytes &&
+		a.ReconnectFlushPkts >= b.ReconnectFlushPkts && a.ReconnectFlushBytes >= b.ReconnectFlushBytes &&
+		a.ShutdownDropPkts >= b.ShutdownDropPkts && a.ShutdownDropBytes >= b.ShutdownDropBytes
 }
