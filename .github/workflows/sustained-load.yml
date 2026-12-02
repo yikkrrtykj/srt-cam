@@ -15,7 +15,7 @@ jobs:
     steps:
       - id: select
         env:
-          PREVIEW_ONLY: ${{ contains(github.event.head_commit.message, 'Load profile: preview-only') }}
+          PREVIEW_ONLY: ${{ contains(github.event.head_commit.message, 'load-preview-only') }}
         run: |
           profiles='[
             {"name":"one-10","channels":1,"mbps":10,"seconds":60,"stats_ms":2000,"preview":0},
