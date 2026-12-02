@@ -21,6 +21,9 @@ web/dist/assets/
 __pycache__/
 *.pyc
 
+# Rust media engine build artifacts
+engine/target/
+
 # OS / editor noise
 .DS_Store
 *.swp

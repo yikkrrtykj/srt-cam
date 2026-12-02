@@ -1,0 +1,161 @@
+# SRT-CAM V4 Production Compose
+# - Native Rust + Haivision libsrt 1.5.4 (ENABLE_BONDING=ON) point-to-point media engine.
+# - Strict blast-radius isolation: 1 container = 1 channel (srt-cam1..10).
+# - Zero local UDP tee hops: ingest -> bounded ring queue -> egress in-process.
+# - Each channel exposes loopback-only HTTP API on 127.0.0.1:28001..28010
+#   (/v1/stats for monotonic libsrt + app counters, /v1/ts for on-demand preview, /v1/healthz).
+# - Control plane (srt-camd) runs separately via systemd so restarting it never drops live media.
+
+x-srt-engine-base: &srt-engine-base
+  image: local-srt-engine:v4
+  build:
+    context: ..
+    dockerfile: deploy/Dockerfile.engine
+  network_mode: "host"
+  restart: unless-stopped
+  logging:
+    driver: "json-file"
+    options:
+      max-size: "20m"
+      max-file: "3"
+
+services:
+  srt-cam1:
+    <<: *srt-engine-base
+    container_name: srt-cam1
+    command:
+      - "--channel-id=srt-cam1"
+      - "--ingest-listen=:20001"
+      - "--egress-listen=:21001"
+      - "--bonding-mode=auto"
+      - "--rcvbuf=33554432"
+      - "--sndbuf=33554432"
+      - "--latency-ms=250"
+      - "--queue-cap=512"
+      - "--api-listen=127.0.0.1:28001"
+
+  srt-cam2:
+    <<: *srt-engine-base
+    container_name: srt-cam2
+    command:
+      - "--channel-id=srt-cam2"
+      - "--ingest-listen=:20002"
+      - "--egress-listen=:21002"
+      - "--bonding-mode=auto"
+      - "--rcvbuf=33554432"
+      - "--sndbuf=33554432"
+      - "--latency-ms=250"
+      - "--queue-cap=512"
+      - "--api-listen=127.0.0.1:28002"
+
+  srt-cam3:
+    <<: *srt-engine-base
+    container_name: srt-cam3
+    command:
+      - "--channel-id=srt-cam3"
+      - "--ingest-listen=:20003"
+      - "--egress-listen=:21003"
+      - "--bonding-mode=auto"
+      - "--rcvbuf=33554432"
+      - "--sndbuf=33554432"
+      - "--latency-ms=250"
+      - "--queue-cap=512"
+      - "--api-listen=127.0.0.1:28003"
+
+  srt-cam4:
+    <<: *srt-engine-base
+    container_name: srt-cam4
+    command:
+      - "--channel-id=srt-cam4"
+      - "--ingest-listen=:20004"
+      - "--egress-listen=:21004"
+      - "--bonding-mode=auto"
+      - "--rcvbuf=33554432"
+      - "--sndbuf=33554432"
+      - "--latency-ms=250"
+      - "--queue-cap=512"
+      - "--api-listen=127.0.0.1:28004"
+
+  srt-cam5:
+    <<: *srt-engine-base
+    container_name: srt-cam5
+    command:
+      - "--channel-id=srt-cam5"
+      - "--ingest-listen=:20005"
+      - "--egress-listen=:21005"
+      - "--bonding-mode=auto"
+      - "--rcvbuf=33554432"
+      - "--sndbuf=33554432"
+      - "--latency-ms=250"
+      - "--queue-cap=512"
+      - "--api-listen=127.0.0.1:28005"
+
+  srt-cam6:
+    <<: *srt-engine-base
+    container_name: srt-cam6
+    command:
+      - "--channel-id=srt-cam6"
+      - "--ingest-listen=:20006"
+      - "--egress-listen=:21006"
+      - "--bonding-mode=auto"
+      - "--rcvbuf=33554432"
+      - "--sndbuf=33554432"
+      - "--latency-ms=250"
+      - "--queue-cap=512"
+      - "--api-listen=127.0.0.1:28006"
+
+  srt-cam7:
+    <<: *srt-engine-base
+    container_name: srt-cam7
+    command:
+      - "--channel-id=srt-cam7"
+      - "--ingest-listen=:20007"
+      - "--egress-listen=:21007"
+      - "--bonding-mode=auto"
+      - "--rcvbuf=33554432"
+      - "--sndbuf=33554432"
+      - "--latency-ms=250"
+      - "--queue-cap=512"
+      - "--api-listen=127.0.0.1:28007"
+
+  srt-cam8:
+    <<: *srt-engine-base
+    container_name: srt-cam8
+    command:
+      - "--channel-id=srt-cam8"
+      - "--ingest-listen=:20008"
+      - "--egress-listen=:21008"
+      - "--bonding-mode=auto"
+      - "--rcvbuf=33554432"
+      - "--sndbuf=33554432"
+      - "--latency-ms=250"
+      - "--queue-cap=512"
+      - "--api-listen=127.0.0.1:28008"
+
+  srt-cam9:
+    <<: *srt-engine-base
+    container_name: srt-cam9
+    command:
+      - "--channel-id=srt-cam9"
+      - "--ingest-listen=:20009"
+      - "--egress-listen=:21009"
+      - "--bonding-mode=auto"
+      - "--rcvbuf=33554432"
+      - "--sndbuf=33554432"
+      - "--latency-ms=250"
+      - "--queue-cap=512"
+      - "--api-listen=127.0.0.1:28009"
+
+  srt-cam10:
+    <<: *srt-engine-base
+    container_name: srt-cam10
+    command:
+      - "--channel-id=srt-cam10"
+      - "--ingest-listen=:20010"
+      - "--egress-listen=:21010"
+      - "--bonding-mode=auto"
+      - "--rcvbuf=33554432"
+      - "--sndbuf=33554432"
+      - "--latency-ms=250"
+      - "--queue-cap=512"
+      - "--api-listen=127.0.0.1:28010"
