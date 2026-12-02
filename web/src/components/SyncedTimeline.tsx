@@ -308,7 +308,7 @@ export const SyncedTimeline = forwardRef<SyncedTimelineHandle, Props>(function S
           type: "line",
           showSymbol: false,
           itemStyle: { color: "#F1F3F6" },
-          lineStyle: { width: 1.5, type: "dashed", color: "#F1F3F6" },
+          lineStyle: { width: 1.5, color: "#F1F3F6" },
           data: toTimeSeries(primaryLeg.samples, gapThresholdSec, fpsSeriesPoint),
         }
       );
@@ -330,7 +330,7 @@ export const SyncedTimeline = forwardRef<SyncedTimelineHandle, Props>(function S
           type: "line",
           showSymbol: false,
           itemStyle: { color: "#F59E0B" },
-          lineStyle: { width: 1.4, type: "dashed", color: "#F59E0B" },
+          lineStyle: { width: 1.4, color: "#F59E0B" },
           data: toTimeSeries(backupLeg.samples, gapThresholdSec, fpsSeriesPoint),
         }
       );

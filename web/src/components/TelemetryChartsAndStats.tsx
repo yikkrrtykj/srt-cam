@@ -471,7 +471,7 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
         yAxisIndex: 1,
         showSymbol: false,
         itemStyle: { color: COLOR_WHITE },
-        lineStyle: { width: 1.5, type: "dashed", color: COLOR_WHITE },
+        lineStyle: { width: 1.5, color: COLOR_WHITE },
         data: toSeries(samples, gapThresholdSec, (s) => fpsSeriesPoint(s)),
       });
     }
