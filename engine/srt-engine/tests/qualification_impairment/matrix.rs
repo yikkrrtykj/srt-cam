@@ -23,7 +23,7 @@ fn delayed_loss_proxy(
         let mut arrivals = BinaryHeap::new();
         let one_way = Duration::from_millis(rtt_ms / 2);
         let mut sequence = 0;
-        let mut rng = 0x7217_a5d4_3f86_b2c9u64;
+        let mut rng = 0x7217_a5d4_3f86_b2cau64;
         while !stop_c.load(Ordering::Relaxed) {
             for (ingress, socket) in [(true, &front), (false, &back)] {
                 for _ in 0..64 {
@@ -151,6 +151,8 @@ fn run_case(rtt_ms: u64, loss_per_mille: u64) {
     if loss_per_mille == 0 {
         assert_eq!(dropped, 0);
         assert_eq!(received, MESSAGES);
+    } else {
+        assert!(dropped > 0, "nonzero loss profile did not exercise any packet loss");
     }
     drop(sender);
     engine.stop();
