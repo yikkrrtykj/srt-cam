@@ -40,12 +40,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
       - name: Install build dependencies & Haivision libsrt 1.5.4 (ENABLE_BONDING=ON)
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq build-essential cmake pkg-config libssl-dev tclsh
           git clone --depth 1 --branch v1.5.4 https://github.com/Haivision/srt.git /tmp/srt
           cmake -S /tmp/srt -B /tmp/srt/build \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_INSTALL_PREFIX=/usr/local \
             -DENABLE_APPS=OFF \
