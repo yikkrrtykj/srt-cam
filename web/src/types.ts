@@ -30,6 +30,8 @@ export interface BondingMemberStatus {
 }
 
 export interface GroupNativeStatsStatus {
+  valid?: boolean;
+  sampled_at_ms?: number;
   supported: boolean;
   unique_pkts: number;
   unique_bytes: number;
@@ -75,6 +77,10 @@ export interface TSContinuitySample {
 }
 
 export interface LatencyMetricSample {
+  window_ms?: number;
+  last_sample_age_ms?: number;
+  interval_max_ms?: number | null;
+  lifetime_max_ms?: number | null;
   samples_total: number;
   window_samples: number;
   p50_ms?: number | null;
@@ -106,6 +112,12 @@ export interface ChannelSample {
   stats_age_ms?: number;
   stats_stale?: boolean;
   stats_status?: string;
+  ingest_stats?: { status: string; sampled_at_ms?: number };
+  egress_stats?: { status: string; sampled_at_ms?: number };
+  protocol_counters_version?: number;
+  src_protocol_packets?: number;
+  dst_protocol_packets?: number;
+  timeline_bucket?: { samples: number; native_samples: number; latest_ts: number; fault_ts: number; instance_changed?: boolean };
   src_connected: boolean;
   src_mbps: number;
   ingest_logical_mbps?: number;
@@ -159,6 +171,7 @@ export interface ChannelSample {
   app_rx_errors?: number;
   app_connect_errors?: number;
   app_conservation_ok?: boolean;
+  app_conservation_known?: boolean;
   app_pkt_imbalance?: number;
   app_byte_imbalance?: number;
   queue_depth?: number;

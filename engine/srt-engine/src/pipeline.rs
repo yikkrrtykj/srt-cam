@@ -327,9 +327,9 @@ fn ingest_loop(
 
         {
             let mut slot = active_ingest.write().unwrap();
+            telemetry.on_ingest_connected(raw_fd, peer_ip, encrypted, is_group, bonding_mode, buf_inspect);
             *slot = Some(sock);
         }
-        telemetry.on_ingest_connected(raw_fd, peer_ip, encrypted, is_group, bonding_mode, buf_inspect);
         fps_meter.reset();
         ingest_ts.reset_session();
 
@@ -515,9 +515,9 @@ fn run_egress_session(
 
     {
         let mut slot = active_egress.write().unwrap();
+        telemetry.on_egress_connected(raw_fd, peer_ip, encrypted, is_group, bonding_mode, buf_inspect);
         *slot = Some(sock);
     }
-    telemetry.on_egress_connected(raw_fd, peer_ip, encrypted, is_group, bonding_mode, buf_inspect);
 
     while !shutdown.load(Ordering::Relaxed) {
         let st = state_raw(raw_fd);

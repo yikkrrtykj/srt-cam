@@ -45,11 +45,21 @@ const COLOR_AMBER = "#F59E0B";
 const COLOR_CRIMSON = "#EF4444";
 const REALTIME_SYNC_GROUP = "srt-cam-realtime-sync";
 
+function statsUnavailable(s: ChannelSample): boolean {
+  return s.fault_code === "NO_NATIVE_STATS" || s.fault_code === "STATS_STALE";
+}
+
+function protocolPackets(s: ChannelSample, side: "src" | "dst"): number {
+  if (s.protocol_counters_version === 1) return s[`${side}_protocol_packets`] ?? 0;
+  return s[`${side}_packets`] ?? 0;
+}
+
 function srcStatusText(leg: LegLiveView): { label: string; cls: string } {
   if (!leg.node_online) return { label: "服务器离线", cls: "text-[#F87171]" };
   const s = leg.sample;
   if (s.fault_code === "IDLE_EXPECTED_OFF") return { label: "待机", cls: "text-[#8B94A5]" };
   if (s.fault_code === "CLOUD_PROCESS_DOWN") return { label: "通道未启动", cls: "text-[#F87171]" };
+  if (statsUnavailable(s)) return { label: "媒体状态待确认", cls: "text-[#FBBF24]" };
   if (!s.src_connected && s.src_mbps < 0.1) return { label: "未连接", cls: "text-[#F87171]" };
   if (s.src_mbps < 0.1) return { label: "无信号", cls: "text-[#F87171]" };
   if (s.fault_code === "UPSTREAM_DEGRADED") return { label: "推流波动", cls: "text-[#FBBF24]" };
@@ -61,10 +71,11 @@ function dstStatusText(leg: LegLiveView): { label: string; cls: string } {
   const s = leg.sample;
   if (s.fault_code === "IDLE_EXPECTED_OFF") return { label: "待机", cls: "text-[#8B94A5]" };
   if (s.fault_code === "CLOUD_PROCESS_DOWN") return { label: "通道未启动", cls: "text-[#F87171]" };
+  if (statsUnavailable(s)) return { label: "媒体状态待确认", cls: "text-[#FBBF24]" };
   if (s.fault_code === "DOWNSTREAM_OFFLINE") return { label: "待拉流", cls: "text-[#FBBF24]" };
   if (s.dst_mbps < 0.1) return { label: "未连接", cls: "text-[#F87171]" };
   if (s.fault_code === "DOWNSTREAM_DEGRADED") return { label: "拉流波动", cls: "text-[#FBBF24]" };
-  return { label: "正在接收", cls: "text-[#4ADE80]" };
+  return { label: "本机出站有流量", cls: "text-[#4ADE80]" };
 }
 
 function toSeries<T extends { ts: number }>(
@@ -100,8 +111,8 @@ function legRetransMbps(mbps: number, pkts: number, retrans: number, dtSec: numb
 }
 
 function calcRetransMbps(s: ChannelSample, dtSec: number): number {
-  const srcVal = legRetransMbps(s.src_mbps, s.src_packets ?? 0, s.src_retrans, dtSec);
-  const dstVal = legRetransMbps(s.dst_mbps, s.dst_packets ?? 0, s.dst_retrans, dtSec);
+  const srcVal = legRetransMbps(s.src_mbps, protocolPackets(s, "src"), s.src_retrans, dtSec);
+  const dstVal = legRetransMbps(s.dst_mbps, protocolPackets(s, "dst"), s.dst_retrans, dtSec);
   return Number((srcVal + dstVal).toFixed(3));
 }
 
@@ -577,6 +588,9 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
   const winSrcPackets = hasHist
     ? histSamples.reduce((acc, x) => acc + (x.src_packets ?? 0), 0)
     : s.src_packets ?? 0;
+  const winSrcProtocolPackets = hasHist
+    ? histSamples.reduce((acc, x) => acc + protocolPackets(x, "src"), 0)
+    : protocolPackets(s, "src");
   const winSrcBytes = hasHist
     ? histSamples.reduce((acc, x) => acc + (x.src_bytes ?? 0), 0)
     : s.src_bytes ?? 0;
@@ -593,6 +607,9 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
   const winDstPackets = hasHist
     ? histSamples.reduce((acc, x) => acc + (x.dst_packets ?? 0), 0)
     : s.dst_packets ?? 0;
+  const winDstProtocolPackets = hasHist
+    ? histSamples.reduce((acc, x) => acc + protocolPackets(x, "dst"), 0)
+    : protocolPackets(s, "dst");
   const winDstBytes = hasHist
     ? histSamples.reduce((acc, x) => acc + (x.dst_bytes ?? 0), 0)
     : s.dst_bytes ?? 0;
@@ -926,7 +943,8 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
     (s.ingest_path_mbps ?? 0) > 0 && s.src_mbps > 0 && (s.ingest_path_mbps ?? 0) > s.src_mbps * 1.15;
   const showEgressPathRate =
     (s.egress_path_mbps ?? 0) > 0 && s.dst_mbps > 0 && (s.egress_path_mbps ?? 0) > s.dst_mbps * 1.15;
-  const consOK = s.app_conservation_ok !== false && (s.app_pkt_imbalance ?? 0) === 0 && (s.app_byte_imbalance ?? 0) === 0;
+  const consKnown = s.app_conservation_known ?? (!!s.instance_id && s.stats_status === "ok");
+  const consOK = s.app_conservation_ok === true && (s.app_pkt_imbalance ?? 0) === 0 && (s.app_byte_imbalance ?? 0) === 0;
   const lat = s.engine_latency;
 
   return (
@@ -1064,8 +1082,8 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
             </StatRow>
             <StatRow label="网络丢包 / 重传救回">
               <span className="tabular text-[#E6E9EF]">
-                {winSrcLost.toLocaleString()} ({formatPct(winSrcLost, winSrcPackets + winSrcLost)}) /{" "}
-                {winSrcRetrans.toLocaleString()} ({formatPct(winSrcRetrans, winSrcPackets + winSrcLost)})
+                {winSrcLost.toLocaleString()} ({formatPct(winSrcLost, winSrcProtocolPackets + winSrcLost)}) /{" "}
+                {winSrcRetrans.toLocaleString()} ({formatPct(winSrcRetrans, winSrcProtocolPackets + winSrcLost)})
               </span>
             </StatRow>
             <StatRow label={ingestBonding ? "组未恢复弃包 / 迟到包" : "未恢复弃包 / 迟到包"}>
@@ -1184,7 +1202,7 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
             </StatRow>
             <StatRow label="应用层收发守恒闭环">
               <span
-                className={cn("tabular", !consOK || hasAppIssues ? "text-[#F87171] font-medium" : "text-[#E6E9EF]")}
+                className={cn("tabular", (consKnown && !consOK) || hasAppIssues ? "text-[#F87171] font-medium" : "text-[#E6E9EF]")}
                 title="RX = TX_OK + TX_FAILED + QUEUE_DROP + RECONNECT_FLUSH + QUEUE_PENDING + INFLIGHT（tx_ok 仅表示本机 libsrt 已接受发送）"
               >
                 收 {winAppRxOK.toLocaleString()} · 发 {winAppSent.toLocaleString()} · 失败 {winAppSendErrs} · 溢出{" "}
@@ -1192,8 +1210,8 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
                 <span className="ml-1.5 font-normal text-[#757E8F]">
                   · 队列 {s.queue_depth ?? 0}/{s.queue_cap ?? 512} (峰 {winPeakQueue})
                 </span>
-                <span className={cn("ml-1.5 text-[11px]", consOK ? "text-[#4ADE80]" : "text-[#F87171]")}>
-                  {consOK ? "守恒 ✓" : `失衡 ${s.app_pkt_imbalance ?? 0}`}
+                <span className={cn("ml-1.5 text-[11px]", !consKnown ? "text-[#8B94A5]" : consOK ? "text-[#4ADE80]" : "text-[#F87171]")}>
+                  {!consKnown ? "守恒 N/A" : consOK ? "守恒 ✓" : `失衡 ${s.app_pkt_imbalance ?? 0}`}
                 </span>
               </span>
             </StatRow>
@@ -1217,7 +1235,7 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
             )}
             <StatRow label="发端报告丢包 / 重传救回">
               <span className="tabular text-[#E6E9EF]">
-                {winDstLost.toLocaleString()} ({formatPct(winDstLost, winDstPackets)}) /{" "}
+                {winDstLost.toLocaleString()} ({formatPct(winDstLost, winDstProtocolPackets)}) /{" "}
                 {winDstRetrans.toLocaleString()}
               </span>
             </StatRow>
@@ -1310,11 +1328,12 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
               <div key={title} className="rounded border border-[#1E222B] bg-[#0D1014] px-3 py-2">
                 <div className="flex items-center justify-between text-[11px] text-[#8B94A5] mb-1">
                   <span>{title}</span>
-                  <span className="tabular text-[10px] text-[#6F7889]">
-                    {m.samples_total > 0 ? `n=${m.samples_total.toLocaleString()}` : "无样本"}
+                  <span className="tabular text-[10px] text-[#6F7889]" title={m.last_sample_age_ms != null ? `距最近样本 ${m.last_sample_age_ms} ms` : undefined}>
+                    {m.window_samples > 0 ? `${m.window_samples.toLocaleString()} 样本` : "窗口无样本"}
+                    {m.window_ms != null && ` · ${(m.window_ms / 1000).toFixed(1)}s`}
                   </span>
                 </div>
-                <div className="tabular grid grid-cols-4 gap-1 text-[11.5px]">
+                <div className="tabular grid grid-cols-5 gap-1 text-[11.5px]">
                   <div>
                     <div className="text-[10px] text-[#6F7889]">P50</div>
                     <div className="text-[#E6E9EF] font-medium">{formatLatVal(m.p50_ms)}</div>
@@ -1328,8 +1347,12 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
                     <div className="text-[#FBBF24] font-medium">{formatLatVal(m.p99_ms)}</div>
                   </div>
                   <div>
-                    <div className="text-[10px] text-[#6F7889]">Max</div>
-                    <div className="text-[#98A1B0]">{formatLatVal(m.max_ms)}</div>
+                    <div className="text-[10px] text-[#6F7889]">窗口峰值</div>
+                    <div className="text-[#98A1B0]">{formatLatVal(m.interval_max_ms)}</div>
+                  </div>
+                  <div>
+                    <div className="text-[10px] text-[#6F7889]">进程峰值</div>
+                    <div className="text-[#98A1B0]">{formatLatVal(m.lifetime_max_ms ?? m.max_ms)}</div>
                   </div>
                 </div>
               </div>

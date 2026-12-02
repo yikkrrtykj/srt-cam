@@ -3,6 +3,7 @@ package collector
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -15,31 +16,36 @@ import (
 // DefaultStatsStaleThresholdMs marks engine telemetry stale if sampled_at_ms lags fetch time beyond this window.
 const DefaultStatsStaleThresholdMs = 6000
 
+var errInvalidEngineStats = errors.New("invalid srt-engine stats")
+
 // EngineStats matches the JSON payload returned by native Rust srt-engine `GET /v1/stats`.
 // All cumulative totals are monotonic per process instance_id and GET /v1/stats is strictly read-only.
 type EngineStats struct {
-	EngineVersion  string                  `json:"engine_version"`
-	SRTVersion     string                  `json:"srt_version"`
-	InstanceID     string                  `json:"instance_id"`
-	ChannelID      string                  `json:"channel_id"`
-	TSUnix         int64                   `json:"ts_unix"`
-	SampledAtMs    int64                   `json:"sampled_at_ms"`
-	UptimeSec      int64                   `json:"uptime_sec"`
-	SampleSeq      uint64                  `json:"sample_seq"`
-	VideoFPS       float64                 `json:"video_fps"`
-	PreviewViewers int                     `json:"preview_viewers"`
-	Ingest         EngineLegStats          `json:"ingest"`
-	Egress         EngineLegStats          `json:"egress"`
-	IngestBonding  EngineBondingGroup      `json:"ingest_bonding"`
-	EgressBonding  EngineBondingGroup      `json:"egress_bonding"`
-	App            EngineAppStats          `json:"app"`
-	IngestTS       EngineTsCcStats         `json:"ingest_ts"`
-	EgressTS       EngineTsCcStats         `json:"egress_ts"`
-	Latency        EngineLatencyStats      `json:"latency"`
-	SocketBuf      EngineSocketBuf         `json:"socket_buf"`
+	ProtocolCountersVersion uint8              `json:"protocol_counters_version"`
+	EngineVersion           string             `json:"engine_version"`
+	SRTVersion              string             `json:"srt_version"`
+	InstanceID              string             `json:"instance_id"`
+	ChannelID               string             `json:"channel_id"`
+	TSUnix                  int64              `json:"ts_unix"`
+	SampledAtMs             int64              `json:"sampled_at_ms"`
+	UptimeSec               int64              `json:"uptime_sec"`
+	SampleSeq               uint64             `json:"sample_seq"`
+	VideoFPS                float64            `json:"video_fps"`
+	PreviewViewers          int                `json:"preview_viewers"`
+	Ingest                  EngineLegStats     `json:"ingest"`
+	Egress                  EngineLegStats     `json:"egress"`
+	IngestBonding           EngineBondingGroup `json:"ingest_bonding"`
+	EgressBonding           EngineBondingGroup `json:"egress_bonding"`
+	App                     EngineAppStats     `json:"app"`
+	IngestTS                EngineTsCcStats    `json:"ingest_ts"`
+	EgressTS                EngineTsCcStats    `json:"egress_ts"`
+	Latency                 EngineLatencyStats `json:"latency"`
+	SocketBuf               EngineSocketBuf    `json:"socket_buf"`
 }
 
 type EngineLegStats struct {
+	SinglePktTotal       uint64  `json:"single_pkt_total"`
+	SingleByteTotal      uint64  `json:"single_byte_total"`
 	Connected            bool    `json:"connected"`
 	PeerIP               string  `json:"peer_ip"`
 	Encrypted            bool    `json:"encrypted"`
@@ -71,6 +77,8 @@ type EngineLegStats struct {
 }
 
 type EngineGroupNativeStats struct {
+	Valid                bool    `json:"valid"`
+	SampledAtMs          int64   `json:"sampled_at_ms"`
 	Supported            bool    `json:"supported"`
 	UniquePktsTotal      uint64  `json:"unique_pkts_total"`
 	UniqueBytesTotal     uint64  `json:"unique_bytes_total"`
@@ -120,6 +128,9 @@ type EngineBondingMember struct {
 }
 
 type EngineAppStats struct {
+	LegacySentOKPkts    uint64 `json:"sent_ok_pkts"`
+	LegacySentOKBytes   uint64 `json:"sent_ok_bytes"`
+	LegacySendErrPkts   uint64 `json:"send_err_pkts"`
 	RxOKPkts            uint64 `json:"rx_ok_pkts"`
 	RxOKBytes           uint64 `json:"rx_ok_bytes"`
 	TxOKPkts            uint64 `json:"tx_ok_pkts"`
@@ -165,12 +176,16 @@ type EngineTsCcStats struct {
 }
 
 type EngineLatencyMetric struct {
-	SamplesTotal  uint64   `json:"samples_total"`
-	WindowSamples int      `json:"window_samples"`
-	P50Ms         *float64 `json:"p50_ms,omitempty"`
-	P95Ms         *float64 `json:"p95_ms,omitempty"`
-	P99Ms         *float64 `json:"p99_ms,omitempty"`
-	MaxMs         *float64 `json:"max_ms,omitempty"`
+	WindowMs        uint64   `json:"window_ms,omitempty"`
+	LastSampleAgeMs *uint64  `json:"last_sample_age_ms,omitempty"`
+	IntervalMaxMs   *float64 `json:"interval_max_ms,omitempty"`
+	LifetimeMaxMs   *float64 `json:"lifetime_max_ms,omitempty"`
+	SamplesTotal    uint64   `json:"samples_total"`
+	WindowSamples   int      `json:"window_samples"`
+	P50Ms           *float64 `json:"p50_ms,omitempty"`
+	P95Ms           *float64 `json:"p95_ms,omitempty"`
+	P99Ms           *float64 `json:"p99_ms,omitempty"`
+	MaxMs           *float64 `json:"max_ms,omitempty"`
 }
 
 type EngineLatencyStats struct {
@@ -205,11 +220,36 @@ func FetchEngineStats(ctx context.Context, client *http.Client, baseURL string) 
 	if resp.StatusCode != http.StatusOK {
 		return EngineStats{}, fmt.Errorf("srt-engine %s: HTTP %d", endpoint, resp.StatusCode)
 	}
-	var out EngineStats
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 512*1024)).Decode(&out); err != nil {
-		return EngineStats{}, fmt.Errorf("decode srt-engine stats: %w", err)
+	const limit = 512 * 1024
+	body, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if err != nil {
+		return EngineStats{}, err
 	}
-	return out, nil
+	if len(body) > limit {
+		return EngineStats{}, fmt.Errorf("%w: response too large", errInvalidEngineStats)
+	}
+	var out struct {
+		EngineStats
+		Ingest *EngineLegStats `json:"ingest"`
+		Egress *EngineLegStats `json:"egress"`
+		App    *EngineAppStats `json:"app"`
+	}
+	if err := json.Unmarshal(body, &out); err != nil {
+		return EngineStats{}, fmt.Errorf("%w: %v", errInvalidEngineStats, err)
+	}
+	if !strings.HasPrefix(out.EngineVersion, "srt-engine/") || out.ChannelID == "" ||
+		out.Ingest == nil || out.Egress == nil || out.App == nil || out.ProtocolCountersVersion > 1 {
+		return EngineStats{}, fmt.Errorf("%w: missing engine identity or channel data", errInvalidEngineStats)
+	}
+	out.EngineStats.Ingest = *out.Ingest
+	out.EngineStats.Egress = *out.Egress
+	out.EngineStats.App = *out.App
+	if out.InstanceID == "" {
+		out.EngineStats.App.TxOKPkts = out.App.LegacySentOKPkts
+		out.EngineStats.App.TxOKBytes = out.App.LegacySentOKBytes
+		out.EngineStats.App.TxFailedPkts = out.App.LegacySendErrPkts
+	}
+	return out.EngineStats, nil
 }
 
 // EngineDeltaTracker turns monotonic cumulative srt-engine totals into exact per-sample interval
@@ -239,7 +279,6 @@ func (t *EngineDeltaTracker) Apply(channelID string, cur EngineStats, sample *mo
 		(cur.InstanceID != "" && prev.InstanceID != "" && cur.InstanceID != prev.InstanceID) ||
 		cur.SampleSeq < prev.SampleSeq ||
 		cur.UptimeSec < prev.UptimeSec
-	t.prev[channelID] = cur
 
 	delta := func(curVal, prevVal uint64) int64 {
 		if restarted {
@@ -251,13 +290,13 @@ func (t *EngineDeltaTracker) Apply(channelID string, cur EngineStats, sample *mo
 			return int64(curVal)
 		}
 		if curVal < prevVal {
-			return int64(curVal)
+			return 0 // Same-instance incompatible/reset counter: rebaseline without replaying totals.
 		}
 		return int64(curVal - prevVal)
 	}
 
 	deltaOpt := func(curVal, prevVal *uint64) *int64 {
-		if curVal == nil {
+		if curVal == nil || !hasPrev {
 			return nil
 		}
 		var pv uint64
@@ -268,7 +307,6 @@ func (t *EngineDeltaTracker) Apply(channelID string, cur EngineStats, sample *mo
 		return &v
 	}
 
-	sample.HasNativeStats = true
 	sample.EngineVersion = cur.EngineVersion
 	sample.InstanceID = cur.InstanceID
 	sample.SampledAtMs = cur.SampledAtMs
@@ -282,18 +320,47 @@ func (t *EngineDeltaTracker) Apply(channelID string, cur EngineStats, sample *mo
 		if age > t.staleThresholdMs {
 			sample.StatsStale = true
 			sample.StatsStatus = "stale"
+			return
 		} else {
 			sample.StatsStale = false
 			sample.StatsStatus = "ok"
 		}
-	} else {
+	} else if cur.InstanceID == "" {
 		sample.StatsStatus = "ok"
+	} else {
+		sample.StatsStatus = "unavailable" // The new engine sampler has not produced its first tick.
+		return
 	}
+	t.prev[channelID] = cur
+	sample.HasNativeStats = true
+	legStats := func(leg EngineLegStats) *model.LegTelemetry {
+		if cur.InstanceID == "" {
+			return &model.LegTelemetry{Status: "unsupported"}
+		}
+		state := &model.LegTelemetry{Status: "unavailable", SampledAtMs: leg.SampledAtMs}
+		if leg.StatsValid && leg.SampledAtMs > 0 {
+			state.Status = "ok"
+			if fetchedMs-leg.SampledAtMs > t.staleThresholdMs {
+				state.Status = "stale"
+			}
+		}
+		return state
+	}
+	sample.IngestStats = legStats(cur.Ingest)
+	sample.EgressStats = legStats(cur.Egress)
+	sample.ProtocolCountersVersion = int(cur.ProtocolCountersVersion)
 
 	if cur.UptimeSec > 0 && sample.UptimeSec == 0 {
 		sample.UptimeSec = cur.UptimeSec
 	}
 	sample.Encrypted = cur.Ingest.Encrypted || cur.Egress.Encrypted
+
+	// The older engine projected incompatible native counters into a single field.
+	// Suppress deltas at an observed single/group boundary on that contract.
+	legacyBoundary := func(leg, prevLeg EngineLegStats) bool {
+		return cur.ProtocolCountersVersion == 0 && !restarted &&
+			leg.Connected && prevLeg.IsBonding != leg.IsBonding
+	}
 
 	// Ingest metrics (logical deduplicated bitrate & group-level drops under Bonding)
 	sample.SrcConnected = cur.Ingest.Connected
@@ -312,6 +379,13 @@ func (t *EngineDeltaTracker) Apply(channelID string, cur EngineStats, sample *mo
 	sample.SrcRetrans = delta(cur.Ingest.PktRetransTotal, prev.Ingest.PktRetransTotal)
 	sample.SrcDropped = delta(cur.Ingest.PktDroppedTotal, prev.Ingest.PktDroppedTotal)
 	sample.SrcBelated = delta(cur.Ingest.PktBelatedTotal, prev.Ingest.PktBelatedTotal)
+	if legacyBoundary(cur.Ingest, prev.Ingest) {
+		sample.SrcPackets, sample.SrcBytes = 0, 0
+		sample.SrcLost, sample.SrcRetrans, sample.SrcDropped, sample.SrcBelated = 0, 0, 0, 0
+	}
+	if cur.ProtocolCountersVersion == 1 {
+		sample.SrcProtocolPackets = delta(cur.Ingest.SinglePktTotal, prev.Ingest.SinglePktTotal)
+	}
 	sample.SrcReconnects = delta(cur.Ingest.ReconnectsTotal, prev.Ingest.ReconnectsTotal)
 
 	// Egress metrics (strictly independent; remote decoder receipt is explicitly unsupported)
@@ -334,6 +408,13 @@ func (t *EngineDeltaTracker) Apply(channelID string, cur EngineStats, sample *mo
 	sample.DstRetrans = delta(cur.Egress.PktRetransTotal, prev.Egress.PktRetransTotal)
 	sample.DstDropped = delta(cur.Egress.PktDroppedTotal, prev.Egress.PktDroppedTotal)
 	sample.DstNAKCount = delta(cur.Egress.PktNAKTotal, prev.Egress.PktNAKTotal)
+	if legacyBoundary(cur.Egress, prev.Egress) {
+		sample.DstPackets, sample.DstBytes = 0, 0
+		sample.DstLost, sample.DstRetrans, sample.DstDropped, sample.DstNAKCount = 0, 0, 0, 0
+	}
+	if cur.ProtocolCountersVersion == 1 {
+		sample.DstProtocolPackets = delta(cur.Egress.SinglePktTotal, prev.Egress.SinglePktTotal)
+	}
 	sample.DstReconnects = delta(cur.Egress.ReconnectsTotal, prev.Egress.ReconnectsTotal)
 
 	// V4.0.1 Complete application-layer packet & byte conservation accounting
@@ -355,6 +436,7 @@ func (t *EngineDeltaTracker) Apply(channelID string, cur EngineStats, sample *mo
 	sample.AppInflightBytes = int64(cur.App.InflightBytes)
 	sample.AppRxErrors = delta(cur.App.RxErrorsTotal, prev.App.RxErrorsTotal)
 	sample.AppConnectErrors = delta(cur.App.ConnectErrorsTotal, prev.App.ConnectErrorsTotal)
+	sample.AppConservationKnown = cur.InstanceID != ""
 	sample.AppConservationOK = cur.App.ConservationOK
 	sample.AppPktImbalance = cur.App.PktImbalance
 	sample.AppByteImbalance = cur.App.ByteImbalance
@@ -407,6 +489,19 @@ func (t *EngineDeltaTracker) Apply(channelID string, cur EngineStats, sample *mo
 			PathTotalLost:    delta(curB.PathTotalLost, prevB.PathTotalLost),
 			PathTotalRetrans: delta(curB.PathTotalRetrans, prevB.PathTotalRetrans),
 			PathTotalDropped: delta(curB.PathTotalDropped, prevB.PathTotalDropped),
+		}
+		native := &out.NativeGroup
+		nativeValid := cur.ProtocolCountersVersion == 1 && native.Supported &&
+			curB.NativeGroup.Valid && curB.NativeGroup.SampledAtMs > 0 &&
+			fetchedMs-curB.NativeGroup.SampledAtMs <= t.staleThresholdMs
+		native.Valid = nativeValid
+		native.SampledAtMs = curB.NativeGroup.SampledAtMs
+		if !nativeValid {
+			native.UniquePkts = 0
+			native.UniqueBytes = 0
+			native.UniqueMbps = 0
+			native.GroupDropPkts, native.GroupDropBytes = nil, nil
+			native.RemoteRcvDropPkts, native.RemoteRcvLossPkts = nil, nil
 		}
 		for _, m := range curB.Members {
 			var rttVal float64
@@ -481,19 +576,25 @@ func (t *EngineDeltaTracker) Apply(channelID string, cur EngineStats, sample *mo
 	// Engine-internal latency percentiles (nil percentiles => N/A in UI)
 	mapLat := func(m EngineLatencyMetric) model.LatencyMetricSample {
 		return model.LatencyMetricSample{
-			SamplesTotal:  int64(m.SamplesTotal),
-			WindowSamples: m.WindowSamples,
-			P50Ms:         m.P50Ms,
-			P95Ms:         m.P95Ms,
-			P99Ms:         m.P99Ms,
-			MaxMs:         m.MaxMs,
+			SamplesTotal:    int64(m.SamplesTotal),
+			WindowMs:        m.WindowMs,
+			LastSampleAgeMs: m.LastSampleAgeMs,
+			IntervalMaxMs:   m.IntervalMaxMs,
+			LifetimeMaxMs:   m.LifetimeMaxMs,
+			WindowSamples:   m.WindowSamples,
+			P50Ms:           m.P50Ms,
+			P95Ms:           m.P95Ms,
+			P99Ms:           m.P99Ms,
+			MaxMs:           m.MaxMs,
 		}
 	}
-	sample.EngineLatency = &model.EngineLatencySample{
-		QueueWait:      mapLat(cur.Latency.QueueWait),
-		SrtSend:        mapLat(cur.Latency.SrtSend),
-		IngestToEgress: mapLat(cur.Latency.IngestToEgress),
-		QueuePeak:      cur.Latency.QueuePeak,
+	if cur.InstanceID != "" {
+		sample.EngineLatency = &model.EngineLatencySample{
+			QueueWait:      mapLat(cur.Latency.QueueWait),
+			SrtSend:        mapLat(cur.Latency.SrtSend),
+			IngestToEgress: mapLat(cur.Latency.IngestToEgress),
+			QueuePeak:      cur.Latency.QueuePeak,
+		}
 	}
 
 	// Single-sample peak initialization (preserved across SQLite downsampling buckets)

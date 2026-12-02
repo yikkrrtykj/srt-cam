@@ -2,6 +2,7 @@ package collector
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"net/http"
@@ -253,6 +254,7 @@ func (c *Collector) collectRelay(
 	info, err := c.docker.Inspect(ctx, cid)
 	if err != nil {
 		sample.ProcessState = info.Status
+		sample.StatsStatus = "unavailable"
 		return sample
 	}
 	sample.ProcessState = info.Status
@@ -264,13 +266,17 @@ func (c *Collector) collectRelay(
 	if info.Running {
 		if apiPort := engineAPIPort(leg.InPort); apiPort > 0 {
 			baseURL := fmt.Sprintf("http://127.0.0.1:%d", apiPort)
-			if stats, err := FetchEngineStats(ctx, c.engineClient, baseURL); err == nil {
+			stats, err := FetchEngineStats(ctx, c.engineClient, baseURL)
+			sample.FetchedAtMs = time.Now().UnixMilli()
+			switch {
+			case errors.Is(err, errInvalidEngineStats), err == nil && stats.ChannelID != cid:
+				sample.StatsStatus = "invalid"
+			case err != nil:
+				sample.StatsStatus = "unavailable"
+			default:
 				c.mu.Lock()
 				c.engineDelta.Apply(cid, stats, &sample)
 				c.mu.Unlock()
-			} else {
-				sample.FetchedAtMs = now.UnixMilli()
-				sample.StatsStatus = "unavailable"
 			}
 		} else {
 			sample.FetchedAtMs = now.UnixMilli()

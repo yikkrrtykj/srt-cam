@@ -3,6 +3,7 @@ package collector
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -14,7 +15,7 @@ import (
 	"github.com/yikkrrtykj/srt-cam/internal/model"
 )
 
-func u64Ptr(v uint64) *uint64 { return &v }
+func u64Ptr(v uint64) *uint64   { return &v }
 func f64Ptr(v float64) *float64 { return &v }
 
 func TestEngineClientV401FetchDeltaDualBondingRestartAndStale(t *testing.T) {
@@ -135,16 +136,16 @@ func TestEngineClientV401FetchDeltaDualBondingRestartAndStale(t *testing.T) {
 			},
 		},
 		App: EngineAppStats{
-			RxOKPkts:           10002,
-			RxOKBytes:          10002 * 1316,
-			TxOKPkts:           10000,
-			TxOKBytes:          10000 * 1316,
-			QueuePendingPkts:   2,
-			QueuePendingBytes:  2 * 1316,
-			QueueDepth:         2,
-			QueueCap:           512,
-			QueuePeak:          6,
-			ConservationOK:     true,
+			RxOKPkts:          10002,
+			RxOKBytes:         10002 * 1316,
+			TxOKPkts:          10000,
+			TxOKBytes:         10000 * 1316,
+			QueuePendingPkts:  2,
+			QueuePendingBytes: 2 * 1316,
+			QueueDepth:        2,
+			QueueCap:          512,
+			QueuePeak:         6,
+			ConservationOK:    true,
 		},
 		IngestTS: EngineTsCcStats{
 			TSPacketsTotal: 70000,
@@ -228,6 +229,8 @@ func TestEngineClientV401FetchDeltaDualBondingRestartAndStale(t *testing.T) {
 	fakeNowMs += 6000
 	mu.Lock()
 	curStats.SampledAtMs = fakeNowMs - 100
+	curStats.Ingest.SampledAtMs = curStats.SampledAtMs
+	curStats.Egress.SampledAtMs = curStats.SampledAtMs
 	curStats.SampleSeq = 13
 	curStats.UptimeSec = 126
 	curStats.Ingest.PktTotal += 5400
@@ -335,5 +338,59 @@ func TestEngineClientV401FetchDeltaDualBondingRestartAndStale(t *testing.T) {
 	freshTracker.Apply("srt-cam1", st4, &s5)
 	if s5.SrcPackets != 0 || s5.AppQueueDrops != 0 {
 		t.Fatalf("control-plane restart baseline must emit 0 delta, got src=%d qdrops=%d", s5.SrcPackets, s5.AppQueueDrops)
+	}
+}
+
+func TestFetchEngineStatsRejectsInvalidEnvelope(t *testing.T) {
+	for _, body := range []string{
+		`{}`, `null`, `{"engine_version":"srt-engine/4.0.1","channel_id":"srt-cam1","ingest":{},"egress":{}}`,
+		`{"engine_version":"srt-engine/4.0.1","channel_id":"srt-cam1","ingest":{},"egress":{},"app":{}} {}`,
+	} {
+		t.Run(body, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte(body))
+			}))
+			defer srv.Close()
+			if _, err := FetchEngineStats(context.Background(), srv.Client(), srv.URL); !errors.Is(err, errInvalidEngineStats) {
+				t.Fatalf("invalid stats error: %v", err)
+			}
+		})
+	}
+}
+
+func TestProtocolCountersAcrossSingleAndGroupSessions(t *testing.T) {
+	tr := NewEngineDeltaTracker()
+	tr.nowMs = func() int64 { return 10000 }
+	tests := []struct {
+		mode                                           string
+		single, unique, group, app                     uint64
+		singleDelta, uniqueDelta, groupDelta, appDelta int64
+	}{
+		{"single", 90, 100, 0, 80, 0, 0, 0, 0},
+		{"broadcast", 95, 120, 15, 100, 5, 20, 15, 20},
+		{"single", 108, 135, 18, 115, 13, 15, 0, 15},
+		{"backup", 108, 142, 25, 122, 0, 7, 7, 7},
+	}
+	for i, tt := range tests {
+		engine := EngineStats{
+			ProtocolCountersVersion: 1,
+			InstanceID:              "running",
+			SampleSeq:               uint64(i + 1),
+			SampledAtMs:             10000,
+			Ingest: EngineLegStats{Connected: true, IsBonding: tt.mode != "single", StatsValid: true, SampledAtMs: 10000,
+				PktTotal: tt.unique, SinglePktTotal: tt.single},
+			IngestBonding: EngineBondingGroup{Enabled: tt.mode != "single", Valid: true, Mode: tt.mode,
+				NativeGroup: EngineGroupNativeStats{Supported: true, Valid: true, SampledAtMs: 10000, UniquePktsTotal: tt.group}},
+			App: EngineAppStats{RxOKPkts: tt.app},
+		}
+		s := model.ChannelSample{ProcessState: "running"}
+		tr.Apply("cam", engine, &s)
+		group := int64(0)
+		if s.IngestBonding != nil {
+			group = s.IngestBonding.NativeGroup.UniquePkts
+		}
+		if s.SrcProtocolPackets != tt.singleDelta || s.SrcPackets != tt.uniqueDelta || group != tt.groupDelta || s.AppRxOKPkts != tt.appDelta {
+			t.Fatalf("%s: got single=%d unique=%d group=%d app=%d", tt.mode, s.SrcProtocolPackets, s.SrcPackets, group, s.AppRxOKPkts)
+		}
 	}
 }

@@ -88,7 +88,8 @@ function BondingGroupStrip({
 
   const isEgress = group?.direction === "egress";
   const onlineCount = members.filter((m) => m.status.toLowerCase() === "running").length;
-  const nativeDrop = group?.native_group?.group_drop_pkts;
+  const native = group?.native_group;
+  const nativeDrop = native?.group_drop_pkts;
   const remoteUnsupported = group?.native_group?.remote_rcv_stats_status === "unsupported";
 
   return (
@@ -99,7 +100,7 @@ function BondingGroupStrip({
             SRT Bonding 成员链路 · {label}
             {mode ? `（${bondingModeLabel(mode)}）` : ""}
           </span>
-          {group?.native_group?.supported && (
+          {group && native?.supported && native.valid !== false && (
             <span className="tabular text-[#6F7889]">
               组去重 {group.native_group.unique_mbps.toFixed(2)} Mb/s · 物理路径合计{" "}
               {group.path_total_mbps.toFixed(2)} Mb/s
@@ -107,8 +108,8 @@ function BondingGroupStrip({
                 <>
                   {" "}
                   ·{" "}
-                  <span className={nativeDrop > 0 ? "text-[#F87171]" : "text-[#4ADE80]"}>
-                    组弃包 {nativeDrop}
+                  <span className={nativeDrop > 0 ? "text-[#F87171]" : "text-[#98A1B0]"}>
+                    {isEgress ? "本机组发送弃包" : "本机组接收弃包"} {nativeDrop}
                   </span>
                 </>
               )}
@@ -119,7 +120,7 @@ function BondingGroupStrip({
           )}
           {isEgress && remoteUnsupported && (
             <span className="rounded border border-[#2A2F3A] bg-[#151820] px-1.5 py-0.5 text-[10px] text-[#8B94A5]">
-              远端收端统计: 不支持
+              远端接收状态未知
             </span>
           )}
         </div>
@@ -194,8 +195,10 @@ export function SignalHealthPanel({ group, legStats, highRttMs, onRestartLeg }: 
             ? "warn"
             : "ok";
 
-        const srcBadge = connBadge(s.src_connected, s.src_mbps);
-        const dstBadge = connBadge(s.dst_connected, s.dst_mbps, s.fault_code === "DOWNSTREAM_OFFLINE");
+        const statsUnknown = s.fault_code === "NO_NATIVE_STATS" || s.fault_code === "STATS_STALE";
+        const unknownBadge = { tone: "warn" as const, label: "待确认" };
+        const srcBadge = statsUnknown ? unknownBadge : connBadge(s.src_connected, s.src_mbps);
+        const dstBadge = statsUnknown ? unknownBadge : connBadge(s.dst_connected, s.dst_mbps, s.fault_code === "DOWNSTREAM_OFFLINE");
 
         const hasBufInfo = (s.src_buf_req_bytes ?? 0) > 0 || (s.dst_buf_req_bytes ?? 0) > 0;
         const bufReq = Math.max(s.src_buf_req_bytes ?? 0, s.dst_buf_req_bytes ?? 0);
@@ -245,9 +248,9 @@ export function SignalHealthPanel({ group, legStats, highRttMs, onRestartLeg }: 
                     遥测过期 {((s.stats_age_ms ?? 0) / 1000).toFixed(1)}s
                   </span>
                 )}
-                {!s.stats_stale && s.stats_status === "unavailable" && s.process_state === "running" && (
+                {!s.stats_stale && s.fault_code === "NO_NATIVE_STATS" && s.process_state === "running" && (
                   <span className="rounded border border-[#542228] bg-[#251316] px-1.5 py-0.5 text-[10.5px] text-[#FCA5A5]">
-                    统计不可用
+                    {s.stats_status === "invalid" ? "遥测无效" : s.stats_status === "unsupported" ? "遥测不支持" : "统计不可用"}
                   </span>
                 )}
                 {hasIngestBonding && (

@@ -8,6 +8,41 @@ import (
 	"github.com/yikkrrtykj/srt-cam/internal/model"
 )
 
+func TestUnavailableTelemetryCannotAssertMediaOutage(t *testing.T) {
+	for _, status := range []string{"unavailable", "unsupported", "invalid"} {
+		t.Run(status, func(t *testing.T) {
+			s := model.ChannelSample{ProcessState: "running", StatsStatus: status}
+			code, _, summary := DiagnoseChannel(s, model.HostSample{}, ChannelContext{ExpectedActive: true}, config.DefaultNodeConfig().Thresholds)
+			if code != model.FaultNoNativeStats || IsLegHardOutage(code) || strings.Contains(summary, "中转正常") {
+				t.Fatalf("unknown media state inferred from %s telemetry: %s %s", status, code, summary)
+			}
+		})
+	}
+}
+
+func TestBondingPathEvidenceDoesNotAssertProtection(t *testing.T) {
+	zero := int64(0)
+	tests := []struct {
+		name  string
+		group model.BondingGroupStatus
+		want  string
+	}{
+		{"unsupported", model.BondingGroupStatus{Enabled: true, PathTotalDropped: 2}, "组级统计不可用"},
+		{"ingest", model.BondingGroupStatus{Enabled: true, Valid: true, Direction: "ingest", PathTotalDropped: 2,
+			NativeGroup: model.GroupNativeStatsStatus{Supported: true, Valid: true, RemoteRcvStatsStatus: "local_receiver", GroupDropPkts: &zero}}, "本机组接收弃包 0"},
+		{"egress", model.BondingGroupStatus{Enabled: true, Valid: true, Direction: "egress", PathTotalDropped: 2,
+			NativeGroup: model.GroupNativeStatsStatus{Supported: true, Valid: true, RemoteRcvStatsStatus: "unsupported", GroupDropPkts: &zero}}, "远端接收状态未知"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			msg := checkBondingPathDegraded(&tt.group, "测试")
+			if !strings.Contains(msg, tt.want) || strings.Contains(msg, "已由") || strings.Contains(msg, "保护中") {
+				t.Fatalf("unexpected diagnosis: %s", msg)
+			}
+		})
+	}
+}
+
 func defaultThresholds() config.ThresholdConfig {
 	return config.DefaultNodeConfig().Thresholds
 }
@@ -62,8 +97,8 @@ func TestDiagnoseChannelAllScenarios(t *testing.T) {
 				SrcConnected: true, SrcMbps: 12.0, SrcRTTMs: 40,
 				DstConnected: true, DstMbps: 12.0, DstRTTMs: 45,
 			},
-			host: model.HostSample{NodeID: "vps-1", UDPRcvbufErrors: 45},
-			cctx: cctx,
+			host:     model.HostSample{NodeID: "vps-1", UDPRcvbufErrors: 45},
+			cctx:     cctx,
 			wantCode: model.FaultHealthy, wantLayer: "none",
 		},
 		{
@@ -73,8 +108,8 @@ func TestDiagnoseChannelAllScenarios(t *testing.T) {
 				ProcessState: "running", HasNativeStats: true, PathMedium: "WAN",
 				SrcConnected: true, SrcMbps: 12.0, SrcDropped: 3, DstConnected: true, DstMbps: 12.0,
 			},
-			host: model.HostSample{NodeID: "vps-1", UDPRcvbufErrors: 45},
-			cctx: cctx,
+			host:     model.HostSample{NodeID: "vps-1", UDPRcvbufErrors: 45},
+			cctx:     cctx,
 			wantCode: model.FaultCloudUDPBufDrop, wantLayer: "cloud",
 		},
 		{

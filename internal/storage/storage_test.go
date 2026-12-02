@@ -2,6 +2,7 @@ package storage
 
 import (
 	"context"
+	"path/filepath"
 	"testing"
 
 	"github.com/yikkrrtykj/srt-cam/internal/model"
@@ -366,3 +367,45 @@ INSERT INTO channel_samples VALUES (
 	}
 }
 
+func TestTimelineUsesCoherentLatestStateAndSeveritySelectedFault(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(filepath.Join(t.TempDir(), "history.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	for i, span := range []int64{300, 3600, 86400} {
+		from := int64(1728000000 + i*86400)
+		set := []model.ChannelSample{
+			{Timestamp: from + 1, InstanceID: "z-old", ProcessState: "running", HasNativeStats: true,
+				StatsStatus: "ok", SrcMbps: 12, AppShutdownDropPkts: 2, AppQueuePendingPkts: 7,
+				FaultCode: model.FaultUpstreamOffline, FaultLayer: "upstream", FaultSummary: "original outage",
+				IngestBonding: &model.BondingGroupStatus{Enabled: true, GroupState: "degraded"}},
+			{Timestamp: from + 1, InstanceID: "a-new", ProcessState: "running",
+				StatsStatus: "stale", AppShutdownDropPkts: 3, AppQueuePendingPkts: 1,
+				FaultCode: model.FaultStatsStale, FaultLayer: "cloud", FaultSummary: "z-latest stale"},
+		}
+		for i := range set {
+			set[i].NodeID, set[i].ChannelID = "vps-1", "cam"
+			set[i].Mode = model.ModeSRTRelay
+		}
+		if err := st.InsertSamples(ctx, model.HostSample{Timestamp: from, NodeID: "vps-1"}, set); err != nil {
+			t.Fatal(err)
+		}
+		got, err := st.QueryChannelTimeline(ctx, "vps-1", "cam", from, from+span, 10)
+		if err != nil || len(got) != 1 {
+			t.Fatalf("span %d: got %d, error %v", span, len(got), err)
+		}
+		x := got[0]
+		if x.InstanceID != "a-new" || x.StatsStatus != "stale" || x.IngestBonding != nil || x.AppQueuePendingPkts != 1 ||
+			x.AppShutdownDropPkts != 5 || x.SrcMbps != 12 || x.HasNativeStats ||
+			x.FaultCode != model.FaultUpstreamOffline || x.FaultLayer != "upstream" || x.FaultSummary != "original outage" {
+			t.Fatalf("span %d incoherent bucket: %+v", span, x)
+		}
+		if h := x.TimelineBucket; h == nil || h.Samples != 2 || h.NativeSamples != 1 || !h.InstanceChanged ||
+			h.LatestTS != from+1 || h.FaultTS != from+1 {
+			t.Fatalf("span %d metadata: %+v", span, h)
+		}
+	}
+}

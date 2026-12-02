@@ -24,7 +24,7 @@
 - `ingest.pkt_dropped_total` 增长：发端到 VPS 丢包已超过 `ingest.tsbpd_ms` 缓冲窗口。检查发端网络质量，并确认 SRT Latency ≥ `4 × RTT`。
 - **SRT Bonding 分层判读**：当 `ingest_bonding.enabled == true` 时：
   - `ingest.mbps` / `ingest_bonding.native_group.unique_mbps` 为**去重后逻辑媒体码率**；`ingest_bonding.path_total_mbps` 为**各物理成员码率合计**（双发 Broadcast 下约等于 2 倍媒体码率，属正常冗余开销）。
-  - `ingest.pkt_dropped_total` / `ingest_bonding.native_group.group_drop_pkts_total` 为**组级未恢复弃包**；若单条成员 `status == "broken"` 或 `path_total_dropped > 0` 而组弃包为 `0`，说明冗余链路已成功保护（控制台显示「成员异常」而非「严重丢包」）。
+  - `ingest_bonding.native_group.group_drop_pkts_total` 记录本机组接收弃包。成员断链和成员弃包表示物理冗余能力下降。确认组级统计有效后再读取其结果。出站画面需由远端接收端确认。
 
 ### 中转节点、应用层守恒与内部耗时（`socket_buf` / `app` / `latency` / 宿主机 UDP）
 - **应用层收发守恒核验**：确认 `app.conservation_ok == true`（`pkt_imbalance == 0` 且 `byte_imbalance == 0`），满足：
@@ -32,7 +32,7 @@
 - **`app.tx_failed_pkts` 或 `app.queue_drop_pkts` 增长**：查看 `app.last_error` 与 `app.queue_depth / app.queue_cap`（峰值 `queue_peak`），说明出站拉流端消费阻塞或下行链路严重拥塞，导致有界环形队列背压弃包（入站不受影响，不会反向拖死发端）。
 - **`app.reconnect_flush_pkts` 增长**：表示新拉流端接入时清空队列中过旧的历史积压包以追齐直播边缘，属于**正常保护行为**，不代表发送错误。
 - **`app.connect_errors_total` / `app.rx_errors_total`**：分别记录出站建链失败（Caller 模式）与入站读包错误，与媒体发送失败 `tx_failed_pkts` 严格分离。
-- **`latency`（`queue_wait` / `srt_send` / `ingest_to_egress`）**：仅代表本机转发引擎内部排队与 `srt_sendmsg2` 调用耗时（单位 ms，无样本时为 `null` / `N/A`），**不代表端到端网络延迟或玻璃到玻璃画面延迟**。
+- **`latency`（`queue_wait` / `srt_send` / `ingest_to_egress`）**：仅代表本机转发引擎内部排队与 `srt_sendmsg2` 调用耗时（约 10 秒滚动窗口，区间无样本时显示 `N/A`，进程峰值独立保留），**不代表端到端网络延迟或玻璃到玻璃画面延迟**。
 - **`socket_buf.capped == true`**：宿主机内核 `net.core.rmem_max` 或 `net.core.wmem_max` 小于引擎申请的 32 MB。执行：
   ```bash
   sudo bash scripts/init-node.sh --tune-only
@@ -81,3 +81,44 @@ curl -s http://127.0.0.1:28001/v1/healthz | jq .
 3. 确认防火墙与云厂商安全组已放行 `UDP 20001–20010`、`UDP 21001–21010` 及控制台 TCP 端口。
 4. 使用真实 **Haivision Makito X4** 编/解码器完成推拉流压测与双向 SRT Bonding 拔线切换验证，确认 `app.conservation_ok == true`、`src_dropped == 0`、`dst_dropped == 0`、`app.tx_failed_pkts == 0`、`app.queue_drop_pkts == 0`、`ingest_ts.cc_errors_total == 0` 且视频帧率稳定。
 5. 完成 72 小时连续稳定性拷机与双 VPS 跨网主备切换演练，确认无内存增长或遥测漂移后再清理旧版回滚镜像。
+
+## 5. 升级与回滚
+
+使用隔离环境先验证以下步骤。更新控制面时保持媒体容器运行。切换媒体引擎会重新建立对应的 SRT 会话，应安排维护窗口。
+
+### 保存当前可用版本
+
+在仓库根目录指定当前在用的 Compose、配置目录、宿主机 SQLite 路径和一个新的备份目录。脚本要求十路引擎使用同一 Image ID，保存两套镜像及其实际 ID，并通过 SQLite 在线备份保存主库和 WAL 中已提交的数据。备份包含运行配置，应按原配置权限保管。
+
+```bash
+bash scripts/backup-deployment.sh deploy/docker-compose.yml deploy \
+  /var/lib/srt-cam/telemetry.db /var/backups/srt-cam-before-v4.0.1
+```
+
+### 构建并切换候选
+
+```bash
+candidate=$(git rev-parse --short=12 HEAD)
+export SRT_CAM_ENGINE_IMAGE="local-srt-engine:v4.0.1-$candidate"
+export SRT_CAM_CAMD_IMAGE="srt-camd:v4.0.1-$candidate"
+docker compose -f deploy/docker-compose.yml build srt-cam1
+docker build -f deploy/Dockerfile.camd -t "$SRT_CAM_CAMD_IMAGE" .
+docker image inspect --format '{{.ID}}' "$SRT_CAM_ENGINE_IMAGE" "$SRT_CAM_CAMD_IMAGE"
+docker run --rm -v "$PWD/deploy:/etc/srt-cam:ro" "$SRT_CAM_CAMD_IMAGE" \
+  check-config --config /etc/srt-cam/config.json --events /etc/srt-cam/event-sheet.json
+```
+
+先使用原有卷、配置参数和网络选项重新启动控制面，检查新控制面能读取旧引擎。进入维护窗口后运行 `docker compose -f deploy/docker-compose.yml up -d --no-build --pull never`。用 `docker inspect --format '{{.Name}} {{.Image}} {{.State.Status}}'` 逐个核对十路容器实际镜像 ID、运行状态，并用本机 `/v1/stats` 核对引擎版本。继续检查双向媒体和历史查询。
+
+### 切回保存的镜像与数据
+
+1. 保留候选数据库的独立备份，停止候选控制面。保留当前数据库及其 WAL、SHM 文件，或使用一个全新的宿主机数据目录恢复 `telemetry.db`。避免把旧库与候选的 WAL、SHM 文件混放。
+2. 执行 `docker image load -i "$backup/images.tar"`，再核对 `$backup/images.env` 内记录的两个标签与 ID。恢复同一目录中的 `config.json` 和 `event-sheet.json`，并按配置的数据库路径挂载恢复后的目录。
+3. 同时加载备份中的 `compose.yml` 与 `compose.rollback.yml`。执行 `docker compose -f "$backup/compose.yml" -f "$backup/compose.rollback.yml" config --images`，确认十路都指向备份标签。使用原部署的 Compose 项目名，执行同样两个 `-f` 参数的 `up -d --no-build --pull never`，再从备份标签启动控制面。
+4. 核对 Image ID、版本、十路状态、历史查询和实际收流。为再次升级保留独立备份，并重新验证候选 Image ID。
+
+### 历史统计口径
+
+降采样点的时间为区间标签。区间内增量求和，码率取有效样本均值，RTT 和短时弃包峰值取最大值。连接状态、实例、成员、队列积压及延迟直方图摘要来自区间最后一次观测。故障码、层和摘要来自同一条最高严重度记录，严重度相同时采用最新记录。接口通过 `timeline_bucket` 返回样本数、有效采样数、最后观测和故障时间，以及区间内是否见到实例变化。
+
+`app_conservation_ok` 记录引擎观测时的一致性校验。分析区间收发时，需计入从区间开始到结束的队列及在途变化。延迟百分位表示代表样本的滚动窗口，不能跨区间平均。

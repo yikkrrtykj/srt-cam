@@ -62,27 +62,29 @@ const (
 
 // BondingMemberStatus describes one physical member link inside a native libsrt SRT_GROUP session.
 type BondingMemberStatus struct {
-	SocketID    int      `json:"socket_id,omitempty"`
-	Token       int      `json:"token"`
-	Status      string   `json:"status"` // pending, idle, running, broken
-	PeerIP      string   `json:"peer_ip,omitempty"`
-	Weight      int      `json:"weight,omitempty"`
-	JoinedAtMs  int64    `json:"joined_at_ms,omitempty"`
-	SampledAtMs int64    `json:"sampled_at_ms,omitempty"`
-	Valid       bool     `json:"valid"`
-	Mbps        float64  `json:"mbps"`
-	RTTMs       float64  `json:"rtt_ms"`
-	RTTValid    bool     `json:"rtt_valid,omitempty"`
-	PktTotal    int64    `json:"pkt_total,omitempty"`
-	ByteTotal   int64    `json:"byte_total,omitempty"`
-	Lost        int64    `json:"lost"`
-	Retrans     int64    `json:"retrans,omitempty"`
-	Dropped     int64    `json:"dropped"`
-	Belated     *int64   `json:"belated,omitempty"` // nil on egress (unsupported)
+	SocketID    int     `json:"socket_id,omitempty"`
+	Token       int     `json:"token"`
+	Status      string  `json:"status"` // pending, idle, running, broken
+	PeerIP      string  `json:"peer_ip,omitempty"`
+	Weight      int     `json:"weight,omitempty"`
+	JoinedAtMs  int64   `json:"joined_at_ms,omitempty"`
+	SampledAtMs int64   `json:"sampled_at_ms,omitempty"`
+	Valid       bool    `json:"valid"`
+	Mbps        float64 `json:"mbps"`
+	RTTMs       float64 `json:"rtt_ms"`
+	RTTValid    bool    `json:"rtt_valid,omitempty"`
+	PktTotal    int64   `json:"pkt_total,omitempty"`
+	ByteTotal   int64   `json:"byte_total,omitempty"`
+	Lost        int64   `json:"lost"`
+	Retrans     int64   `json:"retrans,omitempty"`
+	Dropped     int64   `json:"dropped"`
+	Belated     *int64  `json:"belated,omitempty"` // nil on egress (unsupported)
 }
 
 // GroupNativeStatsStatus holds native libsrt SRT_GROUP deduplicated counters from srt_bistats(group_id).
 type GroupNativeStatsStatus struct {
+	Valid                bool    `json:"valid"`
+	SampledAtMs          int64   `json:"sampled_at_ms,omitempty"`
 	Supported            bool    `json:"supported"`
 	UniquePkts           int64   `json:"unique_pkts"`
 	UniqueBytes          int64   `json:"unique_bytes"`
@@ -132,12 +134,16 @@ type TSContinuitySample struct {
 
 // LatencyMetricSample summarizes an internal relay processing latency metric (nil percentiles => N/A).
 type LatencyMetricSample struct {
-	SamplesTotal  int64    `json:"samples_total"`
-	WindowSamples int      `json:"window_samples"`
-	P50Ms         *float64 `json:"p50_ms,omitempty"`
-	P95Ms         *float64 `json:"p95_ms,omitempty"`
-	P99Ms         *float64 `json:"p99_ms,omitempty"`
-	MaxMs         *float64 `json:"max_ms,omitempty"`
+	WindowMs        uint64   `json:"window_ms,omitempty"`
+	LastSampleAgeMs *uint64  `json:"last_sample_age_ms,omitempty"`
+	IntervalMaxMs   *float64 `json:"interval_max_ms,omitempty"`
+	LifetimeMaxMs   *float64 `json:"lifetime_max_ms,omitempty"`
+	SamplesTotal    int64    `json:"samples_total"`
+	WindowSamples   int      `json:"window_samples"`
+	P50Ms           *float64 `json:"p50_ms,omitempty"`
+	P95Ms           *float64 `json:"p95_ms,omitempty"`
+	P99Ms           *float64 `json:"p99_ms,omitempty"`
+	MaxMs           *float64 `json:"max_ms,omitempty"`
 }
 
 // EngineLatencySample captures internal relay timings only (NOT end-to-end network or glass-to-glass latency).
@@ -148,26 +154,49 @@ type EngineLatencySample struct {
 	QueuePeak      int                 `json:"queue_peak"`
 }
 
+// LegTelemetry describes the freshness and availability of native protocol data.
+// Connection state is observed independently of the native statistics call.
+type LegTelemetry struct {
+	Status      string `json:"status"`
+	SampledAtMs int64  `json:"sampled_at_ms,omitempty"`
+}
+
+// TimelineBucket describes an aggregate with state copied from its latest
+// observation and fault metadata selected independently by severity.
+type TimelineBucket struct {
+	Samples         int   `json:"samples"`
+	NativeSamples   int   `json:"native_samples"`
+	LatestTS        int64 `json:"latest_ts"`
+	FaultTS         int64 `json:"fault_ts"`
+	InstanceChanged bool  `json:"instance_changed,omitempty"`
+}
+
 // ChannelSample is a single point-in-time telemetry snapshot for one physical channel leg.
 // It powers Layer 1 (upstream), Layer 2 (process/host), Layer 3 (downstream), and Layer 4 (diagnosis).
 type ChannelSample struct {
-	Timestamp int64       `json:"ts"`
-	NodeID    string      `json:"node_id"`
-	ChannelID string      `json:"channel_id"` // e.g., "srt-cam1"
-	Mode      ChannelMode `json:"mode"`
+	ProtocolCountersVersion int             `json:"protocol_counters_version,omitempty"`
+	SrcProtocolPackets      int64           `json:"src_protocol_packets,omitempty"`
+	DstProtocolPackets      int64           `json:"dst_protocol_packets,omitempty"`
+	TimelineBucket          *TimelineBucket `json:"timeline_bucket,omitempty"`
+	Timestamp               int64           `json:"ts"`
+	NodeID                  string          `json:"node_id"`
+	ChannelID               string          `json:"channel_id"` // e.g., "srt-cam1"
+	Mode                    ChannelMode     `json:"mode"`
 
 	// Layer 2: container / process health & data freshness timestamps
-	ProcessState  string `json:"process_state"` // running, exited, restarting, not_found
-	RestartCount  int    `json:"restart_count"`
-	UptimeSec     int64  `json:"uptime_sec"`
-	EngineVersion string `json:"engine_version,omitempty"`
-	InstanceID    string `json:"instance_id,omitempty"`
-	SampledAtMs   int64  `json:"sampled_at_ms,omitempty"`
-	FetchedAtMs   int64  `json:"fetched_at_ms,omitempty"`
-	StoredAtMs    int64  `json:"stored_at_ms,omitempty"`
-	StatsAgeMs    int64  `json:"stats_age_ms,omitempty"`
-	StatsStale    bool   `json:"stats_stale,omitempty"`
-	StatsStatus   string `json:"stats_status,omitempty"` // ok, stale, unavailable, unsupported
+	ProcessState  string        `json:"process_state"` // running, exited, restarting, not_found
+	RestartCount  int           `json:"restart_count"`
+	UptimeSec     int64         `json:"uptime_sec"`
+	EngineVersion string        `json:"engine_version,omitempty"`
+	InstanceID    string        `json:"instance_id,omitempty"`
+	SampledAtMs   int64         `json:"sampled_at_ms,omitempty"`
+	FetchedAtMs   int64         `json:"fetched_at_ms,omitempty"`
+	StoredAtMs    int64         `json:"stored_at_ms,omitempty"`
+	StatsAgeMs    int64         `json:"stats_age_ms,omitempty"`
+	StatsStale    bool          `json:"stats_stale,omitempty"`
+	StatsStatus   string        `json:"stats_status,omitempty"` // ok, stale, unavailable, unsupported, invalid
+	IngestStats   *LegTelemetry `json:"ingest_stats,omitempty"`
+	EgressStats   *LegTelemetry `json:"egress_stats,omitempty"`
 
 	// Layer 1: upstream (Sender -> Cloud)
 	SrcConnected      bool    `json:"src_connected"`
@@ -226,6 +255,7 @@ type ChannelSample struct {
 	AppInflightBytes       int64  `json:"app_inflight_bytes,omitempty"`
 	AppRxErrors            int64  `json:"app_rx_errors,omitempty"`
 	AppConnectErrors       int64  `json:"app_connect_errors,omitempty"`
+	AppConservationKnown   bool   `json:"app_conservation_known,omitempty"`
 	AppConservationOK      bool   `json:"app_conservation_ok,omitempty"`
 	AppPktImbalance        int64  `json:"app_pkt_imbalance,omitempty"`
 	AppByteImbalance       int64  `json:"app_byte_imbalance,omitempty"`
@@ -259,8 +289,8 @@ type ChannelSample struct {
 	PeakTSCCErrors int64 `json:"peak_ts_cc_errors,omitempty"`
 
 	// Path metadata & telemetry quality
-	PathMedium       string  `json:"path_medium"`                  // WAN, LO, WAN+LO, -
-	HasNativeStats   bool    `json:"has_native_stats"`             // true if native libsrt API stats observed
+	PathMedium       string  `json:"path_medium"`      // WAN, LO, WAN+LO, -
+	HasNativeStats   bool    `json:"has_native_stats"` // true if native libsrt API stats observed
 	Encrypted        bool    `json:"encrypted"`
 	VideoFPS         float64 `json:"video_fps,omitempty"`          // measured from live MPEG-TS PTS
 	VideoResolution  string  `json:"video_resolution,omitempty"`   // e.g. "1920x1080"
@@ -335,20 +365,20 @@ type NodeLiveStatus struct {
 
 // LegLiveView combines static event-sheet metadata with live telemetry for one physical leg.
 type LegLiveView struct {
-	Role        string        `json:"role"` // primary, backup, single
-	NodeID      string        `json:"node_id"`
-	NodeName    string        `json:"node_name"`
-	ChannelID   string        `json:"channel_id"`
-	Mode        ChannelMode   `json:"mode"`
-	Carrier     string        `json:"carrier"`
-	SrcDevice   string        `json:"src_device"`
-	DstDevice   string        `json:"dst_device"`
-	InPort      int           `json:"in_port"`
-	OutPort     int           `json:"out_port"`
-	TargetAddr  string        `json:"target_addr,omitempty"`
-	NodeOnline  bool          `json:"node_online"`
-	Sample      ChannelSample `json:"sample"`
-	Host        HostSample    `json:"host"`
+	Role       string        `json:"role"` // primary, backup, single
+	NodeID     string        `json:"node_id"`
+	NodeName   string        `json:"node_name"`
+	ChannelID  string        `json:"channel_id"`
+	Mode       ChannelMode   `json:"mode"`
+	Carrier    string        `json:"carrier"`
+	SrcDevice  string        `json:"src_device"`
+	DstDevice  string        `json:"dst_device"`
+	InPort     int           `json:"in_port"`
+	OutPort    int           `json:"out_port"`
+	TargetAddr string        `json:"target_addr,omitempty"`
+	NodeOnline bool          `json:"node_online"`
+	Sample     ChannelSample `json:"sample"`
+	Host       HostSample    `json:"host"`
 }
 
 // SignalGroupLiveView is the top-level card shown in the bidirectional overview & timeline header.

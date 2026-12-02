@@ -11,7 +11,7 @@
 - **原生 Rust + `libsrt 1.5.4` 媒体引擎（`srt-engine/4.0.1`）**：单进程直接完成 `Ingest → 有界环形队列 → Egress` 点对点转发，彻底消除旧版中转容器内的本地 UDP 回环转发路径。
 - **应用层收发严格守恒闭环**：单锁一致性快照独立统计 `rx_ok`、`tx_ok`、`tx_failed`、`queue_drop`、`reconnect_flush`、`shutdown_drop`、`queue_pending`、`inflight`（包数与字节数同步守恒：`RX = TX_OK + TX_FAILED + QUEUE_DROP + RECONNECT_FLUSH + SHUTDOWN_DROP + QUEUE_PENDING + INFLIGHT`），并将 `connect_errors_total`、`rx_errors_total` 与正常重连追直播清空严格区分。
 - **原生双向 SRT Bonding 独立观测（`ingest_bonding` / `egress_bonding`）**：编译开启 `ENABLE_BONDING=ON`，直接对 `SRT_GROUP` 句柄调用非破坏性 `srt_bistats(group_id, clear=0)`，严格分层展示（1）应用层逻辑媒体流、（2）SRT 组级去重码率与组弃包、（3）各成员物理链路状态、RTT、码率与物理合计开销；出站显式声明 `remote_rcv_stats_status: "unsupported"`，不伪造远端解码器接收丢包。
-- **零解码轻量 MPEG-TS 连续性（CC）检测与引擎内部耗时分布**：在收发主路径无阻塞检查 188 字节 MPEG-TS 头（`CC错`、`Sync`、`TEI`、合法单重复包、不连续标志、`0x1FFF` 空包），并记录本机引擎内部 `queue_wait` / `srt_send` / `ingest_to_egress` 的 `P50 / P95 / P99 / Max` 与 `queue_peak`（无样本时显式返回 `N/A`，非端到端画面延迟）。
+- **零解码轻量 MPEG-TS 连续性（CC）检测与引擎内部耗时分布**：在收发主路径无阻塞检查 188 字节 MPEG-TS 头（`CC错`、`Sync`、`TEI`、合法单重复包、不连续标志、`0x1FFF` 空包），并记录本机引擎内部 `queue_wait` / `srt_send` / `ingest_to_egress` 的 `P50 / P95 / P99 / 窗口峰值 / 进程峰值` 与 `queue_peak`（无样本时显式返回 `N/A`，非端到端画面延迟）。
 - **只读 `/v1/stats`、实例 ID 与新鲜度追踪**：每个引擎进程生成唯一 `instance_id`，`GET /v1/stats` 严格只读无副作用；控制面记录 `sampled_at_ms` / `fetched_at_ms` / `stored_at_ms`，自动标记过期统计（`STATS_STALE`），SQLite 历史降采样同时保留精确分子/分母总和与短窗突发峰值。
 - **内核 Socket 缓冲真实生效核验与按需预览**：回读 `SRTO_UDP_RCVBUF` / `SRTO_UDP_SNDBUF` 真实生效值；主路径内联解析 MPEG-TS 视频 PTS 计量准确帧率（保留两位小数如 `59.94 fps`），仅在浏览器观看监控墙时通过 `/v1/ts` 旁路按需抓帧，无人观看零解码开销。
 - **通道容器隔离与多画面监看墙**：默认 10 个独立容器（`srt-cam1` – `srt-cam10`），支持无边框全屏上屏、5 分钟至 24 小时历史曲线、多 VPS 主备聚合与飞书群机器人告警；发端与收端硬件设备（如内网 Makito X4）保持独立，无需 VPS 反向控制。
@@ -44,37 +44,11 @@ bash scripts/init-node.sh --node-id vps-1 --port 8080 --up
 
 执行脚本时按提示设置登录密码（至少 8 位），`--up` 会自动应用 VPS 内核网络优化（32 MB UDP 缓冲上限、网卡收包队列及 `fq + bbr`），放行 UFW 端口，构建并拉起全部 10 路原生 `srt-engine` 容器与控制面 `srt-camd`。完成后访问 `http://<服务器IP>:8080` 登录（默认用户名 `admin`）。
 
-### 3. 从旧版安全升级（含配置备份与回滚保留）
+### 3. 升级与回滚
 
-> **重要**：切换前请保留现有旧版镜像（如 `srt-camd:v4` / `srt-engine:v4` 或 `v2-final` 对应镜像），在完成真实硬件联调前切勿执行 `docker image prune`。
+每个候选构建使用带提交号的本地镜像标签。升级前按现场手册备份十路引擎与控制面的在用镜像、Compose、配置和 SQLite，再核对 Image ID 后切换。
 
-```bash
-cd ~/srt-cam && git pull --ff-only
-
-# 0. 构建新控制面镜像并先做非破坏性配置校验与备份（不改写原文件）
-docker build -f deploy/Dockerfile.camd -t srt-camd:v4.0.1 .
-docker run --rm -v "$PWD/deploy:/etc/srt-cam" srt-camd:v4.0.1 \
-  check-config --config /etc/srt-cam/config.json --events /etc/srt-cam/event-sheet.json --backup
-
-# 1. 确保宿主机内核 UDP 缓冲上限已调至 32 MB（不中断现有容器）
-sudo bash scripts/init-node.sh --tune-only
-
-# 2. 更新控制面（不中断转发通道；SQLite 表结构自动幂等升级）
-docker rm -f srt-camd
-docker run -d --name srt-camd --restart unless-stopped --network host \
-  -v /var/run/docker.sock:/var/run/docker.sock \
-  -v "$PWD/deploy:/etc/srt-cam" \
-  -v /var/lib/srt-cam:/var/lib/srt-cam \
-  srt-camd:v4.0.1 --config /etc/srt-cam/config.json --events /etc/srt-cam/event-sheet.json
-
-# 3. 在维护窗口切换 10 路转发容器至 V4.0.1 原生 Rust 引擎
-docker compose -f deploy/docker-compose.yml up -d --build
-```
-
-### 4. 回滚指引
-
-- **回滚至 V4.0.0**：切回 `srt-camd:v4` 镜像启动控制面，并切回上一提交后重新执行 `docker compose -f deploy/docker-compose.yml up -d --no-build`（V4.0.1 新增 SQLite 列均有默认值，向前兼容）。
-- **回滚至 V2 归档基线**：若仍依赖已退役的 Mode B UDP 透传，请检出 Git 标签 `v2-final` 并恢复备份的 `event-sheet.json.bak.*`。
+[升级与回滚步骤](docs/runbook.md#5-升级与回滚)
 
 ---
 
@@ -106,7 +80,7 @@ docker compose -f deploy/docker-compose.yml up -d --build
 | `信号波动` | SRT 组/协议层出现重传波动或 RTT 偏高 |
 | `严重丢包` | 存在超过缓冲窗口的未恢复弃包（Bonding 模式下以组级未恢复弃包为准） |
 | `TS连续性异常` | 轻量 MPEG-TS 头检测发现 CC / Sync / TEI 异常（仅表示连续性异常，不等于精确丢包/丢帧数） |
-| `成员异常` | SRT Bonding 单条物理成员链路断开或路径弃包，但组级逻辑传输仍由冗余链路保护（组弃包为 0） |
+| `成员异常` | SRT Bonding 物理成员断链或出现路径弃包。分别核对本机组级统计及远端接收状态 |
 | `备路接管` | 主备双路信号中一路异常，另一路正常在线 |
 | `信号中断` | 已开启断流告警且当前无信号或通道异常 |
 | `待机` | 容器运行中、未开启断流告警且当前无推流 |

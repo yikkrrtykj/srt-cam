@@ -24,7 +24,7 @@ type ChannelContext struct {
 // and terse broadcast-operations status line while strictly separating:
 //   - stale/missing stats vs zero loss
 //   - host-level UDP errors (never blamed on a channel without channel-level evidence!)
-//   - physical Bonding member path degradation (protected when group drops == 0)
+//   - physical Bonding member path degradation and observed local group counters
 //   - SRT group/protocol unrecovered drops
 //   - application-layer send/queue/connect/rx errors (excluding normal reconnect live-edge flush)
 //   - MPEG-TS continuity anomalies
@@ -51,10 +51,14 @@ func DiagnoseChannel(
 	}
 
 	// 1. Layer 2: Cloud process / channel health
-	if sample.ProcessState != "running" {
+	switch sample.ProcessState {
+	case "exited", "dead", "created", "paused", "removing", "restarting", "not_found":
 		return model.FaultCloudProcessDown, "cloud",
 			fmt.Sprintf("%s中转通道未运行 (%s / 重启 %d 次) · %s/%s",
 				tag, sample.ProcessState, sample.RestartCount, sample.NodeID, sample.ChannelID)
+	case "running":
+	default:
+		return model.FaultNoNativeStats, "cloud", tag + "中转进程状态未知 · 媒体状态待确认"
 	}
 	if cctx.PrevRestarts >= 0 && sample.RestartCount > cctx.PrevRestarts {
 		return model.FaultCloudProcessDown, "cloud",
@@ -62,7 +66,31 @@ func DiagnoseChannel(
 				tag, cctx.PrevRestarts, sample.RestartCount, sample.NodeID, sample.ChannelID)
 	}
 
-	// Host-level UDP buffer errors must NEVER be attributed directly to an unaffected channel
+	if sample.StatsStale || sample.StatsStatus == "stale" {
+		return model.FaultStatsStale, "cloud",
+			fmt.Sprintf("%s原生引擎遥测过期（已滞后 %.1fs）· %s/%s",
+				tag, float64(sample.StatsAgeMs)/1000.0, sample.NodeID, sample.ChannelID)
+	}
+	if !sample.HasNativeStats || (sample.StatsStatus != "" && sample.StatsStatus != "ok") {
+		var status string
+		switch sample.StatsStatus {
+		case "invalid":
+			status = "引擎遥测数据无效"
+		case "unsupported":
+			status = "此通道不支持引擎遥测"
+		default:
+			status = "引擎遥测暂不可用"
+		}
+		return model.FaultNoNativeStats, "none", tag + status + " · 媒体状态待确认"
+	}
+	if sample.SrcConnected && protocolStatsMissing(sample.IngestStats) {
+		return model.FaultNoNativeStats, "none", tag + "入站协议统计暂不可用 · 媒体状态待确认"
+	}
+	if sample.DstConnected && protocolStatsMissing(sample.EgressStats) {
+		return model.FaultNoNativeStats, "none", tag + "出站协议统计暂不可用 · 媒体状态待确认"
+	}
+
+	// Host-level UDP buffer errors require channel-level evidence
 	// without corroborating channel-level evidence (loss, drop, buffer cap, or TS discontinuity).
 	channelHasUDPEvidence := sample.SrcLost > 0 ||
 		sample.SrcDropped > 0 ||
@@ -75,29 +103,9 @@ func DiagnoseChannel(
 				tag, host.UDPRcvbufErrors, sample.NodeID)
 	}
 
-	// Data freshness check: stale engine telemetry must be surfaced explicitly, never treated as healthy zero-loss.
-	if sample.StatsStale || sample.StatsStatus == "stale" {
-		return model.FaultStatsStale, "cloud",
-			fmt.Sprintf("%s原生引擎遥测过期（已滞后 %.1fs）· %s/%s",
-				tag, float64(sample.StatsAgeMs)/1000.0, sample.NodeID, sample.ChannelID)
-	}
-
 	minFlow := th.MinFlowMbps
 	if minFlow <= 0 {
 		minFlow = 0.10
-	}
-
-	// 2. Native SRT Relay (point-to-point)
-	if !sample.HasNativeStats {
-		if !cctx.ExpectedActive {
-			return model.FaultIdleExpectedOff, "none", "待机"
-		}
-		if !sample.SrcConnected && !sample.DstConnected {
-			return model.FaultUpstreamOffline, "upstream",
-				fmt.Sprintf("%s未建立推流连接 · 中转正常 · 请检查 %s", tag, srcName)
-		}
-		return model.FaultNoNativeStats, "none",
-			fmt.Sprintf("%s通道已连接 · 暂未收到原生 SRT 统计", tag)
 	}
 
 	upFlow := sample.SrcMbps >= minFlow
@@ -190,7 +198,7 @@ func DiagnoseChannel(
 				tag, inCC, outCC, tsSync, tsTEI)
 	}
 
-	// 3d. Physical Bonding member path degradation while group logical delivery remains intact (0 group drops)
+	// 3d. Report physical path and group observations independently.
 	if msg := checkBondingPathDegraded(sample.IngestBonding, "入站"); msg != "" {
 		return model.FaultPathMemberDegraded, "path", tag + msg
 	}
@@ -209,6 +217,10 @@ func DiagnoseChannel(
 			tag, sample.SrcMbps, sample.DstMbps, sample.SrcRTTMs, sample.DstRTTMs)
 }
 
+func protocolStatsMissing(stats *model.LegTelemetry) bool {
+	return stats != nil && (stats.Status == "unavailable" || stats.Status == "stale" || stats.Status == "invalid")
+}
+
 func checkBondingPathDegraded(b *model.BondingGroupStatus, label string) string {
 	if b == nil || !b.Enabled {
 		return ""
@@ -219,13 +231,21 @@ func checkBondingPathDegraded(b *model.BondingGroupStatus, label string) string 
 			broken++
 		}
 	}
-	if broken > 0 || b.GroupState == "degraded" {
-		return fmt.Sprintf("%s Bonding 物理成员异常（%d 条断开，组级逻辑传输保护中）", label, broken)
+	if broken == 0 && b.GroupState != "degraded" && b.PathTotalDropped == 0 {
+		return ""
 	}
-	if b.PathTotalDropped > 0 {
-		return fmt.Sprintf("%s Bonding 成员路径弃包 %d（已由冗余组保护，组级弃包 0）", label, b.PathTotalDropped)
+	path := fmt.Sprintf("%s Bonding 成员路径降级 · %d 条断开 · 路径弃包 %d", label, broken, b.PathTotalDropped)
+	native := b.NativeGroup
+	if !native.Supported || !native.Valid || native.GroupDropPkts == nil {
+		return path + " · 组级统计不可用"
 	}
-	return ""
+	if b.Direction == "ingest" && native.RemoteRcvStatsStatus == "local_receiver" {
+		return fmt.Sprintf("%s · 本机组接收弃包 %d", path, *native.GroupDropPkts)
+	}
+	if b.Direction == "egress" {
+		return fmt.Sprintf("%s · 本机组发送弃包 %d · 远端接收状态未知", path, *native.GroupDropPkts)
+	}
+	return path + " · 组接收状态未知"
 }
 
 // IsLegHealthy returns true if a leg is carrying healthy broadcast media.
