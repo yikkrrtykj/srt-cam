@@ -523,7 +523,7 @@ fn native_srt_bonding_broadcast_deduplicates_group_stats_and_survives_link_failu
     let recv_thread = thread::spawn(move || {
         let mut received = Vec::new();
         let mut buf = vec![0u8; 2048];
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(8);
         while received.len() < 60 && Instant::now() < deadline {
             match receiver.recv_msg(&mut buf) {
                 Ok(n) if n == 1316 => {
@@ -545,8 +545,17 @@ fn native_srt_bonding_broadcast_deduplicates_group_stats_and_survives_link_failu
         thread::sleep(Duration::from_millis(12));
     }
 
-    // Wait a tick before cutting link 0 so native group unique vs physical path totals are captured.
-    thread::sleep(Duration::from_millis(220));
+    // The final packets can reach the receiver after a sampler tick under runner contention.
+    // Observe both counter sources before cutting link 0.
+    assert!(
+        wait_until(Duration::from_secs(3), || {
+            let stats = fetch_stats(api_addr);
+            stats.ingest_bonding.native_group.valid
+                && stats.ingest_bonding.native_group.unique_pkts_total >= 30
+                && stats.ingest_bonding.path_total_pkts >= 55
+        }),
+        "expected sampled group and physical-path totals for the first phase"
+    );
     let mid = fetch_stats(api_addr);
     assert!(mid.ingest_bonding.enabled);
     assert_eq!(mid.ingest_bonding.mode, "broadcast");
@@ -579,9 +588,16 @@ fn native_srt_bonding_broadcast_deduplicates_group_stats_and_survives_link_failu
     }
 
     let received = recv_thread.join().expect("bonding recv thread");
-    assert_eq!(received.len(), 60);
+    assert_eq!(received, (0..60).collect::<Vec<u32>>());
 
-    thread::sleep(Duration::from_millis(220));
+    assert!(
+        wait_until(Duration::from_secs(3), || {
+            let stats = fetch_stats(api_addr);
+            stats.ingest_bonding.native_group.valid
+                && stats.ingest_bonding.native_group.unique_pkts_total >= 60
+        }),
+        "expected sampled group totals for the second phase"
+    );
     let fin = fetch_stats(api_addr);
     assert!(fin.app.conservation_ok);
     assert_eq!(fin.app.rx_ok_pkts, 60);

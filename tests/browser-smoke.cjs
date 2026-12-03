@@ -61,10 +61,12 @@ async function run() {
     };
     const wall = await browser.newPage({ viewport: { width: 1600, height: 900 } });
     wall.on("pageerror", (error) => errors.push(error.message));
-    await wall.route("**/api/v1/stream", (route) => route.abort());
-    await wall.route("**/api/v1/overview", (route) => route.fulfill({
-      json: { ...ov, groups: [unknown, protectedRoute] },
+    const fixture = { ...ov, groups: [unknown, protectedRoute] };
+    await wall.route("**/api/v1/stream", (route) => route.fulfill({
+      contentType: "text/event-stream",
+      body: `event: overview\ndata: ${JSON.stringify(fixture)}\n\n`,
     }));
+    await wall.route("**/api/v1/overview", (route) => route.fulfill({ json: fixture }));
     await wall.goto(url);
     await wall.getByTestId("monitor-toolbar").getByRole("button", { name: "多画面墙" }).click();
     const tiles = wall.getByTestId("wall-tile");
