@@ -367,18 +367,27 @@ func validateEventSheetStructure(sheet EventSheet) error {
 	return nil
 }
 
-// BackupConfigFile writes a timestamped read-only backup copy before any manual V2 -> V4 migration
-// without modifying the original file.
+// BackupConfigFile writes a unique, private backup copy before manual migration.
 func BackupConfigFile(srcPath string) (string, error) {
 	raw, err := os.ReadFile(srcPath)
 	if err != nil {
 		return "", err
 	}
-	dst := fmt.Sprintf("%s.bak.%s", srcPath, time.Now().UTC().Format("20060102T150405Z"))
-	if err := os.WriteFile(dst, raw, 0o600); err != nil {
+	pattern := filepath.Base(srcPath) + ".bak." + time.Now().UTC().Format("20060102T150405Z") + "-*"
+	backup, err := os.CreateTemp(filepath.Dir(srcPath), pattern)
+	if err != nil {
 		return "", err
 	}
-	return dst, nil
+	_, writeErr := backup.Write(raw)
+	closeErr := backup.Close()
+	if writeErr != nil || closeErr != nil {
+		_ = os.Remove(backup.Name())
+		if writeErr != nil {
+			return "", writeErr
+		}
+		return "", closeErr
+	}
+	return backup.Name(), nil
 }
 
 // ValidateEditLock enforces Haivision-style stream lock rules: while a signal's stream switch

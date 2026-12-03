@@ -380,20 +380,20 @@ func BuildSignalGroupViews(sheet config.EventSheet, allNodes map[string]model.No
 
 		sev, summary, protector := diagnosis.EvaluateSignalGroup(grp, legs)
 		out = append(out, model.SignalGroupLiveView{
-			ID:             grp.ID,
-			Name:           grp.Name,
-			Direction:      grp.Direction,
-			DirectionLabel: sheet.DirectionLabel(grp.Direction),
-			RedundancyType: grp.RedundancyType,
-			Enabled:        enabled,
-			ExpectedActive: grp.ExpectedActive,
-			Notes:          grp.Notes,
-			Severity:       sev,
-			Summary:        summary,
-			ProtectedBy:      protector,
-			ProductionSwitch: "unknown",
+			ID:                grp.ID,
+			Name:              grp.Name,
+			Direction:         grp.Direction,
+			DirectionLabel:    sheet.DirectionLabel(grp.Direction),
+			RedundancyType:    grp.RedundancyType,
+			Enabled:           enabled,
+			ExpectedActive:    grp.ExpectedActive,
+			Notes:             grp.Notes,
+			Severity:          sev,
+			Summary:           summary,
+			ProtectedBy:       protector,
+			ProductionSwitch:  "unknown",
 			MediaContinuity:   "unknown",
-			Legs:           legs,
+			Legs:              legs,
 		})
 	}
 	return out

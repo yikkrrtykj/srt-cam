@@ -386,7 +386,7 @@ func TestTimelineUsesCoherentLatestStateAndSeveritySelectedFault(t *testing.T) {
 				AppIntervalAccounting: &model.AppIntervalAccounting{PendingDeltaPkts: 7}},
 			{Timestamp: from + 1, InstanceID: "a-new", ProcessState: "running",
 				StatsStatus: "stale", AppShutdownDropPkts: 3, AppQueuePendingPkts: 1,
-				FaultCode: model.FaultStatsStale, FaultLayer: "cloud", FaultSummary: "z-latest stale"},
+				FaultCode: model.FaultNodeUnreachable, FaultLayer: "cloud", FaultSummary: "legacy management API failure"},
 		}
 		for i := range set {
 			set[i].NodeID, set[i].ChannelID = "vps-1", "cam"

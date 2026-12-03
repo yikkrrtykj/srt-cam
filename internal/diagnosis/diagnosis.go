@@ -60,12 +60,6 @@ func DiagnoseChannel(
 	default:
 		return model.FaultNoNativeStats, "cloud", tag + "中转进程状态未知 · 媒体状态待确认"
 	}
-	if cctx.PrevRestarts >= 0 && sample.RestartCount > cctx.PrevRestarts {
-		return model.FaultCloudProcessDown, "cloud",
-			fmt.Sprintf("%s中转通道发生重启 (%d→%d 次) · %s/%s",
-				tag, cctx.PrevRestarts, sample.RestartCount, sample.NodeID, sample.ChannelID)
-	}
-
 	if sample.StatsStale || sample.StatsStatus == "stale" {
 		return model.FaultStatsStale, "cloud",
 			fmt.Sprintf("%s原生引擎遥测过期（已滞后 %.1fs）· %s/%s",
@@ -134,6 +128,12 @@ func DiagnoseChannel(
 		return model.FaultUpstreamOffline, "upstream",
 			fmt.Sprintf("%s推流端中断 (%.2f Mb/s) · 中转正常 · 请检查 %s",
 				tag, sample.SrcMbps, srcName)
+	}
+
+	if cctx.PrevRestarts >= 0 && sample.RestartCount > cctx.PrevRestarts {
+		return model.FaultCloudProcessRestarted, "cloud",
+			fmt.Sprintf("%s中转通道已重启 (%d→%d 次) · 当前本机入站 %.2f / 出站 %.2f Mb/s",
+				tag, cctx.PrevRestarts, sample.RestartCount, sample.SrcMbps, sample.DstMbps)
 	}
 
 	// 3. Separate fault classes — never conflate app-layer, SRT group/protocol, TS continuity, or Bonding member path faults!
@@ -385,6 +385,8 @@ func shortFault(l model.LegLiveView) string {
 	switch l.Sample.FaultCode {
 	case model.FaultCloudProcessDown:
 		return "进程异常"
+	case model.FaultCloudProcessRestarted:
+		return "通道已重启"
 	case model.FaultCloudUDPBufDrop:
 		return "主机UDP丢包"
 	case model.FaultUpstreamOffline:

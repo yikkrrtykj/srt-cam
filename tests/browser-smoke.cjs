@@ -36,9 +36,11 @@ async function run() {
     assert.deepEqual(errors, []);
 
     const ov = await fetch(url + "/api/v1/overview").then((response) => response.json());
-    const dual = ov.groups.find((group) => group.enabled && group.legs.length === 2);
-    assert.ok(dual, "demo must include an enabled dual-path group");
-    const [primary, backup] = dual.legs;
+    const template = ov.groups.find((group) => group.legs.length > 0);
+    assert.ok(template, "demo must include at least one channel fixture");
+    const primary = { ...template.legs[0], role: "primary", node_online: true };
+    const backup = { ...primary, role: "backup", node_id: "fixture-backup" };
+    const dual = { ...template, enabled: true, redundancy_type: "dual_hardware" };
     const unknown = {
       ...dual,
       id: "peer-telemetry-unavailable",

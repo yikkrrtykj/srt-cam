@@ -386,7 +386,7 @@ func severityLabel(s model.GroupSeverity) string {
 	case model.SeverityDegradedProtected:
 		return "降级 · 有可用转发路径"
 	case model.SeverityDegradedSingle:
-		return "警告 · 链路抖动"
+		return "警告 · 转发异常"
 	default:
 		return string(s)
 	}

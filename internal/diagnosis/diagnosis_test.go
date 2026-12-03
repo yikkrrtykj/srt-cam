@@ -417,3 +417,25 @@ func TestEvaluateSignalGroupExpectedActiveOff(t *testing.T) {
 		t.Fatalf("primary healthy + backup idle with expected_active=false got %s, want HEALTHY", sevDual)
 	}
 }
+
+func TestRestartedRelayWithFlowDoesNotReportOutage(t *testing.T) {
+	sample := model.ChannelSample{
+		ProcessState: "running", RestartCount: 2, HasNativeStats: true,
+		SrcConnected: true, DstConnected: true, SrcMbps: 12, DstMbps: 11,
+	}
+	ctx := ChannelContext{PrevRestarts: 1, ExpectedActive: true}
+	sample.FaultCode, _, sample.FaultSummary = DiagnoseChannel(sample, model.HostSample{}, ctx, config.DefaultNodeConfig().Thresholds)
+	if sample.FaultCode != model.FaultCloudProcessRestarted {
+		t.Fatalf("flowing relay restart reported as %s", sample.FaultCode)
+	}
+	group := config.SignalGroupConfig{ExpectedActive: true}
+	got, _, _ := EvaluateSignalGroup(group, []model.LegLiveView{{NodeOnline: true, Sample: sample}})
+	if got != model.SeverityDegradedSingle {
+		t.Fatalf("flowing single relay restart aggregated as %s", got)
+	}
+	sample.HasNativeStats = false
+	code, _, _ := DiagnoseChannel(sample, model.HostSample{}, ctx, config.DefaultNodeConfig().Thresholds)
+	if code != model.FaultNoNativeStats {
+		t.Fatalf("running relay restart with missing data reported as %s", code)
+	}
+}

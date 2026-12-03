@@ -25,6 +25,7 @@ function faultSeverityScore(code: string): number | null {
     case "STATS_STALE":
     case "NODE_UNREACHABLE":
       return null;
+    case "CLOUD_PROCESS_RESTARTED":
     case "TUNNEL_LO_WARNING":
     case "UPSTREAM_DEGRADED":
     case "DOWNSTREAM_DEGRADED":

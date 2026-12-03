@@ -30,22 +30,23 @@ const (
 type FaultCode string
 
 const (
-	FaultHealthy            FaultCode = "HEALTHY"
-	FaultIdleExpectedOff    FaultCode = "IDLE_EXPECTED_OFF"
-	FaultStreamStopped      FaultCode = "STREAM_STOPPED"
-	FaultCloudProcessDown   FaultCode = "CLOUD_PROCESS_DOWN"
-	FaultCloudUDPBufDrop    FaultCode = "CLOUD_UDP_BUF_DROP"
-	FaultUpstreamOffline    FaultCode = "UPSTREAM_OFFLINE"
-	FaultDownstreamOffline  FaultCode = "DOWNSTREAM_OFFLINE"
-	FaultUpstreamDegraded   FaultCode = "UPSTREAM_DEGRADED"
-	FaultDownstreamDegraded FaultCode = "DOWNSTREAM_DEGRADED"
-	FaultPathMemberDegraded FaultCode = "PATH_MEMBER_DEGRADED"
-	FaultAppEgressError     FaultCode = "APP_EGRESS_ERROR"
-	FaultTSContinuityError  FaultCode = "TS_CONTINUITY_ERROR"
-	FaultStatsStale         FaultCode = "STATS_STALE"
-	FaultTunnelLOWarning    FaultCode = "TUNNEL_LO_WARNING"
-	FaultNoNativeStats      FaultCode = "NO_NATIVE_STATS"
-	FaultNodeUnreachable    FaultCode = "NODE_UNREACHABLE"
+	FaultHealthy                FaultCode = "HEALTHY"
+	FaultIdleExpectedOff        FaultCode = "IDLE_EXPECTED_OFF"
+	FaultStreamStopped          FaultCode = "STREAM_STOPPED"
+	FaultCloudProcessDown       FaultCode = "CLOUD_PROCESS_DOWN"
+	FaultCloudProcessRestarted  FaultCode = "CLOUD_PROCESS_RESTARTED"
+	FaultCloudUDPBufDrop        FaultCode = "CLOUD_UDP_BUF_DROP"
+	FaultUpstreamOffline        FaultCode = "UPSTREAM_OFFLINE"
+	FaultDownstreamOffline      FaultCode = "DOWNSTREAM_OFFLINE"
+	FaultUpstreamDegraded       FaultCode = "UPSTREAM_DEGRADED"
+	FaultDownstreamDegraded     FaultCode = "DOWNSTREAM_DEGRADED"
+	FaultPathMemberDegraded     FaultCode = "PATH_MEMBER_DEGRADED"
+	FaultAppEgressError         FaultCode = "APP_EGRESS_ERROR"
+	FaultTSContinuityError      FaultCode = "TS_CONTINUITY_ERROR"
+	FaultStatsStale             FaultCode = "STATS_STALE"
+	FaultTunnelLOWarning        FaultCode = "TUNNEL_LO_WARNING"
+	FaultNoNativeStats          FaultCode = "NO_NATIVE_STATS"
+	FaultNodeUnreachable        FaultCode = "NODE_UNREACHABLE"
 )
 
 // GroupSeverity classifies the combined health of a logical signal group (primary + backup).
@@ -410,18 +411,18 @@ type LegLiveView struct {
 
 // SignalGroupLiveView is the top-level card shown in the bidirectional overview & timeline header.
 type SignalGroupLiveView struct {
-	ID             string         `json:"id"`
-	Name           string         `json:"name"`
-	Direction      Direction      `json:"direction"`
-	DirectionLabel string         `json:"direction_label"`
-	RedundancyType RedundancyType `json:"redundancy_type"`
-	Enabled        bool           `json:"enabled"`
-	ExpectedActive bool           `json:"expected_active"`
-	Notes          string         `json:"notes,omitempty"`
-	Severity       GroupSeverity  `json:"severity"`
-	Summary        string         `json:"summary"`
+	ID               string         `json:"id"`
+	Name             string         `json:"name"`
+	Direction        Direction      `json:"direction"`
+	DirectionLabel   string         `json:"direction_label"`
+	RedundancyType   RedundancyType `json:"redundancy_type"`
+	Enabled          bool           `json:"enabled"`
+	ExpectedActive   bool           `json:"expected_active"`
+	Notes            string         `json:"notes,omitempty"`
+	Severity         GroupSeverity  `json:"severity"`
+	Summary          string         `json:"summary"`
 	ProtectedBy      string         `json:"protected_by,omitempty"` // Healthy relay observed during a degraded state.
 	ProductionSwitch string         `json:"production_switch"`
-	MediaContinuity   string         `json:"media_continuity"`
-	Legs              []LegLiveView  `json:"legs"`
+	MediaContinuity  string         `json:"media_continuity"`
+	Legs             []LegLiveView  `json:"legs"`
 }

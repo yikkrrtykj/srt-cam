@@ -511,6 +511,9 @@ export function groupStatusMeta(g: SignalGroupLiveView): { label: string; tone: 
     if (onlineLegs.some((l) => l.sample.fault_code === "STATS_STALE")) {
       return { label: "遥测过期", tone: "warn" };
     }
+    if (onlineLegs.some((l) => l.sample.fault_code === "CLOUD_PROCESS_RESTARTED")) {
+      return { label: "通道已重启", tone: "warn" };
+    }
     if (onlineLegs.some((l) => l.sample.fault_code === "APP_EGRESS_ERROR")) {
       return { label: "应用层异常", tone: "warn" };
     }

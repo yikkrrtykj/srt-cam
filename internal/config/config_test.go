@@ -209,3 +209,23 @@ func TestBackupConfigFileAndLegacyModeBRejection(t *testing.T) {
 	}
 }
 
+func TestBackupConfigFilePreservesRapidCopies(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	var copies []string
+	for _, content := range []string{"before upgrade", "candidate", "after rollback"} {
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		copyPath, err := BackupConfigFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		copies = append(copies, copyPath)
+	}
+	for i, want := range []string{"before upgrade", "candidate", "after rollback"} {
+		raw, err := os.ReadFile(copies[i])
+		if err != nil || string(raw) != want {
+			t.Fatalf("backup %d = %q, err=%v, want %q", i, raw, err, want)
+		}
+	}
+}
