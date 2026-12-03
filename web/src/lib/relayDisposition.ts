@@ -64,7 +64,8 @@ export function summarizeRelay(samples: ChannelSample[], bytes = false) {
   if (known.length) {
     const intervalMismatch = samples.some((s) => {
       const check = s.app_interval_accounting;
-      return check != null && (check.pkt_imbalance !== 0 || check.byte_imbalance !== 0);
+      return s.relay_interval_bounds?.any_mismatch === true ||
+        (check != null && (check.pkt_imbalance !== 0 || check.byte_imbalance !== 0));
     });
     if (!contiguous || !validCount(available) || !validCount(beginning) || !validCount(ending)) {
       state = "incomplete";

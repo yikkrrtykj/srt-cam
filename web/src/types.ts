@@ -107,6 +107,7 @@ export interface QueueDropClasses {
 }
 
 export interface RelayIntervalBounds {
+  any_mismatch?: boolean;
   from_ms: number;
   to_ms: number;
   open_pkts: number;

@@ -495,10 +495,14 @@ WITH samples AS (
 		FIRST_VALUE(sample_row) OVER (PARTITION BY bucket_ts ORDER BY fault_rank DESC, ts DESC, sample_row DESC) AS fault_row
 	FROM samples
 ), bucket_samples AS (
-	SELECT r.first_row, r.latest_row, r.fault_row, r.bucket_ts, s.*,
+	SELECT r.first_row, r.latest_row, r.fault_row, r.bucket_ts, s.rowid AS sample_row, s.*,
 		CASE WHEN json_valid(s.v4_ext_json) THEN s.v4_ext_json ELSE '{}' END AS ext
 	FROM ranked AS r
 	JOIN channel_samples AS s ON s.rowid = r.sample_row
+), bounded_samples AS (
+	SELECT *,
+		LAG(json_extract(ext, '$.relay_interval_bounds')) OVER (PARTITION BY bucket_ts ORDER BY ts, sample_row) AS previous_bounds
+	FROM bucket_samples
 ), aggregate AS MATERIALIZED (
 	SELECT bucket_ts, MIN(first_row) AS first_row, MIN(latest_row) AS latest_row, MIN(fault_row) AS fault_row, COUNT(*) AS sample_count,
 		SUM(has_native_stats) AS native_count,
@@ -556,7 +560,14 @@ WITH samples AS (
 		SUM(COALESCE(json_extract(ext, '$.connection_changes.destination_success'), 0)) AS connection_changes_destination_success,
 		SUM(COALESCE(json_extract(ext, '$.connection_changes.destination_reconnect'), 0)) AS connection_changes_destination_reconnect,
 		COUNT(json_extract(ext, '$.relay_interval_bounds')) AS bounded_samples,
-		SUM(json_extract(ext, '$.relay_interval_bounds.to_ms') - json_extract(ext, '$.relay_interval_bounds.from_ms')) AS bounded_duration,
+		SUM(CASE WHEN previous_bounds IS NOT NULL AND
+			(json_extract(previous_bounds, '$.to_ms') IS NOT json_extract(ext, '$.relay_interval_bounds.from_ms')
+			OR json_extract(previous_bounds, '$.close_pkts') IS NOT json_extract(ext, '$.relay_interval_bounds.open_pkts')
+			OR json_extract(previous_bounds, '$.close_bytes') IS NOT json_extract(ext, '$.relay_interval_bounds.open_bytes'))
+			THEN 1 ELSE 0 END) AS broken_boundaries,
+		MAX(CASE WHEN COALESCE(json_extract(ext, '$.app_interval_accounting.pkt_imbalance'), 0) <> 0
+			OR COALESCE(json_extract(ext, '$.app_interval_accounting.byte_imbalance'), 0) <> 0
+			OR json_extract(ext, '$.relay_interval_bounds.any_mismatch') = 1 THEN 1 ELSE 0 END) AS any_mismatch,
 		COUNT(json_extract(ext, '$.app_interval_accounting')) AS interval_samples,
 		SUM(json_extract(ext, '$.app_interval_accounting.pending_delta_pkts')) AS interval_pending_delta_pkts,
 		SUM(json_extract(ext, '$.app_interval_accounting.pending_delta_bytes')) AS interval_pending_delta_bytes,
@@ -564,7 +575,7 @@ WITH samples AS (
 		SUM(json_extract(ext, '$.app_interval_accounting.byte_imbalance')) AS interval_byte_imbalance,
 		MAX(queue_peak) AS queue_peak, SUM(ingest_ts_cc_errors) AS ingest_cc, SUM(egress_ts_cc_errors) AS egress_cc,
 		MAX(ingest_ts_cc_errors + egress_ts_cc_errors) AS peak_cc
-	FROM bucket_samples GROUP BY bucket_ts
+	FROM bounded_samples GROUP BY bucket_ts
 )
 SELECT a.bucket_ts, l.node_id, l.channel_id, l.mode, l.process_state, l.restart_count, l.uptime_sec,
 	l.src_connected, a.src_rate, a.src_rtt, a.src_packets, a.src_lost, a.src_retrans, a.src_dropped, a.src_belated, a.src_bytes, l.src_buf_ms, l.src_tsbpd_ms, l.src_link_bw_mbps, l.src_max_bw_mbps, a.src_reconnects, l.src_peer_ip,
@@ -581,8 +592,9 @@ SELECT a.bucket_ts, l.node_id, l.channel_id, l.mode, l.process_state, l.restart_
 		'$.queue_drop_classes', json(CASE WHEN a.queue_drop_classes_samples > 0 THEN json_object('waiting_pkts', a.queue_drop_classes_waiting_pkts, 'waiting_bytes', a.queue_drop_classes_waiting_bytes, 'connected_pkts', a.queue_drop_classes_connected_pkts, 'connected_bytes', a.queue_drop_classes_connected_bytes, 'unknown_pkts', a.queue_drop_classes_unknown_pkts, 'unknown_bytes', a.queue_drop_classes_unknown_bytes) END),
 		'$.connection_changes', json(CASE WHEN a.connection_changes_samples = a.sample_count THEN json_object('source_success', a.connection_changes_source_success, 'source_reconnect', a.connection_changes_source_reconnect, 'destination_success', a.connection_changes_destination_success, 'destination_reconnect', a.connection_changes_destination_reconnect) END),
 		'$.relay_interval_bounds', json(CASE WHEN a.bounded_samples = a.sample_count AND NOT a.changed_instance
-			AND a.bounded_duration = json_extract(l.v4_ext_json, '$.relay_interval_bounds.to_ms') - json_extract(o.v4_ext_json, '$.relay_interval_bounds.from_ms')
+			AND a.broken_boundaries = 0
 			THEN json_object(
+				'any_mismatch', json(CASE WHEN a.any_mismatch = 1 THEN 'true' ELSE 'false' END),
 				'from_ms', json_extract(o.v4_ext_json, '$.relay_interval_bounds.from_ms'),
 				'to_ms', json_extract(l.v4_ext_json, '$.relay_interval_bounds.to_ms'),
 				'open_pkts', json_extract(o.v4_ext_json, '$.relay_interval_bounds.open_pkts'),

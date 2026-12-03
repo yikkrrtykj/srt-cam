@@ -47,6 +47,30 @@ func defaultThresholds() config.ThresholdConfig {
 	return config.DefaultNodeConfig().Thresholds
 }
 
+func TestQueueClassEvidenceKeepsWaitingDropsOutOfPerformanceAlerts(t *testing.T) {
+	s := model.ChannelSample{
+		ProcessState: "running", HasNativeStats: true, SrcConnected: true, SrcMbps: 10,
+		AppQueueDrops: 3, QueueDropClasses: &model.QueueDropClasses{WaitingPkts: 3},
+	}
+	ctx := ChannelContext{ExpectedActive: true}
+	diagnose := func() model.FaultCode {
+		code, _, _ := DiagnoseChannel(s, model.HostSample{}, ctx, defaultThresholds())
+		return code
+	}
+	if code := diagnose(); code != model.FaultDownstreamOffline {
+		t.Fatalf("expected-active waiting verdict: %s", code)
+	}
+	s.DstConnected, s.DstMbps = true, 10
+	if code := diagnose(); code != model.FaultHealthy {
+		t.Fatalf("waiting-only eviction after recovery: %s", code)
+	}
+	s.DstMbps = 0
+	s.QueueDropClasses = &model.QueueDropClasses{ConnectedPkts: 3}
+	if code := diagnose(); code != model.FaultAppEgressError {
+		t.Fatalf("connected but stalled relay verdict: %s", code)
+	}
+}
+
 func TestDiagnoseChannelAllScenarios(t *testing.T) {
 	th := defaultThresholds()
 	cctx := ChannelContext{

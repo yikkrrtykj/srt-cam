@@ -253,7 +253,7 @@ export const SyncedTimeline = forwardRef<SyncedTimelineHandle, Props>(function S
           data: toTimeSeries(primaryLeg.samples, gapThresholdSec, (s) => Number(s.src_rtt_ms.toFixed(1))),
         },
         {
-          name: `${legLabel(primaryLeg)} 重传救回`,
+          name: `${legLabel(primaryLeg)} 重传接收`,
           type: "bar",
           yAxisIndex: 1,
           barMaxWidth: 5,
@@ -261,7 +261,7 @@ export const SyncedTimeline = forwardRef<SyncedTimelineHandle, Props>(function S
           data: toTimeSeries(primaryLeg.samples, gapThresholdSec, (s) => s.src_retrans),
         },
         {
-          name: `${legLabel(primaryLeg)} 未恢复弃包`,
+          name: `${legLabel(primaryLeg)} SRT 接收丢弃`,
           type: "bar",
           yAxisIndex: 1,
           barMaxWidth: 5,
@@ -395,7 +395,7 @@ export const SyncedTimeline = forwardRef<SyncedTimelineHandle, Props>(function S
           data: toTimeSeries(primaryLeg.samples, gapThresholdSec, (s) => Number(s.dst_rtt_ms.toFixed(1))),
         },
         {
-          name: `${legLabel(primaryLeg)} 重传救回`,
+          name: `${legLabel(primaryLeg)} 重传发送`,
           type: "bar",
           yAxisIndex: 1,
           barMaxWidth: 5,
@@ -403,7 +403,7 @@ export const SyncedTimeline = forwardRef<SyncedTimelineHandle, Props>(function S
           data: toTimeSeries(primaryLeg.samples, gapThresholdSec, (s) => s.dst_retrans),
         },
         {
-          name: `${legLabel(primaryLeg)} 未恢复弃包`,
+          name: `${legLabel(primaryLeg)} SRT 发送丢弃`,
           type: "bar",
           yAxisIndex: 1,
           barMaxWidth: 5,

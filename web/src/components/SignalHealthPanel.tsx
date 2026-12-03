@@ -120,7 +120,7 @@ function BondingGroupStrip({
           )}
           {isEgress && remoteUnsupported && (
             <span className="rounded border border-[#2A2F3A] bg-[#151820] px-1.5 py-0.5 text-[10px] text-[#8B94A5]">
-              远端接收状态未知
+              待接收端确认
             </span>
           )}
         </div>
@@ -181,9 +181,8 @@ export function SignalHealthPanel({ group, legStats, highRttMs, onRestartLeg }: 
         // Haivision 4×RTT buffer margin rule
         const hasTSBPD = s.src_tsbpd_ms > 0;
         const fourXRTT = s.src_rtt_ms * 4;
-        const marginPct = hasTSBPD ? Math.round((fourXRTT / s.src_tsbpd_ms) * 100) : 0;
         const marginLevel: "ok" | "warn" | "crit" | "idle" =
-          !hasTSBPD || !srcFlowing ? "idle" : marginPct > 100 ? "crit" : marginPct >= 75 ? "warn" : "ok";
+          hasTSBPD && srcFlowing && fourXRTT > s.src_tsbpd_ms ? "warn" : "idle";
 
         const dstRttPct = Math.min(100, Math.round((s.dst_rtt_ms / rttThreshold) * 100));
         const dstRttLevel: "ok" | "warn" | "crit" | "idle" =
@@ -350,38 +349,33 @@ export function SignalHealthPanel({ group, legStats, highRttMs, onRestartLeg }: 
 
                 <div className="space-y-1">
                   <div className="flex items-center justify-between text-[11px]">
-                    <span className="text-[#7C8596]">缓冲余量 (4×RTT / 设定)</span>
+                    <span className="text-[#7C8596]">建议延迟参考 / SRT 接收延迟设置</span>
                     <span className={cn("tabular", textTone(marginLevel))}>
                       {hasTSBPD
-                        ? `${fourXRTT.toFixed(0)} / ${s.src_tsbpd_ms.toFixed(0)}ms (${marginPct}%)`
+                        ? `${fourXRTT.toFixed(0)} / ${s.src_tsbpd_ms.toFixed(0)} ms`
                         : "-"}
                     </span>
                   </div>
-                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#1D212A]">
-                    <div
-                      className={cn("h-full transition-all", barColor(marginLevel))}
-                      style={{ width: `${hasTSBPD && srcFlowing ? Math.min(100, marginPct) : 0}%` }}
-                    />
-                  </div>
+                  <p className="text-[10px] text-[#98A1B0]">4×RTT · 延迟配置经验参考</p>
                 </div>
 
                 <div className="grid grid-cols-3 gap-1.5 pt-0.5">
                   <div className="rounded border border-[#1E222B] bg-[#13161B] px-2 py-1.5">
-                    <div className="text-[10px] text-[#757E8F]">网络丢包</div>
+                    <div className="text-[10px] text-[#757E8F]">检测丢包</div>
                     <div className="tabular text-[12.5px] font-medium text-[#E6E9EF]">{s.src_lost}</div>
                   </div>
                   <div className="rounded border border-[#1E222B] bg-[#13161B] px-2 py-1.5">
-                    <div className="text-[10px] text-[#757E8F]">重传救回</div>
-                    <div className="tabular text-[12.5px] font-medium text-[#FBBF24]">{s.src_retrans}</div>
+                    <div className="text-[10px] text-[#757E8F]">重传接收</div>
+                    <div className="tabular text-[12.5px] font-medium text-[#E6E9EF]">{s.src_retrans}</div>
                   </div>
                   <div className="rounded border border-[#1E222B] bg-[#13161B] px-2 py-1.5">
                     <div className="text-[10px] text-[#757E8F]">
-                      {hasIngestBonding ? "组未恢复弃包" : "未恢复弃包"}
+                      {hasIngestBonding ? "SRT 组接收丢弃" : "SRT 接收丢弃"}
                     </div>
                     <div
                       className={cn(
                         "tabular text-[12.5px] font-medium",
-                        s.src_dropped > 0 ? "text-[#F87171]" : srcFlowing ? "text-[#4ADE80]" : "text-[#98A1B0]"
+                        s.src_dropped > 0 ? "text-[#F87171]" : "text-[#98A1B0]"
                       )}
                     >
                       {s.src_dropped}
@@ -496,19 +490,19 @@ export function SignalHealthPanel({ group, legStats, highRttMs, onRestartLeg }: 
 
                 <div className="grid grid-cols-3 gap-1.5 pt-0.5">
                   <div className="rounded border border-[#1E222B] bg-[#13161B] px-2 py-1.5">
-                    <div className="text-[10px] text-[#757E8F]">发端报告丢包</div>
+                    <div className="text-[10px] text-[#757E8F]">出站检测丢包</div>
                     <div className="tabular text-[12.5px] font-medium text-[#E6E9EF]">{s.dst_lost}</div>
                   </div>
                   <div className="rounded border border-[#1E222B] bg-[#13161B] px-2 py-1.5">
-                    <div className="text-[10px] text-[#757E8F]">重传救回</div>
-                    <div className="tabular text-[12.5px] font-medium text-[#FBBF24]">{s.dst_retrans}</div>
+                    <div className="text-[10px] text-[#757E8F]">重传发送</div>
+                    <div className="tabular text-[12.5px] font-medium text-[#E6E9EF]">{s.dst_retrans}</div>
                   </div>
                   <div className="rounded border border-[#1E222B] bg-[#13161B] px-2 py-1.5">
-                    <div className="text-[10px] text-[#757E8F]">发端未恢复弃包</div>
+                    <div className="text-[10px] text-[#757E8F]">SRT 发送丢弃</div>
                     <div
                       className={cn(
                         "tabular text-[12.5px] font-medium",
-                        s.dst_dropped > 0 ? "text-[#F87171]" : dstFlowing ? "text-[#4ADE80]" : "text-[#98A1B0]"
+                        s.dst_dropped > 0 ? "text-[#F87171]" : "text-[#98A1B0]"
                       )}
                     >
                       {s.dst_dropped}

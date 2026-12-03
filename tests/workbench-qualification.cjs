@@ -1,0 +1,212 @@
+const assert = require("node:assert/strict");
+const { mkdir } = require("node:fs/promises");
+const { spawn } = require("node:child_process");
+const { once } = require("node:events");
+const { join } = require("node:path");
+const { setTimeout: sleep } = require("node:timers/promises");
+const { chromium } = require(process.env.PLAYWRIGHT_PACKAGE);
+
+const output = process.env.WORKBENCH_EVIDENCE;
+const processes = [];
+
+async function start(binary, port) {
+  const origin = "http://127.0.0.1:" + port;
+  const child = spawn(binary, ["--demo", "--listen", "127.0.0.1:" + port], { stdio: "inherit" });
+  processes.push(child);
+  for (let i = 0; i < 120; i++) {
+    if (child.exitCode !== null) throw new Error("demo server exited " + child.exitCode);
+    if (await fetch(origin + "/healthz").then((r) => r.ok).catch(() => false)) return origin;
+    await sleep(250);
+  }
+  throw new Error("demo did not become ready");
+}
+
+function fixtureSample(leg, to, name, long) {
+  const ts = to - 4;
+  const sample = {
+    ...leg.sample, ts, engine_version: "srt-engine/4.0.2", instance_id: "fixture-a",
+    src_mbps: 10, dst_mbps: 10, src_connected: true, dst_connected: true,
+    stats_status: "ok", stats_stale: false, has_native_stats: true, app_conservation_known: true,
+    fault_code: "HEALTHY", fault_summary: "", fault_layer: "none",
+    app_conservation_ok: true, app_rx_ok_pkts: long ? 1000 : 100, app_sent_pkts: long ? 1000 : 100,
+    app_send_errs: 0, app_queue_drops: 0, app_reconnect_flush_pkts: 0, app_shutdown_drop_pkts: 0,
+    app_queue_pending_pkts: 0, app_inflight_pkts: 0, queue_cap: 512, queue_depth: 0, queue_peak: 0,
+    app_interval_accounting: { pending_delta_pkts: 0, pending_delta_bytes: 0, pkt_imbalance: 0, byte_imbalance: 0 },
+    relay_interval_bounds: { from_ms: (ts - 2) * 1000, to_ms: ts * 1000, open_pkts: 0, close_pkts: 0, open_bytes: 0, close_bytes: 0 },
+    queue_drop_classes: { waiting_pkts: 0, connected_pkts: 0, unknown_pkts: 0, waiting_bytes: 0, connected_bytes: 0, unknown_bytes: 0 },
+    connection_changes: { source_success: 1, source_reconnect: 0, destination_success: 1, destination_reconnect: 0 },
+    connection_totals: { source_success: 1, source_reconnect: 0, destination_success: 1, destination_reconnect: 0 },
+    ingest_ts: undefined, egress_ts: undefined, ingest_bonding: undefined, egress_bonding: undefined,
+  };
+  if (name === "owner-waiting") {
+    // Owner screenshot counts. The waiting classification here is a deliberate fixture input.
+    Object.assign(sample, { app_rx_ok_pkts: 143075, app_sent_pkts: 138938, app_queue_drops: 3625, app_reconnect_flush_pkts: 512, queue_peak: 512 });
+    sample.queue_drop_classes.waiting_pkts = 3625;
+    sample.fault_code = "DOWNSTREAM_OFFLINE";
+    sample.dst_connected = false;
+    sample.dst_mbps = 0;
+  } else if (name === "connected-overflow") {
+    Object.assign(sample, { app_sent_pkts: 89, app_queue_drops: 9, app_send_errs: 2, queue_peak: 512 });
+    sample.queue_drop_classes.connected_pkts = 9;
+  } else if (name === "opening-and-ending") {
+    Object.assign(sample, { app_sent_pkts: 105, app_queue_pending_pkts: 5 });
+    Object.assign(sample.relay_interval_bounds, { open_pkts: 10, close_pkts: 5, open_bytes: 13160, close_bytes: 6580 });
+    Object.assign(sample.app_interval_accounting, { pending_delta_pkts: -5, pending_delta_bytes: -6580 });
+    sample.connection_totals.source_success = 2;
+    sample.connection_totals.source_reconnect = 1;
+    sample.connection_changes.source_reconnect = 1;
+  } else if (name === "legacy") {
+    Object.assign(sample, { engine_version: "srt-engine/4.0.1", app_sent_pkts: 97, app_queue_drops: 3 });
+    delete sample.queue_drop_classes;
+    delete sample.relay_interval_bounds;
+    delete sample.connection_totals;
+    delete sample.connection_changes;
+  } else if (name === "unsupported") {
+    sample.engine_version = "srt-engine/4.0.0";
+    sample.app_conservation_known = false;
+    delete sample.relay_interval_bounds;
+    delete sample.queue_drop_classes;
+  } else if (name === "stale") {
+    sample.stats_status = "stale";
+    sample.stats_stale = true;
+    sample.has_native_stats = false;
+    sample.fault_code = "STATS_STALE";
+    sample.fault_summary = "统计已过期";
+  } else if (name === "idle") {
+    Object.assign(sample, { src_connected: false, dst_connected: false, src_mbps: 0, dst_mbps: 0, app_rx_ok_pkts: 0, app_sent_pkts: 0, fault_code: "IDLE_EXPECTED_OFF" });
+  } else if (name === "large") {
+    sample.app_rx_ok_pkts = 1000000000000;
+    sample.app_sent_pkts = 999999999999;
+    sample.app_queue_drops = 1;
+    sample.queue_drop_classes.unknown_pkts = 1;
+  } else if (name === "restart") {
+    delete sample.relay_interval_bounds;
+    sample.instance_id = "fixture-restarted";
+  } else if (name === "mismatch") {
+    sample.app_interval_accounting.pkt_imbalance = 1;
+    sample.app_sent_pkts--;
+  }
+  const size = 1316;
+  sample.app_rx_ok_bytes = sample.app_rx_ok_pkts * size;
+  sample.app_sent_bytes = sample.app_sent_pkts * size;
+  sample.app_queue_drop_bytes = sample.app_queue_drops * size;
+  sample.app_send_err_bytes = sample.app_send_errs * size;
+  sample.app_reconnect_flush_bytes = sample.app_reconnect_flush_pkts * size;
+  if (sample.queue_drop_classes) {
+    for (const kind of ["waiting", "connected", "unknown"]) {
+      sample.queue_drop_classes[kind + "_bytes"] = sample.queue_drop_classes[kind + "_pkts"] * size;
+    }
+  }
+  return sample;
+}
+
+async function workbench(page, origin) {
+  await page.goto(origin);
+  await page.getByTestId("monitor-toolbar").getByRole("button", { name: "工作台" }).click();
+  await page.getByRole("tab", { name: "实时监看" }).click();
+}
+
+async function textMatches(locator, value) {
+  await locator.filter({ hasText: value }).waitFor();
+}
+
+async function run() {
+  await mkdir(output, { recursive: true });
+  const origin = await start(process.env.SRT_CAMD, 18892);
+  const baseline = await start(process.env.SRT_BASE_CAMD, 18893);
+  const ov = await fetch(origin + "/api/v1/overview").then((r) => r.json());
+  const group = ov.groups.find((g) => g.legs.length);
+  assert.ok(group, "expected an available demo route");
+  const leg = group.legs[0];
+  const browser = await chromium.launch({ channel: "chrome", headless: true });
+  try {
+    const before = await browser.newPage({ viewport: { width: 1520, height: 960 } });
+    await workbench(before, baseline);
+    const old = before.getByText("应用层收发守恒闭环", { exact: true }).first();
+    await old.scrollIntoViewIfNeeded();
+    await before.screenshot({ path: join(output, "00-v401-before.png") });
+    await before.close();
+    const cases = [
+      ["normal", "校验通过", true], ["idle", "校验通过", false], ["owner-waiting", "校验通过", true],
+      ["connected-overflow", "校验通过", true], ["opening-and-ending", "校验通过", true],
+      ["legacy", "区间数据不完整", false], ["unsupported", "当前引擎版本不支持", false],
+      ["stale", "暂无有效数据", false], ["restart", "区间数据不完整", false],
+      ["mismatch", "收发数据存在差异", false], ["large", "校验通过", true],
+    ];
+    for (const [name, verdict, hasBar] of cases) {
+      const narrow = name === "large";
+      const viewport = narrow ? { width: 390, height: 860 } : { width: 1520, height: 960 };
+      const page = await browser.newPage({ viewport });
+      const errors = [];
+      page.on("pageerror", (e) => errors.push(e.message));
+      const to = Math.floor(Date.now() / 1000);
+      const active = { ...group, legs: [{ ...leg, sample: fixtureSample(leg, to, name, false) }] };
+      const live = { ...ov, groups: [active] };
+      await page.route("**/api/v1/overview", (route) => route.fulfill({ json: live }));
+      await page.route("**/api/v1/stream", (route) => route.fulfill({
+        contentType: "text/event-stream", body: "event: overview\ndata: " + JSON.stringify(live) + "\n\n",
+      }));
+      await page.route("**/api/v1/timeline/**", (route) => {
+        const params = new URL(route.request().url()).searchParams;
+        const from = Number(params.get("from"));
+        const to = Number(params.get("to"));
+        const sample = fixtureSample(leg, to, name, to - from > 600);
+        return route.fulfill({ json: {
+          event_name: ov.event_name, from_ts: from, to_ts: to, group: active, live_group: active,
+          direction_label: active.direction_label, events: [],
+          legs: [{ leg, node_name: leg.node_id, host: [], samples: [sample] }],
+        } });
+      });
+      await workbench(page, origin);
+      const card = page.getByTestId("relay-disposition");
+      await textMatches(card.getByTestId("relay-verdict"), verdict);
+      assert.equal(await card.getByTestId("relay-bar").count(), hasBar ? 1 : 0);
+      assert.ok(await card.evaluate((node) => node.scrollWidth <= node.clientWidth + 1), "card overflow " + name);
+      if (name === "owner-waiting") {
+        await textMatches(card.getByTestId("relay-received"), "143,075");
+        await textMatches(card.getByTestId("relay-sent"), "97.11%");
+        await textMatches(card.getByTestId("relay-waiting"), "3,625");
+        await textMatches(card.getByTestId("relay-formula"), "143,075 = 138,938 + 3,625 + 512");
+      }
+      if (name === "opening-and-ending") {
+        await textMatches(card.getByTestId("relay-formula"), "110 = 105 + 5");
+        await card.getByText("高级详情", { exact: true }).click();
+        await card.getByRole("button", { name: "显示字节数" }).click();
+        await textMatches(card.getByTestId("relay-formula"), "144,760 = 138,180 + 6,580");
+      }
+      if (name === "connected-overflow") {
+        await textMatches(card.getByTestId("relay-connected"), "9");
+        await textMatches(card.getByTestId("relay-failed"), "2");
+      }
+      if (name === "large") await textMatches(card.getByTestId("relay-unknown"), "<0.01%");
+      if (name === "legacy") await textMatches(card.getByTestId("relay-unclassified"), "3");
+      if (name === "normal") {
+        await textMatches(page.getByTestId("ingress-ts"), "暂无有效 TS 观测");
+        await card.scrollIntoViewIfNeeded();
+        await page.screenshot({ path: join(output, "01-v402-desktop.png") });
+        await page.getByRole("button", { name: "1小时", exact: true }).click();
+        await textMatches(card.getByTestId("relay-range"), "最近1小时");
+        await textMatches(card.getByTestId("relay-received"), "1,000");
+        await card.screenshot({ path: join(output, "history-hour.png") });
+      }
+      await card.screenshot({ path: join(output, name + ".png") });
+      assert.deepEqual(errors, []);
+      await page.close();
+      console.log("Workbench browser fixture passed:", name);
+    }
+  } finally {
+    await browser.close();
+  }
+}
+
+run().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+}).finally(async () => {
+  await Promise.all(processes.map(async (child) => {
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill();
+      await once(child, "exit");
+    }
+  }));
+});

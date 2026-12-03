@@ -113,7 +113,7 @@ func DiagnoseChannel(
 			fmt.Sprintf("%s推流端无信号 (0.00 Mb/s) · 中转正常 · 请检查 %s", tag, srcName)
 	}
 
-	if upFlow && !downFlow {
+	if upFlow && !downFlow && !sample.DstConnected {
 		if sample.AppConnectErrors > 0 {
 			return model.FaultAppEgressError, "app",
 				fmt.Sprintf("%s出站连接失败 (%d 次) · 推流 %.2f Mb/s 正常 · 请检查 %s",
@@ -149,6 +149,11 @@ func DiagnoseChannel(
 				tag, sample.AppSendErrs, queueDrops, sample.AppConnectErrors, sample.AppRxErrors)
 	}
 
+	if upFlow && !downFlow {
+		return model.FaultDownstreamOffline, "downstream",
+			fmt.Sprintf("%s拉流会话已连接 · VPS 暂无发送流量 · 请核对 %s", tag, dstName)
+	}
+
 	// 3b. SRT protocol / group-level degradation (under Bonding, SrcDropped/DstDropped are native group-level drops)
 	upBufferExhausted := sample.SrcTSBPDMs > 0 && sample.SrcRTTMs*4 > sample.SrcTSBPDMs
 	upDegraded := sample.SrcRTTMs >= th.HighRTTMs ||
@@ -166,16 +171,16 @@ func DiagnoseChannel(
 		if upBufferExhausted && sample.SrcDropped == 0 && sample.SrcRTTMs < th.HighRTTMs &&
 			sample.SrcLost < th.HighLossPerSample && sample.SrcRetrans < th.HighRetrans {
 			return model.FaultUpstreamDegraded, "upstream",
-				fmt.Sprintf("%s推流段缓冲余量不足（4×RTT %.0fms 超过设定缓冲 %.0fms）· 拉流段正常",
+				fmt.Sprintf("%s推流段延迟设置低于经验参考（4×RTT %.0fms 超过设定缓冲 %.0fms）· 出站未发现该类异常",
 					tag, sample.SrcRTTMs*4, sample.SrcTSBPDMs)
 		}
 		return model.FaultUpstreamDegraded, "upstream",
-			fmt.Sprintf("%s推流段 SRT 组/协议波动 · 时延 %.0fms / 丢包 %d / 重传 %d / 弃包 %d · 拉流段正常",
+			fmt.Sprintf("%s推流端 → VPS · SRT 波动 · 时延 %.0fms / 丢包 %d / 重传 %d / 弃包 %d · 出站未发现该类异常",
 				tag, sample.SrcRTTMs, sample.SrcLost, sample.SrcRetrans, sample.SrcDropped)
 	}
 	if downDegraded && !upDegraded {
 		return model.FaultDownstreamDegraded, "downstream",
-			fmt.Sprintf("%s拉流段 SRT 组/协议波动 · 时延 %.0fms / 丢包 %d / 重传 %d / 弃包 %d · 推流段正常",
+			fmt.Sprintf("%sVPS → 拉流端 · SRT 波动 · 时延 %.0fms / 丢包 %d / 重传 %d / 弃包 %d · 入站未发现该类异常",
 				tag, sample.DstRTTMs, sample.DstLost, sample.DstRetrans, sample.DstDropped)
 	}
 	if upDegraded && downDegraded {
@@ -198,7 +203,7 @@ func DiagnoseChannel(
 	}
 	if inCC > 0 || outCC > 0 || tsSync > 0 || tsTEI > 0 {
 		return model.FaultTSContinuityError, "media",
-			fmt.Sprintf("%sMPEG-TS 媒体连续性异常 · 入站 CC错 %d / 出站 CC错 %d / Sync %d / TEI %d（非精确丢包数）",
+			fmt.Sprintf("%sMPEG-TS 媒体连续性异常 · 入站 连续性错误 %d / 出站 连续性错误 %d / Sync %d / TEI %d（非精确丢包数）",
 				tag, inCC, outCC, tsSync, tsTEI)
 	}
 
@@ -247,7 +252,7 @@ func checkBondingPathDegraded(b *model.BondingGroupStatus, label string) string 
 		return fmt.Sprintf("%s · 本机组接收弃包 %d", path, *native.GroupDropPkts)
 	}
 	if b.Direction == "egress" {
-		return fmt.Sprintf("%s · 本机组发送弃包 %d · 远端接收状态未知", path, *native.GroupDropPkts)
+		return fmt.Sprintf("%s · SRT 组发送丢弃 %d · 远端接收状态未知", path, *native.GroupDropPkts)
 	}
 	return path + " · 组接收状态未知"
 }

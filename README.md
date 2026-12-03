@@ -1,4 +1,4 @@
-# SRT-CAM V4 (V4.0.1)
+# SRT-CAM V4 (V4.0.2)
 
 部署在云服务器上的多路 SRT 点对点直播中转引擎与 Web 监看控制台。数据面基于 **Rust + Haivision `libsrt 1.5.4`**（启用 `ENABLE_BONDING=ON`）实现单进程零跳点对点转发，控制面（Go）通过本机回环 HTTP API 直接采集原生 `srt_bistats` 指标与按需 TS 预览流，支持 Makito X4、vMix、OBS、Larix 等标准 SRT 编/解码器接入。
 
@@ -9,7 +9,7 @@
 ## 核心架构与特性
 
 - **原生 Rust + `libsrt 1.5.4` 媒体引擎（`srt-engine/4.0.1`）**：单进程直接完成 `Ingest → 有界环形队列 → Egress` 点对点转发，彻底消除旧版中转容器内的本地 UDP 回环转发路径。
-- **应用层收发严格守恒闭环**：单锁一致性快照独立统计 `rx_ok`、`tx_ok`、`tx_failed`、`queue_drop`、`reconnect_flush`、`shutdown_drop`、`queue_pending`、`inflight`（包数与字节数同步守恒：`RX = TX_OK + TX_FAILED + QUEUE_DROP + RECONNECT_FLUSH + SHUTDOWN_DROP + QUEUE_PENDING + INFLIGHT`），并将 `connect_errors_total`、`rx_errors_total` 与正常重连追直播清空严格区分。
+- **VPS 中转去向与收发数据校验**：单锁一致性快照独立统计 `rx_ok`、`tx_ok`、`tx_failed`、`queue_drop`、`reconnect_flush`、`shutdown_drop`、`queue_pending`、`inflight`（包数与字节数同步守恒：`RX = TX_OK + TX_FAILED + QUEUE_DROP + RECONNECT_FLUSH + SHUTDOWN_DROP + QUEUE_PENDING + INFLIGHT`），并将 `connect_errors_total`、`rx_errors_total` 与连接时清除旧数据严格区分。
 - **原生双向 SRT Bonding 独立观测（`ingest_bonding` / `egress_bonding`）**：编译开启 `ENABLE_BONDING=ON`，直接对 `SRT_GROUP` 句柄调用非破坏性 `srt_bistats(group_id, clear=0)`，严格分层展示（1）应用层逻辑媒体流、（2）SRT 组级去重码率与组弃包、（3）各成员物理链路状态、RTT、码率与物理合计开销；出站显式声明 `remote_rcv_stats_status: "unsupported"`，不伪造远端解码器接收丢包。
 - **零解码轻量 MPEG-TS 连续性（CC）检测与引擎内部耗时分布**：在收发主路径无阻塞检查 188 字节 MPEG-TS 头（`CC错`、`Sync`、`TEI`、合法单重复包、不连续标志、`0x1FFF` 空包），并记录本机引擎内部 `queue_wait` / `srt_send` / `ingest_to_egress` 的 `P50 / P95 / P99 / 窗口峰值 / 进程峰值` 与 `queue_peak`（无样本时显式返回 `N/A`，非端到端画面延迟）。
 - **只读 `/v1/stats`、实例 ID 与新鲜度追踪**：每个引擎进程生成唯一 `instance_id`，`GET /v1/stats` 严格只读无副作用；控制面记录 `sampled_at_ms` / `fetched_at_ms` / `stored_at_ms`，自动标记过期统计（`STATS_STALE`），SQLite 历史降采样同时保留精确分子/分母总和与短窗突发峰值。
@@ -38,7 +38,7 @@
 git clone https://github.com/yikkrrtykj/srt-cam.git
 cd srt-cam
 
-docker build -f deploy/Dockerfile.camd -t srt-camd:v4.0.1 .
+docker build -f deploy/Dockerfile.camd -t srt-camd:v4.0.2 .
 bash scripts/init-node.sh --node-id vps-1 --port 8080 --up
 ```
 
@@ -76,7 +76,7 @@ bash scripts/init-node.sh --node-id vps-1 --port 8080 --up
 | `正常` | 本机转发有流量，当前可用遥测未见达到阈值的异常 |
 | `待拉流` | 推流端已接入，尚未检测到拉流端连接（出站码率独立显示为 `0.00 Mb/s`） |
 | `遥测未知` | 管理 API 不可达、通道样本缺失或原生引擎遥测过期。这些路径的媒体状态待确认 |
-| `应用层异常` | 出现出站发送失败、队列溢出、连接失败或接收错误（正常重连追直播清空不触发告警） |
+| `应用层异常` | 出现出站发送失败、队列溢出、连接失败或接收错误（连接时清除旧数据不触发告警） |
 | `信号波动` | SRT 组/协议层出现重传波动或 RTT 偏高 |
 | `严重丢包` | 存在超过缓冲窗口的未恢复弃包（Bonding 模式下以组级未恢复弃包为准） |
 | `TS连续性异常` | 轻量 MPEG-TS 头检测发现 CC / Sync / TEI 异常（仅表示连续性异常，不等于精确丢包/丢帧数） |
@@ -89,7 +89,7 @@ bash scripts/init-node.sh --node-id vps-1 --port 8080 --up
 ### 已知边界与验证说明
 
 - **转发和制作端观测**：管理 API 可达表示控制面在线，收发码率表示本机转发观测。出站 `tx_ok_pkts` 只统计本机 `libsrt` 接受发送的包，远端接收须独立确认。零 SRT 弃包只描述观测点与窗口内的协议计数。制作端实际切换和最终画面连续性均为未知，须在硬件接收和制作输出端验收。
-- **硬件联调门槛**：V4.0.1 在隔离环境通过 `libsrt 1.5.4` 实际套接字集成测试、故障注入与 10 路并发基准测试；真实 Haivision Makito X4 编/解码器双向 Bonding 联调、跨网双 VPS 拔线演练及 72 小时稳定性拷机须在生产上线前完成。
+- **硬件联调门槛**：V4.0.2 在隔离环境通过 `libsrt 1.5.4` 实际套接字集成测试、故障注入与 10 路并发基准测试；真实 Haivision Makito X4 编/解码器双向 Bonding 联调、跨网双 VPS 拔线演练及 72 小时稳定性拷机须在生产上线前完成。
 
 ---
 

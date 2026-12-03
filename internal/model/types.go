@@ -175,12 +175,13 @@ type QueueDropClasses struct {
 
 // RelayIntervalBounds identifies the actual opening and closing observations.
 type RelayIntervalBounds struct {
-	FromMs     int64 `json:"from_ms"`
-	ToMs       int64 `json:"to_ms"`
-	OpenPkts   int64 `json:"open_pkts"`
-	OpenBytes  int64 `json:"open_bytes"`
-	ClosePkts  int64 `json:"close_pkts"`
-	CloseBytes int64 `json:"close_bytes"`
+	AnyMismatch bool  `json:"any_mismatch,omitempty"`
+	FromMs      int64 `json:"from_ms"`
+	ToMs        int64 `json:"to_ms"`
+	OpenPkts    int64 `json:"open_pkts"`
+	OpenBytes   int64 `json:"open_bytes"`
+	ClosePkts   int64 `json:"close_pkts"`
+	CloseBytes  int64 `json:"close_bytes"`
 }
 
 type ConnectionCounts struct {

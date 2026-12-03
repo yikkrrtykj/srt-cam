@@ -440,3 +440,49 @@ func TestTimelineIntervalAccountingAggregatesSignedPendingChange(t *testing.T) {
 		t.Fatalf("aggregate interval accounting: %+v", got)
 	}
 }
+
+func TestTimelineDownsamplingPreservesRelayBoundariesAndMixedQueueClasses(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(filepath.Join(t.TempDir(), "v402.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	const start int64 = 1728000000
+	makeRow := func(channel string, offset int64, b *model.RelayIntervalBounds) model.ChannelSample {
+		return model.ChannelSample{
+			Timestamp: start + offset, NodeID: "vps", ChannelID: channel, InstanceID: "shared",
+			HasNativeStats: true, AppConservationKnown: true, AppQueueDrops: 2, AppQueueDropBytes: 2048,
+			AppIntervalAccounting: &model.AppIntervalAccounting{}, RelayIntervalBounds: b,
+		}
+	}
+	from := start * 1000
+	first := model.RelayIntervalBounds{FromMs: from, ToMs: from + 1000, OpenPkts: 9, OpenBytes: 9216, ClosePkts: 5, CloseBytes: 5120}
+	last := model.RelayIntervalBounds{FromMs: from + 1000, ToMs: from + 2000, OpenPkts: 5, OpenBytes: 5120, ClosePkts: 3, CloseBytes: 3072}
+	set := []model.ChannelSample{makeRow("good", 1, &first), makeRow("good", 2, &last), makeRow("gap", 1, &first)}
+	set[0].AppIntervalAccounting = &model.AppIntervalAccounting{PktImbalance: 1}
+	set[1].AppIntervalAccounting = &model.AppIntervalAccounting{PktImbalance: -1}
+	set[1].QueueDropClasses = &model.QueueDropClasses{ConnectedPkts: 2, ConnectedBytes: 2048}
+	copy := last
+	copy.FromMs++
+	set = append(set, makeRow("gap", 2, &copy))
+	if err := st.InsertSamples(ctx, model.HostSample{NodeID: "vps", Timestamp: start}, set); err != nil {
+		t.Fatal(err)
+	}
+	good, err := st.QueryChannelTimeline(ctx, "vps", "good", start, start+50, 1)
+	if err != nil || len(good) != 1 {
+		t.Fatalf("history = %v, err = %v", good, err)
+	}
+	row := good[0]
+	if b := row.RelayIntervalBounds; b == nil || b.FromMs != from || b.ToMs != from+2000 ||
+		b.OpenPkts != 9 || b.ClosePkts != 3 || !b.AnyMismatch {
+		t.Fatalf("unexpected combined boundaries: %+v", b)
+	}
+	if row.AppQueueDrops != 4 || row.QueueDropClasses == nil || row.QueueDropClasses.ConnectedPkts != 2 {
+		t.Fatalf("lost classified or legacy drop totals: %+v", row)
+	}
+	gap, err := st.QueryChannelTimeline(ctx, "vps", "gap", start, start+50, 1)
+	if err != nil || len(gap) != 1 || gap[0].RelayIntervalBounds != nil {
+		t.Fatalf("gap qualified as continuous: %+v, err = %v", gap, err)
+	}
+}

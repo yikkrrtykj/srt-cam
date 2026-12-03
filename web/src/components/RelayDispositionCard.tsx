@@ -44,6 +44,7 @@ export function RelayDispositionCard({ samples, live, label }: {
       </div>
       <div className="text-[11px] text-[#9da8b9]">{bytes ? "收到的媒体字节数" : "收到的媒体消息总数"}</div>
       <div className="tabular break-all text-lg font-semibold text-[#e4e9f1]" data-testid="relay-received">{display(received)}</div>
+      {state === "verified" && available === 0 && <div className="text-[11px] text-[#9da8b9]">暂无媒体数据</div>}
       {beginning != null && beginning > 0 && (
         <div className="tabular mb-1 text-[11px] text-[#9da8b9]">区间开始时积压 {display(beginning)} · 可分配总量 {display(available)}</div>
       )}
@@ -100,6 +101,8 @@ export function RelayDispositionCard({ samples, live, label }: {
           <span>当前队列 · {fresh ? (s.queue_depth ?? 0) + "/" + (s.queue_cap ?? "N/A") : "N/A"}</span>
           <span>队列峰值（启动以来）· {fresh ? s.queue_peak ?? "N/A" : "N/A"}</span>
           <span>在途消息 · {fresh && s.app_conservation_known ? s.app_inflight_pkts ?? 0 : "N/A"}</span>
+          <span>队列等待字节 · {fresh && s.app_conservation_known ? formatBytes(s.app_queue_pending_bytes ?? 0) : "N/A"}</span>
+          <span>在途字节 · {fresh && s.app_conservation_known ? formatBytes(s.app_inflight_bytes ?? 0) : "N/A"}</span>
           <span>引擎实例 ID · {s.instance_id || "N/A"}</span>
           <span>进程累计 · {processCheck}</span>
         </div>

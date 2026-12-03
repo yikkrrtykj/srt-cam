@@ -42,6 +42,27 @@ jobs:
           npm install --prefix "$RUNNER_TEMP/srt-browser" --no-audit --no-fund playwright@1.56.1
           PLAYWRIGHT_PACKAGE="$RUNNER_TEMP/srt-browser/node_modules/playwright" \
             SRT_CAMD=/tmp/srt-camd node tests/browser-smoke.cjs
+      - name: Compare the workbench with the V4.0.1 baseline
+        run: |
+          base=afc1d6b97b894927f5e985aaf6edf01049e0ef6c
+          git fetch --depth=1 origin "$base"
+          git worktree add --detach "$RUNNER_TEMP/srt-workbench-base" "$base"
+          ln -s "$PWD/web/node_modules" "$RUNNER_TEMP/srt-workbench-base/web/node_modules"
+          (
+            cd "$RUNNER_TEMP/srt-workbench-base"
+            npm run build --prefix web
+            CGO_ENABLED=0 go build -o /tmp/srt-camd-base ./cmd/srt-camd
+          )
+          PLAYWRIGHT_PACKAGE="$RUNNER_TEMP/srt-browser/node_modules/playwright" \
+            SRT_CAMD=/tmp/srt-camd SRT_BASE_CAMD=/tmp/srt-camd-base \
+            WORKBENCH_EVIDENCE="$RUNNER_TEMP/workbench-evidence" node tests/workbench-qualification.cjs
+      - name: Preserve workbench screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: workbench-qualification
+          path: ${{ runner.temp }}/workbench-evidence
+          if-no-files-found: ignore
 
   rust-engine:
     runs-on: ubuntu-latest
@@ -108,4 +129,4 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq ffmpeg sqlite3 iptables
       - name: Test ten-channel Docker upgrade, rollback, and re-upgrade
-        run: bash tests/docker-rollback.sh 8b9a4abb10330f4995fe2b0667f3b606d6bf5f78
+        run: bash tests/docker-rollback.sh 8b9a4abb10330f4995fe2b0667f3b606d6bf5f78 afc1d6b97b894927f5e985aaf6edf01049e0ef6c

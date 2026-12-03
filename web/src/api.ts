@@ -515,7 +515,7 @@ export function groupStatusMeta(g: SignalGroupLiveView): { label: string; tone: 
       return { label: "通道已重启", tone: "warn" };
     }
     if (onlineLegs.some((l) => l.sample.fault_code === "APP_EGRESS_ERROR")) {
-      return { label: "应用层异常", tone: "warn" };
+      return { label: "VPS 转发异常", tone: "warn" };
     }
     if (onlineLegs.some((l) => l.sample.src_dropped > 0 || l.sample.dst_dropped > 0)) {
       return { label: "严重丢包", tone: "crit" };

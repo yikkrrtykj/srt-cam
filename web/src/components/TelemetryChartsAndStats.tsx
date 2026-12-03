@@ -371,7 +371,7 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
       textStyle: { color: "#F1F3F6", fontSize: 11.5 },
     };
 
-    const spanSec = Math.max(timeline.to_ts - timeline.from_ts, windowSec);
+    const spanSec = customRange ? Math.max(1, customRange.to - customRange.from) : Math.max(timeline.to_ts - timeline.from_ts, windowSec);
     const gapThresholdSec = Math.max(30, Math.ceil((spanSec / 600) * 3));
 
     const xAxis = {
@@ -597,7 +597,11 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
   const fresh = activeLeg.node_online && !statsUnavailable(s) && !s.stats_stale &&
     (s.stats_status ? s.stats_status === "ok" : s.has_native_stats);
   const sampleScope = histSamples.length ? winLabel : "最近一次采样";
-  const relay = <RelayDispositionCard samples={histSamples} live={activeLeg} label={winLabel} />;
+  const scopedRelaySamples = timeline ? histSamples.filter((sample) => {
+    const bounds = sample.relay_interval_bounds;
+    return !bounds || (bounds.from_ms >= timeline.from_ts * 1000 && bounds.to_ms < (timeline.to_ts + 1) * 1000);
+  }) : [];
+  const relay = <RelayDispositionCard samples={scopedRelaySamples} live={activeLeg} label={winLabel} />;
   const diagnostics = <NetworkDiagnostics samples={histSamples} live={activeLeg} scope={sampleScope}
     sourceStatus={srcSt} destinationStatus={dstSt} />;
   const hasHist = histSamples.length > 0;
@@ -720,13 +724,6 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
       toast.error("复制失败，请手动复制");
     }
   }
-
-  const showFaultNote =
-    s.fault_code !== "HEALTHY" && s.fault_code !== "IDLE_EXPECTED_OFF" && Boolean(s.fault_summary);
-  const isCritNote =
-    s.fault_code === "UPSTREAM_OFFLINE" ||
-    s.fault_code === "CLOUD_PROCESS_DOWN" ||
-    s.fault_code === "NODE_UNREACHABLE";
 
   const legendBtn = (on: boolean, color: string, label: string, onClick: () => void) => (
     <button
@@ -918,18 +915,6 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
         {diagnostics}
         {relay}
         <EngineLatencyCard telemetry={fresh ? s.engine_latency : undefined} />
-        {showFaultNote && (
-          <div
-            className={cn(
-              "rounded-md border px-3 py-2 text-[11.5px] leading-relaxed",
-              isCritNote
-                ? "border-[#542228] bg-[#251316] text-[#FCA5A5]"
-                : "border-[#463315] bg-[#211A0E] text-[#FCD34D]"
-            )}
-          >
-            {s.fault_summary}
-          </div>
-        )}
       </div>
     );
   }
@@ -1290,18 +1275,6 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
         </div>
       </details>
 
-      {showFaultNote && (
-        <div
-          className={cn(
-            "rounded-md border px-3.5 py-2.5 text-[12px]",
-            isCritNote
-              ? "border-[#542228] bg-[#251316] text-[#FCA5A5]"
-              : "border-[#463315] bg-[#211A0E] text-[#FCD34D]"
-          )}
-        >
-          {s.fault_summary}
-        </div>
-      )}
     </div>
   );
 }
