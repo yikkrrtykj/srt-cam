@@ -45,11 +45,25 @@ const COLOR_AMBER = "#F59E0B";
 const COLOR_CRIMSON = "#EF4444";
 const REALTIME_SYNC_GROUP = "srt-cam-realtime-sync";
 
+function statsUnavailable(s: ChannelSample): boolean {
+  return s.fault_code === "NO_NATIVE_STATS" || s.fault_code === "STATS_STALE" || s.fault_code === "NODE_UNREACHABLE";
+}
+
+function intervalTS(s: ChannelSample, side: "ingest_ts" | "egress_ts") {
+  return s.timeline_bucket ? s.timeline_bucket[side] : s[side];
+}
+
+function protocolPackets(s: ChannelSample, side: "src" | "dst"): number {
+  if (s.protocol_counters_version === 1) return s[`${side}_protocol_packets`] ?? 0;
+  return s[`${side}_packets`] ?? 0;
+}
+
 function srcStatusText(leg: LegLiveView): { label: string; cls: string } {
-  if (!leg.node_online) return { label: "服务器离线", cls: "text-[#F87171]" };
+  if (!leg.node_online) return { label: "管理遥测不可达", cls: "text-[#FBBF24]" };
   const s = leg.sample;
   if (s.fault_code === "IDLE_EXPECTED_OFF") return { label: "待机", cls: "text-[#8B94A5]" };
   if (s.fault_code === "CLOUD_PROCESS_DOWN") return { label: "通道未启动", cls: "text-[#F87171]" };
+  if (statsUnavailable(s)) return { label: "媒体状态待确认", cls: "text-[#FBBF24]" };
   if (!s.src_connected && s.src_mbps < 0.1) return { label: "未连接", cls: "text-[#F87171]" };
   if (s.src_mbps < 0.1) return { label: "无信号", cls: "text-[#F87171]" };
   if (s.fault_code === "UPSTREAM_DEGRADED") return { label: "推流波动", cls: "text-[#FBBF24]" };
@@ -57,14 +71,15 @@ function srcStatusText(leg: LegLiveView): { label: string; cls: string } {
 }
 
 function dstStatusText(leg: LegLiveView): { label: string; cls: string } {
-  if (!leg.node_online) return { label: "服务器离线", cls: "text-[#F87171]" };
+  if (!leg.node_online) return { label: "管理遥测不可达", cls: "text-[#FBBF24]" };
   const s = leg.sample;
   if (s.fault_code === "IDLE_EXPECTED_OFF") return { label: "待机", cls: "text-[#8B94A5]" };
   if (s.fault_code === "CLOUD_PROCESS_DOWN") return { label: "通道未启动", cls: "text-[#F87171]" };
+  if (statsUnavailable(s)) return { label: "媒体状态待确认", cls: "text-[#FBBF24]" };
   if (s.fault_code === "DOWNSTREAM_OFFLINE") return { label: "待拉流", cls: "text-[#FBBF24]" };
   if (s.dst_mbps < 0.1) return { label: "未连接", cls: "text-[#F87171]" };
   if (s.fault_code === "DOWNSTREAM_DEGRADED") return { label: "拉流波动", cls: "text-[#FBBF24]" };
-  return { label: "正在接收", cls: "text-[#4ADE80]" };
+  return { label: "本机出站有流量", cls: "text-[#4ADE80]" };
 }
 
 function toSeries<T extends { ts: number }>(
@@ -100,8 +115,8 @@ function legRetransMbps(mbps: number, pkts: number, retrans: number, dtSec: numb
 }
 
 function calcRetransMbps(s: ChannelSample, dtSec: number): number {
-  const srcVal = legRetransMbps(s.src_mbps, s.src_packets ?? 0, s.src_retrans, dtSec);
-  const dstVal = legRetransMbps(s.dst_mbps, s.dst_packets ?? 0, s.dst_retrans, dtSec);
+  const srcVal = legRetransMbps(s.src_mbps, protocolPackets(s, "src"), s.src_retrans, dtSec);
+  const dstVal = legRetransMbps(s.dst_mbps, protocolPackets(s, "dst"), s.dst_retrans, dtSec);
   return Number((srcVal + dstVal).toFixed(3));
 }
 
@@ -185,7 +200,7 @@ function bondingModeLabel(mode?: string): string {
   if (!mode) return "";
   const m = mode.toLowerCase();
   if (m === "broadcast") return "双发合流";
-  if (m === "backup" || m === "mainbackup") return "主备无缝";
+  if (m === "backup" || m === "mainbackup") return "主备模式";
   if (m === "balancing") return "负载均衡";
   return mode;
 }
@@ -577,6 +592,9 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
   const winSrcPackets = hasHist
     ? histSamples.reduce((acc, x) => acc + (x.src_packets ?? 0), 0)
     : s.src_packets ?? 0;
+  const winSrcProtocolPackets = hasHist
+    ? histSamples.reduce((acc, x) => acc + protocolPackets(x, "src"), 0)
+    : protocolPackets(s, "src");
   const winSrcBytes = hasHist
     ? histSamples.reduce((acc, x) => acc + (x.src_bytes ?? 0), 0)
     : s.src_bytes ?? 0;
@@ -593,6 +611,9 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
   const winDstPackets = hasHist
     ? histSamples.reduce((acc, x) => acc + (x.dst_packets ?? 0), 0)
     : s.dst_packets ?? 0;
+  const winDstProtocolPackets = hasHist
+    ? histSamples.reduce((acc, x) => acc + protocolPackets(x, "dst"), 0)
+    : protocolPackets(s, "dst");
   const winDstBytes = hasHist
     ? histSamples.reduce((acc, x) => acc + (x.dst_bytes ?? 0), 0)
     : s.dst_bytes ?? 0;
@@ -603,6 +624,9 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
     ? histSamples.reduce((acc, x) => acc + (x.dst_reconnects ?? 0), 0)
     : s.dst_reconnects ?? 0;
 
+  const winAppRxOK = hasHist
+    ? histSamples.reduce((acc, x) => acc + (x.app_rx_ok_pkts ?? 0), 0)
+    : s.app_rx_ok_pkts ?? 0;
   const winAppSent = hasHist
     ? histSamples.reduce((acc, x) => acc + (x.app_sent_pkts ?? 0), 0)
     : s.app_sent_pkts ?? 0;
@@ -612,12 +636,58 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
   const winAppQueueDrops = hasHist
     ? histSamples.reduce((acc, x) => acc + (x.app_queue_drops ?? 0), 0)
     : s.app_queue_drops ?? 0;
-  const hasAppIssues = winAppSendErrs > 0 || winAppQueueDrops > 0;
+  const winAppReconnectFlush = hasHist
+    ? histSamples.reduce((acc, x) => acc + (x.app_reconnect_flush_pkts ?? 0), 0)
+    : s.app_reconnect_flush_pkts ?? 0;
+  const winAppRxErrors = hasHist
+    ? histSamples.reduce((acc, x) => acc + (x.app_rx_errors ?? 0), 0)
+    : s.app_rx_errors ?? 0;
+  const winAppConnectErrors = hasHist
+    ? histSamples.reduce((acc, x) => acc + (x.app_connect_errors ?? 0), 0)
+    : s.app_connect_errors ?? 0;
+  const winInTSPackets = hasHist
+    ? histSamples.reduce((acc, x) => acc + (intervalTS(x, "ingest_ts")?.ts_packets ?? 0), 0)
+    : s.ingest_ts?.ts_packets ?? 0;
+  const winInTSCC = hasHist
+    ? histSamples.reduce((acc, x) => acc + (intervalTS(x, "ingest_ts")?.cc_errors ?? 0), 0)
+    : s.ingest_ts?.cc_errors ?? 0;
+  const winInTSSync = hasHist
+    ? histSamples.reduce((acc, x) => acc + (intervalTS(x, "ingest_ts")?.sync_errors ?? 0), 0)
+    : s.ingest_ts?.sync_errors ?? 0;
+  const winInTSTEI = hasHist
+    ? histSamples.reduce((acc, x) => acc + (intervalTS(x, "ingest_ts")?.tei_errors ?? 0), 0)
+    : s.ingest_ts?.tei_errors ?? 0;
+  const winInTSDup = hasHist
+    ? histSamples.reduce((acc, x) => acc + (intervalTS(x, "ingest_ts")?.duplicate_packets ?? 0), 0)
+    : s.ingest_ts?.duplicate_packets ?? 0;
+  const winInTSDiscont = hasHist
+    ? histSamples.reduce((acc, x) => acc + (intervalTS(x, "ingest_ts")?.discontinuity_events ?? 0), 0)
+    : s.ingest_ts?.discontinuity_events ?? 0;
+  const winOutTSPackets = hasHist
+    ? histSamples.reduce((acc, x) => acc + (intervalTS(x, "egress_ts")?.ts_packets ?? 0), 0)
+    : s.egress_ts?.ts_packets ?? 0;
+  const winOutTSCC = hasHist
+    ? histSamples.reduce((acc, x) => acc + (intervalTS(x, "egress_ts")?.cc_errors ?? 0), 0)
+    : s.egress_ts?.cc_errors ?? 0;
+  const winOutTSSync = hasHist
+    ? histSamples.reduce((acc, x) => acc + (intervalTS(x, "egress_ts")?.sync_errors ?? 0), 0)
+    : s.egress_ts?.sync_errors ?? 0;
+  const winOutTSTEI = hasHist
+    ? histSamples.reduce((acc, x) => acc + (intervalTS(x, "egress_ts")?.tei_errors ?? 0), 0)
+    : s.egress_ts?.tei_errors ?? 0;
+
+  const hasAppIssues =
+    winAppSendErrs > 0 || winAppQueueDrops > 0 || winAppConnectErrors > 0 || winAppRxErrors > 0;
   const hasSrcBuf = (s.src_buf_req_bytes ?? 0) > 0;
   const hasDstBuf = (s.dst_buf_req_bytes ?? 0) > 0;
   const srcBufCapped = hasSrcBuf && (s.src_buf_eff_bytes ?? 0) < (s.src_buf_req_bytes ?? 0);
   const dstBufCapped = hasDstBuf && (s.dst_buf_eff_bytes ?? 0) < (s.dst_buf_req_bytes ?? 0);
-  const bondingMembers = s.bonding_members ?? [];
+  const ingestBonding = s.ingest_bonding?.enabled ? s.ingest_bonding : undefined;
+  const egressBonding = s.egress_bonding?.enabled ? s.egress_bonding : undefined;
+  const bondingMembers = ingestBonding?.members ?? s.bonding_members ?? [];
+  const winPeakQueue = hasHist
+    ? histSamples.reduce((m, x) => Math.max(m, x.queue_peak ?? 0), s.queue_peak ?? 0)
+    : s.queue_peak ?? 0;
 
   const srcRttRange = calcMinMaxPositive(histSamples, (x) => x.src_rtt_ms);
   const dstRttRange = calcMinMaxPositive(histSamples, (x) => x.dst_rtt_ms);
@@ -658,6 +728,9 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
     s.fault_code === "UPSTREAM_OFFLINE" ||
     s.fault_code === "CLOUD_PROCESS_DOWN" ||
     s.fault_code === "NODE_UNREACHABLE";
+
+  const formatLatVal = (v?: number | null) =>
+    typeof v === "number" && Number.isFinite(v) ? `${v.toFixed(2)}` : "N/A";
 
   const legendBtn = (on: boolean, color: string, label: string, onClick: () => void) => (
     <button
@@ -729,9 +802,26 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
 
         {/* Concise Ingest & Egress Summary + Copyable URLs */}
         <div className="space-y-3 border-t border-[#1E222B] pt-3">
-          {(s.bonding_mode || s.buf_capped) && (
+          {(ingestBonding || egressBonding || s.bonding_mode || s.buf_capped || s.stats_stale) && (
             <div className="flex flex-wrap items-center gap-1.5 text-[10.5px]">
-              {s.bonding_mode && (
+              {s.stats_stale && (
+                <span className="tabular rounded border border-[#5B4016] bg-[#251C0D] px-1.5 py-0.5 text-[#FBBF24]">
+                  遥测过期 {((s.stats_age_ms ?? 0) / 1000).toFixed(1)}s
+                </span>
+              )}
+              {ingestBonding && (
+                <span className="rounded border border-[#1E4645] bg-[#102627] px-1.5 py-0.5 text-[#2DD4BF]">
+                  入站 Bonding · {bondingModeLabel(ingestBonding.mode)}
+                  {(ingestBonding.members?.length ?? 0) > 0 ? ` (${ingestBonding.members?.length})` : ""}
+                </span>
+              )}
+              {egressBonding && (
+                <span className="rounded border border-[#1E3A5F] bg-[#0F1E33] px-1.5 py-0.5 text-[#38BDF8]">
+                  出站 Bonding · {bondingModeLabel(egressBonding.mode)}
+                  {(egressBonding.members?.length ?? 0) > 0 ? ` (${egressBonding.members?.length})` : ""}
+                </span>
+              )}
+              {!ingestBonding && !egressBonding && s.bonding_mode && (
                 <span className="rounded border border-[#1E4645] bg-[#102627] px-1.5 py-0.5 text-[#2DD4BF]">
                   Bonding · {bondingModeLabel(s.bonding_mode)}
                   {bondingMembers.length > 0 ? ` (${bondingMembers.length} 成员)` : ""}
@@ -815,7 +905,8 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
             </div>
             {hasAppIssues && (
               <div className="tabular rounded-md border border-[#542228] bg-[#251316] px-2.5 py-1.5 text-[11px] text-[#FCA5A5]">
-                应用层发送错误 {winAppSendErrs} · 队列弃包 {winAppQueueDrops}（深度 {s.queue_depth ?? 0}/{s.queue_cap ?? 512}）
+                应用层发送错 {winAppSendErrs} · 队列溢出 {winAppQueueDrops} · 连接错 {winAppConnectErrors}（深度{" "}
+                {s.queue_depth ?? 0}/{s.queue_cap ?? 512}）
               </div>
             )}
             <div className="flex items-center justify-between gap-2 rounded-md border border-[#1E222B] bg-[#0D0F12] px-2.5 py-1.5">
@@ -852,6 +943,14 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
   // ==============================================================
   // WIDE WORKSPACE LAYOUT (Option B Master-Detail Focus View)
   // ==============================================================
+  const showIngestPathRate =
+    (s.ingest_path_mbps ?? 0) > 0 && s.src_mbps > 0 && (s.ingest_path_mbps ?? 0) > s.src_mbps * 1.15;
+  const showEgressPathRate =
+    (s.egress_path_mbps ?? 0) > 0 && s.dst_mbps > 0 && (s.egress_path_mbps ?? 0) > s.dst_mbps * 1.15;
+  const consKnown = s.app_conservation_known ?? (!!s.instance_id && s.stats_status === "ok");
+  const consOK = s.app_conservation_ok === true && (s.app_pkt_imbalance ?? 0) === 0 && (s.app_byte_imbalance ?? 0) === 0;
+  const lat = s.engine_latency;
+
   return (
     <div className="space-y-4">
       {/* Charts Panel with Underline Time Window Tabs */}
@@ -945,8 +1044,15 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
                 )}
               </span>
             </StatRow>
-            <StatRow label="入站码率">
-              <span className="tabular text-[#F1F3F6] font-medium">{s.src_mbps.toFixed(2)} Mb/s</span>
+            <StatRow label="入站码率（逻辑去重）">
+              <span className="tabular text-[#F1F3F6] font-medium">
+                {s.src_mbps.toFixed(2)} Mb/s
+                {showIngestPathRate && (
+                  <span className="ml-1.5 text-[11px] font-normal text-[#757E8F]">
+                    · 物理路径合计 {(s.ingest_path_mbps ?? 0).toFixed(2)} Mb/s
+                  </span>
+                )}
+              </span>
             </StatRow>
             <StatRow label="入站时延 RTT">
               <span className="tabular text-[#E6E9EF]">
@@ -980,11 +1086,11 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
             </StatRow>
             <StatRow label="网络丢包 / 重传救回">
               <span className="tabular text-[#E6E9EF]">
-                {winSrcLost.toLocaleString()} ({formatPct(winSrcLost, winSrcPackets)}) /{" "}
-                {winSrcRetrans.toLocaleString()} ({formatPct(winSrcRetrans, winSrcPackets)})
+                {winSrcLost.toLocaleString()} ({formatPct(winSrcLost, winSrcProtocolPackets + winSrcLost)}) /{" "}
+                {winSrcRetrans.toLocaleString()} ({formatPct(winSrcRetrans, winSrcProtocolPackets + winSrcLost)})
               </span>
             </StatRow>
-            <StatRow label="未恢复弃包 / 迟到包">
+            <StatRow label={ingestBonding ? "组未恢复弃包 / 迟到包" : "未恢复弃包 / 迟到包"}>
               <span
                 className={cn(
                   "tabular font-medium",
@@ -1010,19 +1116,48 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
                 </span>
               </StatRow>
             )}
-            {(s.bonding_mode || bondingMembers.length > 0) && (
-              <StatRow label="SRT Bonding">
+            {(ingestBonding || s.bonding_mode || bondingMembers.length > 0) && (
+              <StatRow label="SRT Bonding（入站）">
                 <span className="tabular text-[#2DD4BF]">
-                  {bondingModeLabel(s.bonding_mode) || "已启用"}
+                  {bondingModeLabel(ingestBonding?.mode ?? s.bonding_mode) || "已启用"}
                   {bondingMembers.length > 0 && (
                     <span className="ml-1.5 text-[#98A1B0]">
                       · {bondingMembers.filter((m) => m.status.toLowerCase() === "running").length}/
                       {bondingMembers.length} 成员在线
                     </span>
                   )}
+                  {ingestBonding && ingestBonding.path_total_dropped > 0 && (
+                    <span className="ml-1.5 text-[#FBBF24]">
+                      · 路径弃 {ingestBonding.path_total_dropped}
+                    </span>
+                  )}
                 </span>
               </StatRow>
             )}
+            {(s.ingest_ts || winInTSPackets > 0) && (
+              <StatRow label="MPEG-TS 连续性（入站）">
+                <span className="tabular text-[#E6E9EF]" title="CC 错误仅表示检测到 TS 连续性异常，不等于精确丢包或丢帧数">
+                  <span className={winInTSCC > 0 || winInTSSync > 0 || winInTSTEI > 0 ? "text-[#FBBF24] font-medium" : "text-[#4ADE80]"}>
+                    CC错 {winInTSCC}
+                  </span>
+                  <span className="text-[#757E8F]">
+                    {" "}
+                    · Sync {winInTSSync} · TEI {winInTSTEI} · 重复 {winInTSDup} · 不连续 {winInTSDiscont} ·{" "}
+                    {s.ingest_ts?.has_ts_lock ? `${s.ingest_ts.active_pids} PID 已锁` : "未锁 TS"}
+                  </span>
+                </span>
+              </StatRow>
+            )}
+            <StatRow label="遥测新鲜度 / 实例">
+              <span className={cn("tabular", s.stats_stale ? "text-[#FBBF24]" : "text-[#98A1B0]")}>
+                {s.stats_stale
+                  ? `已过期 (${((s.stats_age_ms ?? 0) / 1000).toFixed(1)}s)`
+                  : s.stats_status === "unavailable"
+                  ? "不可用"
+                  : `正常 (${s.stats_age_ms ?? 0} ms)`}
+                {s.instance_id && <span className="ml-1.5 text-[#6F7889]">· #{s.instance_id.slice(0, 8)}</span>}
+              </span>
+            </StatRow>
           </div>
         </div>
 
@@ -1038,8 +1173,15 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
             <StatRow label="收端连接 IP">
               <span className="tabular text-[#E6E9EF]">{s.dst_peer_ip || "-"}</span>
             </StatRow>
-            <StatRow label="出站码率">
-              <span className="tabular text-[#F1F3F6] font-medium">{s.dst_mbps.toFixed(2)} Mb/s</span>
+            <StatRow label="出站码率（逻辑）">
+              <span className="tabular text-[#F1F3F6] font-medium">
+                {s.dst_mbps.toFixed(2)} Mb/s
+                {showEgressPathRate && (
+                  <span className="ml-1.5 text-[11px] font-normal text-[#757E8F]">
+                    · 物理路径合计 {(s.egress_path_mbps ?? 0).toFixed(2)} Mb/s
+                  </span>
+                )}
+              </span>
             </StatRow>
             <StatRow label="出站时延 RTT">
               <span className="tabular text-[#E6E9EF]">
@@ -1062,29 +1204,46 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
                 {winDstBytes > 0 && <span className="ml-1.5 text-[#757E8F]">· {formatBytes(winDstBytes)}</span>}
               </span>
             </StatRow>
-            <StatRow label="应用层出站发送">
-              <span className={cn("tabular", hasAppIssues ? "text-[#F87171] font-medium" : "text-[#E6E9EF]")}>
-                成功 {winAppSent.toLocaleString()} 包 · 错 {winAppSendErrs.toLocaleString()} · 队列弃{" "}
-                {winAppQueueDrops.toLocaleString()}
+            <StatRow label="应用层收发守恒闭环">
+              <span
+                className={cn("tabular", (consKnown && !consOK) || hasAppIssues ? "text-[#F87171] font-medium" : "text-[#E6E9EF]")}
+                title="RX = TX_OK + TX_FAILED + QUEUE_DROP + RECONNECT_FLUSH + QUEUE_PENDING + INFLIGHT（tx_ok 仅表示本机 libsrt 已接受发送）"
+              >
+                收 {winAppRxOK.toLocaleString()} · 发 {winAppSent.toLocaleString()} · 失败 {winAppSendErrs} · 溢出{" "}
+                {winAppQueueDrops}
                 <span className="ml-1.5 font-normal text-[#757E8F]">
-                  (队列 {s.queue_depth ?? 0}/{s.queue_cap ?? 512})
+                  · 队列 {s.queue_depth ?? 0}/{s.queue_cap ?? 512} (峰 {winPeakQueue})
+                </span>
+                <span className={cn("ml-1.5 text-[11px]", !consKnown ? "text-[#8B94A5]" : consOK ? "text-[#4ADE80]" : "text-[#F87171]")}>
+                  {!consKnown ? "守恒 N/A" : consOK ? "守恒 ✓" : `失衡 ${s.app_pkt_imbalance ?? 0}`}
                 </span>
               </span>
             </StatRow>
-            {s.last_send_error && (
-              <StatRow label="最近发送错误">
-                <span className="tabular text-[#FCA5A5]" title={s.last_send_error}>
-                  {s.last_send_error}
+            <StatRow label="重连清空 / 连接与接收错">
+              <span className="tabular text-[#98A1B0]">
+                追直播清空 {winAppReconnectFlush.toLocaleString()} 包
+                <span className={cn("ml-1.5", winAppConnectErrors > 0 || winAppRxErrors > 0 ? "text-[#F87171]" : "text-[#757E8F]")}>
+                  · 连接错 {winAppConnectErrors} · 接收错 {winAppRxErrors}
+                </span>
+              </span>
+            </StatRow>
+            {(s.last_send_error || s.last_connect_error) && (
+              <StatRow label="最近应用层错误">
+                <span
+                  className="tabular text-[#FCA5A5]"
+                  title={s.last_send_error || s.last_connect_error}
+                >
+                  {s.last_send_error || s.last_connect_error}
                 </span>
               </StatRow>
             )}
-            <StatRow label="下行丢包 / 重传救回">
+            <StatRow label="发端报告丢包 / 重传救回">
               <span className="tabular text-[#E6E9EF]">
-                {winDstLost.toLocaleString()} ({formatPct(winDstLost, winDstPackets)}) /{" "}
+                {winDstLost.toLocaleString()} ({formatPct(winDstLost, winDstProtocolPackets)}) /{" "}
                 {winDstRetrans.toLocaleString()}
               </span>
             </StatRow>
-            <StatRow label="下行未恢复弃包">
+            <StatRow label="发端未恢复弃包">
               <span
                 className={cn(
                   "tabular font-medium",
@@ -1094,6 +1253,38 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
                 {winDstDropped.toLocaleString()}
               </span>
             </StatRow>
+            <StatRow label="远端解码器接收统计">
+              <span className="tabular text-[#757E8F]">
+                不支持（发端仅可见本地提交与 NAK 反馈）
+              </span>
+            </StatRow>
+            {egressBonding && (
+              <StatRow label="SRT Bonding（出站）">
+                <span className="tabular text-[#38BDF8]">
+                  {bondingModeLabel(egressBonding.mode) || "已启用"}
+                  {(egressBonding.members?.length ?? 0) > 0 && (
+                    <span className="ml-1.5 text-[#98A1B0]">
+                      · {egressBonding.members!.filter((m) => m.status.toLowerCase() === "running").length}/
+                      {egressBonding.members!.length} 成员在线
+                    </span>
+                  )}
+                </span>
+              </StatRow>
+            )}
+            {(s.egress_ts || winOutTSPackets > 0) && (
+              <StatRow label="MPEG-TS 连续性（出站提交）">
+                <span className="tabular text-[#E6E9EF]" title="仅统计本地提交至 libsrt 的 MPEG-TS 载荷，不代表远端解码器已解码">
+                  <span className={winOutTSCC > 0 || winOutTSSync > 0 || winOutTSTEI > 0 ? "text-[#FBBF24] font-medium" : "text-[#4ADE80]"}>
+                    CC错 {winOutTSCC}
+                  </span>
+                  <span className="text-[#757E8F]">
+                    {" "}
+                    · Sync {winOutTSSync} · TEI {winOutTSTEI} ·{" "}
+                    {s.egress_ts?.has_ts_lock ? `${s.egress_ts.active_pids} PID 已锁` : "未锁 TS"}
+                  </span>
+                </span>
+              </StatRow>
+            )}
             <StatRow label="拉流重连次数">
               <span className={cn("tabular", winDstReconnects > 0 ? "text-[#FBBF24]" : "text-[#E6E9EF]")}>
                 {winDstReconnects} 次
@@ -1114,12 +1305,65 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
                   maxRestarts === 0 && udpDrops === 0 ? "text-[#4ADE80]" : "text-[#F87171]"
                 )}
               >
-                {activeLeg.node_id} · 运行 {formatUptime(s.uptime_sec)} · 重启 {maxRestarts} · 系统丢包 {udpDrops}
+                {activeLeg.node_id} · 运行 {formatUptime(s.uptime_sec)} · 重启 {maxRestarts} · 系统 UDP 溢出 {udpDrops}
               </span>
             </StatRow>
           </div>
         </div>
       </div>
+
+      {/* V4.0.1 Engine-Internal Processing Latency Distribution (Strictly non-E2E) */}
+      {lat && (
+        <div className="rounded-lg border border-[#232730] bg-[#111316] px-4 py-3">
+          <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+            <h3 className="text-[12px] font-medium text-[#E6E9EF]">
+              引擎内部处理耗时分布（ms）
+            </h3>
+            <span className="text-[11px] text-[#6F7889]">
+              仅统计本机引擎内部排队与发送调用，非端到端网络/画面延迟 · 队列峰值 {lat.queue_peak}
+            </span>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5 text-[11.5px]">
+            {[
+              { title: "队列等待 (Queue Wait)", m: lat.queue_wait },
+              { title: "SRT 发送调用 (SRT Send)", m: lat.srt_send },
+              { title: "入站到出站提交 (Ingest→Egress)", m: lat.ingest_to_egress },
+            ].map(({ title, m }) => (
+              <div key={title} className="rounded border border-[#1E222B] bg-[#0D1014] px-3 py-2">
+                <div className="flex items-center justify-between text-[11px] text-[#8B94A5] mb-1">
+                  <span>{title}</span>
+                  <span className="tabular text-[10px] text-[#6F7889]" title={m.last_sample_age_ms != null ? `距最近样本 ${m.last_sample_age_ms} ms` : undefined}>
+                    {m.window_samples > 0 ? `${m.window_samples.toLocaleString()} 样本` : "窗口无样本"}
+                    {m.window_ms != null && ` · ${(m.window_ms / 1000).toFixed(1)}s`}
+                  </span>
+                </div>
+                <div className="tabular grid grid-cols-5 gap-1 text-[11.5px]">
+                  <div>
+                    <div className="text-[10px] text-[#6F7889]">P50</div>
+                    <div className="text-[#E6E9EF] font-medium">{formatLatVal(m.p50_ms)}</div>
+                  </div>
+                  <div>
+                    <div className="text-[10px] text-[#6F7889]">P95</div>
+                    <div className="text-[#E6E9EF] font-medium">{formatLatVal(m.p95_ms)}</div>
+                  </div>
+                  <div>
+                    <div className="text-[10px] text-[#6F7889]">P99</div>
+                    <div className="text-[#FBBF24] font-medium">{formatLatVal(m.p99_ms)}</div>
+                  </div>
+                  <div>
+                    <div className="text-[10px] text-[#6F7889]">窗口峰值</div>
+                    <div className="text-[#98A1B0]">{formatLatVal(m.interval_max_ms)}</div>
+                  </div>
+                  <div>
+                    <div className="text-[10px] text-[#6F7889]">进程峰值</div>
+                    <div className="text-[#98A1B0]">{formatLatVal(m.lifetime_max_ms ?? m.max_ms)}</div>
+                  </div>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       {showFaultNote && (
         <div

@@ -65,12 +65,16 @@ func (m *Manager) UpdatePeers(peers []config.PeerNodeConfig) {
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	previous := make(map[string]config.PeerNodeConfig, len(m.cfg.Peers))
+	for _, p := range m.cfg.Peers {
+		previous[p.NodeID] = p
+	}
 	m.cfg.Peers = cp
 
 	keep := make(map[string]bool, len(cp))
 	for _, p := range cp {
 		keep[p.NodeID] = true
-		if cur, ok := m.peers[p.NodeID]; ok {
+		if cur, ok := m.peers[p.NodeID]; ok && previous[p.NodeID].APIURL == p.APIURL && previous[p.NodeID].APIToken == p.APIToken {
 			cur.DisplayName = p.DisplayName
 			cur.Region = p.Region
 			cur.PublicIP = p.PublicIP
@@ -119,7 +123,12 @@ func (m *Manager) PollPeers(ctx context.Context, sheet config.EventSheet) {
 			defer wg.Done()
 			st := m.fetchPeerLive(ctx, peer)
 			m.mu.Lock()
-			m.peers[peer.NodeID] = st
+			for _, current := range m.cfg.Peers {
+				if current == peer {
+					m.peers[peer.NodeID] = st
+					break
+				}
+			}
 			m.mu.Unlock()
 		}(p)
 	}
@@ -190,6 +199,14 @@ func (m *Manager) QueryPeerTimeline(ctx context.Context, nodeID, channelID strin
 	var payload PeerTimelinePayload
 	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
 		return PeerTimelinePayload{}, err
+	}
+	if payload.NodeID != nodeID {
+		return PeerTimelinePayload{}, fmt.Errorf("peer %s timeline response node ID mismatch", nodeID)
+	}
+	for _, sample := range payload.Channel {
+		if sample.NodeID != nodeID || sample.ChannelID != channelID {
+			return PeerTimelinePayload{}, fmt.Errorf("peer %s timeline response channel identity mismatch", nodeID)
+		}
 	}
 	return payload, nil
 }
@@ -387,6 +404,10 @@ func (m *Manager) fetchPeerLive(ctx context.Context, peer config.PeerNodeConfig)
 		fallback.Error = err.Error()
 		return fallback
 	}
+	if st.NodeID != peer.NodeID {
+		fallback.Error = "管理接口返回的节点标识不符"
+		return fallback
+	}
 	if st.DisplayName == "" {
 		st.DisplayName = peer.DisplayName
 	}
@@ -398,8 +419,18 @@ func (m *Manager) fetchPeerLive(ctx context.Context, peer config.PeerNodeConfig)
 	}
 	st.Online = true
 	st.Error = ""
-	if st.Channels == nil {
-		st.Channels = map[string]model.ChannelSample{}
+	// A reachable API can still serve an old snapshot when its collector stalls.
+	maxAgeSec := int64(max(30, 3*m.cfg.SampleIntervalSec+3))
+	ageSec := time.Now().Unix() - st.UpdatedAt
+	if st.UpdatedAt <= 0 || ageSec > maxAgeSec || ageSec < -maxAgeSec {
+		st.Channels = nil
+		st.Host = model.HostSample{}
+		st.Error = "节点遥测时间无效或已过期"
+	}
+	for id, sample := range st.Channels {
+		if sample.NodeID != peer.NodeID || sample.ChannelID != id {
+			delete(st.Channels, id)
+		}
 	}
 	return st
 }
@@ -446,22 +477,30 @@ func (m *Manager) simulateDemoPeers(sheet config.EventSheet) {
 					uptime = 0
 				}
 
+				nowMs := now.UnixMilli()
 				s := model.ChannelSample{
-					Timestamp:      now.Unix(),
-					NodeID:         peer.NodeID,
-					ChannelID:      leg.ChannelID,
-					Mode:           model.ModeSRTRelay,
-					ProcessState:   procState,
-					RestartCount:   0,
-					UptimeSec:      uptime,
-					EngineVersion:  "srt-engine/4.0.0",
-					HasNativeStats: !stopped,
-					PathMedium:     "WAN",
-					SrcBufReqBytes: 33554432,
-					SrcBufEffBytes: 33554432,
-					DstBufReqBytes: 33554432,
-					DstBufEffBytes: 33554432,
-					QueueCap:       512,
+					Timestamp:             now.Unix(),
+					NodeID:                peer.NodeID,
+					ChannelID:             leg.ChannelID,
+					Mode:                  model.ModeSRTRelay,
+					ProcessState:          procState,
+					RestartCount:          0,
+					UptimeSec:             uptime,
+					EngineVersion:         "srt-engine/4.0.1",
+					InstanceID:            fmt.Sprintf("peer%02d0000000000000000000000%04d", pIdx+1, idx+1),
+					SampledAtMs:           nowMs - 140,
+					FetchedAtMs:           nowMs,
+					StatsAgeMs:            140,
+					StatsStatus:           "ok",
+					EgressRemoteRcvStatus: "unsupported",
+					AppConservationOK:     true,
+					HasNativeStats:        !stopped,
+					PathMedium:            "WAN",
+					SrcBufReqBytes:        33554432,
+					SrcBufEffBytes:        33554432,
+					DstBufReqBytes:        33554432,
+					DstBufEffBytes:        33554432,
+					QueueCap:              512,
 				}
 				if !stopped && grp.ExpectedActive {
 					s.SrcPeerIP = srcPeerIP
@@ -469,14 +508,21 @@ func (m *Manager) simulateDemoPeers(sheet config.EventSheet) {
 					s.SrcConnected = true
 					s.DstConnected = true
 					s.SrcMbps = baseRate + 0.25*math.Cos(elapsed/6.0+float64(idx))
+					s.IngestLogicalMbps = s.SrcMbps
+					s.IngestPathMbps = s.SrcMbps
 					s.DstMbps = s.SrcMbps
+					s.EgressLogicalMbps = s.DstMbps
+					s.EgressPathMbps = s.DstMbps
 					s.SrcPackets = int64(s.SrcMbps * 180)
 					s.DstPackets = int64(s.DstMbps * 180)
+					s.AppRxOKPkts = s.SrcPackets
 					s.AppSentPkts = s.DstPackets
 					s.SrcBytes = int64(s.SrcMbps * 250000)
 					s.DstBytes = int64(s.DstMbps * 250000)
+					s.AppRxOKBytes = s.SrcBytes
 					s.AppSentBytes = s.DstBytes
 					s.QueueDepth = 2
+					s.QueuePeak = 5
 					s.SrcRTTMs = 37.0 + 3.5*math.Sin(elapsed/8.0+float64(pIdx))
 					s.DstRTTMs = 43.0 + 4.0*math.Cos(elapsed/9.0+float64(pIdx))
 					s.SrcBufMs = 42.0 + 6.0*math.Sin(elapsed/7.0+float64(pIdx))
@@ -486,6 +532,8 @@ func (m *Manager) simulateDemoPeers(sheet config.EventSheet) {
 					s.DstLinkBWMbps = 44.0 + 3.5*math.Cos(elapsed/22.0+float64(pIdx))
 					s.SrcMaxBWMbps = 1000
 					s.DstMaxBWMbps = 1000
+					s.IngestTS = &model.TSContinuitySample{TSPackets: s.SrcPackets * 7, ActivePIDs: 4, HasTSLock: true}
+					s.EgressTS = &model.TSContinuitySample{TSPackets: s.DstPackets * 7, ActivePIDs: 4, HasTSLock: true}
 					if idx%2 == 0 {
 						s.VideoFPS = 59.94
 					} else {

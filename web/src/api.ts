@@ -385,7 +385,7 @@ export interface ChannelLossSummary {
 
 export function channelLossSummary(leg?: LegLiveView): ChannelLossSummary {
   if (!leg || !leg.node_online) {
-    return { text: "-", tone: "idle", lost: 0, drops: 0, detail: "节点离线" };
+    return { text: "-", tone: "idle", lost: 0, drops: 0, detail: "管理遥测不可达" };
   }
   const s = leg.sample;
   if (s.fault_code === "STREAM_STOPPED" || (!s.src_connected && s.src_mbps < 0.1)) {
@@ -474,6 +474,12 @@ export function faultLayerLabel(layer: string): string {
       return "中转服务器";
     case "tunnel":
       return "转发隧道";
+    case "path":
+      return "成员链路";
+    case "app":
+      return "应用转发";
+    case "media":
+      return "媒体流 (TS)";
     default:
       return "整路";
   }
@@ -493,14 +499,33 @@ export function groupStatusMeta(g: SignalGroupLiveView): { label: string; tone: 
   if (!g.enabled || g.severity === "STOPPED") {
     return { label: "已停止", tone: "idle" };
   }
+  if (g.legs.some((l) => !l.node_online || l.sample.fault_code === "NODE_UNREACHABLE" ||
+    l.sample.fault_code === "NO_NATIVE_STATS" || l.sample.fault_code === "STATS_STALE")) {
+    return severityMeta("TELEMETRY_UNKNOWN");
+  }
   if (isGroupAwaitingDownstream(g)) {
     return { label: "待拉流", tone: "warn" };
   }
-  if (
-    g.severity === "DEGRADED_SINGLE" &&
-    g.legs.some((l) => l.node_online && (l.sample.src_dropped > 0 || l.sample.dst_dropped > 0))
-  ) {
-    return { label: "严重丢包", tone: "crit" };
+  if (g.severity === "DEGRADED_SINGLE") {
+    const onlineLegs = g.legs.filter((l) => l.node_online);
+    if (onlineLegs.some((l) => l.sample.fault_code === "STATS_STALE")) {
+      return { label: "遥测过期", tone: "warn" };
+    }
+    if (onlineLegs.some((l) => l.sample.fault_code === "CLOUD_PROCESS_RESTARTED")) {
+      return { label: "通道已重启", tone: "warn" };
+    }
+    if (onlineLegs.some((l) => l.sample.fault_code === "APP_EGRESS_ERROR")) {
+      return { label: "应用层异常", tone: "warn" };
+    }
+    if (onlineLegs.some((l) => l.sample.src_dropped > 0 || l.sample.dst_dropped > 0)) {
+      return { label: "严重丢包", tone: "crit" };
+    }
+    if (onlineLegs.some((l) => l.sample.fault_code === "TS_CONTINUITY_ERROR")) {
+      return { label: "TS连续性异常", tone: "warn" };
+    }
+    if (onlineLegs.some((l) => l.sample.fault_code === "PATH_MEMBER_DEGRADED")) {
+      return { label: "成员异常", tone: "warn" };
+    }
   }
   return severityMeta(g.severity);
 }
@@ -512,11 +537,13 @@ export function severityMeta(sev: string): { label: string; tone: BroadcastTone 
     case "STOPPED":
       return { label: "已停止", tone: "idle" };
     case "DEGRADED_PROTECTED":
-      return { label: "备路接管", tone: "warn" };
+      return { label: "有可用路径", tone: "warn" };
     case "DEGRADED_SINGLE":
       return { label: "信号波动", tone: "warn" };
+    case "TELEMETRY_UNKNOWN":
+      return { label: "遥测未知", tone: "warn" };
     case "CRITICAL_OUTAGE":
-      return { label: "信号中断", tone: "crit" };
+      return { label: "转发中断", tone: "crit" };
     default:
       return { label: "待机", tone: "idle" };
   }
@@ -524,17 +551,21 @@ export function severityMeta(sev: string): { label: string; tone: BroadcastTone 
 
 export function legTone(leg: LegLiveView): BroadcastTone {
   if (leg.sample.fault_code === "STREAM_STOPPED") return "idle";
-  if (!leg.node_online) return "crit";
+  if (!leg.node_online) return "warn";
   switch (leg.sample.fault_code) {
     case "HEALTHY":
       return "ok";
     case "IDLE_EXPECTED_OFF":
       return "idle";
     case "DOWNSTREAM_OFFLINE":
+    case "PATH_MEMBER_DEGRADED":
+    case "APP_EGRESS_ERROR":
+    case "TS_CONTINUITY_ERROR":
+    case "STATS_STALE":
+    case "NODE_UNREACHABLE":
       return "warn";
     case "UPSTREAM_OFFLINE":
     case "CLOUD_PROCESS_DOWN":
-    case "NODE_UNREACHABLE":
       return "crit";
     default:
       return "warn";
@@ -544,7 +575,7 @@ export function legTone(leg: LegLiveView): BroadcastTone {
 export function redundancyText(t: string): string {
   switch (t) {
     case "makito_bonding":
-      return "单机双路无缝";
+      return "单机双路 Bonding";
     case "dual_hardware":
       return "双机热备";
     default:

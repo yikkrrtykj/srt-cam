@@ -1,85 +1,21 @@
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{SocketAddr, TcpStream, UdpSocket};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use srt_engine::config::{BondingMode, EgressMode, EngineConfig};
 use srt_engine::pipeline::EngineHandle;
-use srt_engine::srt::{connect_live_caller, SocketOpts};
+use srt_engine::srt::{connect_live_caller, create_live_listener, SocketOpts};
 use srt_engine::telemetry::{HealthSnapshot, StatsSnapshot};
 
-fn http_get(addr: SocketAddr, path: &str) -> (u16, Vec<u8>) {
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).expect("connect api");
-    stream
-        .set_read_timeout(Some(Duration::from_secs(3)))
-        .expect("set read timeout");
-    let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
-    stream.write_all(req.as_bytes()).expect("write request");
-    let mut raw = Vec::new();
-    let _ = stream.read_to_end(&mut raw);
-    let header_end = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .expect("valid http response");
-    let head = String::from_utf8_lossy(&raw[..header_end]);
-    let status: u16 = head
-        .lines()
-        .next()
-        .unwrap_or("")
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
-    (status, raw[header_end + 4..].to_vec())
-}
-
-fn fetch_stats(addr: SocketAddr) -> StatsSnapshot {
-    let (status, body) = http_get(addr, "/v1/stats");
-    assert_eq!(status, 200, "GET /v1/stats returned status {status}");
-    serde_json::from_slice(&body).expect("parse StatsSnapshot JSON")
-}
-
-fn encode_pts(pts: u64) -> [u8; 5] {
-    [
-        0x21 | (((pts >> 29) & 0x0E) as u8),
-        ((pts >> 22) & 0xFF) as u8,
-        0x01 | (((pts >> 14) & 0xFE) as u8),
-        ((pts >> 7) & 0xFF) as u8,
-        0x01 | (((pts << 1) & 0xFE) as u8),
-    ]
-}
-
-fn make_mpegts_video_datagram(frame_idx: usize, gop_offsets: &[usize; 4]) -> Vec<u8> {
-    // 7 x 188 = 1316 bytes (standard SRT live MPEG-TS payload size)
-    let mut out = vec![0xFFu8; 1316];
-    let gop_base = (frame_idx / 4) * 4;
-    let disp_idx = gop_base + gop_offsets[frame_idx % 4];
-    let pts = ((disp_idx as f64) * 1501.5).round() as u64; // 59.94 fps in 90 kHz ticks
-
-    // Packet 0: Video PES header on PID 0x0100 with PTS + sequence marker in payload
-    out[0] = 0x47;
-    out[1] = 0x41; // PUSI=1, PID high = 0x01
-    out[2] = 0x00; // PID low = 0x00 -> PID 0x0100
-    out[3] = 0x10 | ((frame_idx as u8) & 0x0F);
-    out[4..8].copy_from_slice(&[0x00, 0x00, 0x01, 0xE0]);
-    out[8..13].copy_from_slice(&[0x00, 0x00, 0x80, 0x80, 0x05]);
-    out[13..18].copy_from_slice(&encode_pts(pts));
-    out[18..22].copy_from_slice(&(frame_idx as u32).to_be_bytes());
-
-    // Packets 1..6: continuation MPEG-TS packets on PID 0x0100
-    for k in 1..7 {
-        let base = k * 188;
-        out[base] = 0x47;
-        out[base + 1] = 0x01;
-        out[base + 2] = 0x00;
-        out[base + 3] = 0x10 | (((frame_idx + k) as u8) & 0x0F);
-    }
-    out
-}
+#[path = "qualification_impairment/matrix.rs"]
+mod timing_matrix;
 
 fn test_engine_config(queue_cap: usize) -> EngineConfig {
     EngineConfig {
-        channel_id: "srt-test1".to_string(),
+        channel_id: "srt-cam-test".to_string(),
         ingest_listen: "127.0.0.1:0".parse().unwrap(),
         egress: EgressMode::Listener("127.0.0.1:0".parse().unwrap()),
         bonding_mode: BondingMode::Auto,
@@ -91,22 +27,81 @@ fn test_engine_config(queue_cap: usize) -> EngineConfig {
         streamid: None,
         queue_cap,
         api_listen: "127.0.0.1:0".parse().unwrap(),
-        max_preview_viewers: 2,
-        preview_timeout_sec: 3,
-        stats_interval_ms: 150,
+        stats_interval_ms: 100,
+        max_preview_viewers: 4,
+        preview_timeout_sec: 5,
     }
 }
 
 fn test_client_opts() -> SocketOpts {
     SocketOpts {
-        rcvbuf_bytes: 4 * 1024 * 1024,
-        sndbuf_bytes: 4 * 1024 * 1024,
+        rcvbuf_bytes: 2 * 1024 * 1024,
+        sndbuf_bytes: 2 * 1024 * 1024,
         latency_ms: 80,
-        pbkeylen: 16,
-        rcv_timeout_ms: 300,
-        snd_timeout_ms: 300,
+        allow_group_connect: true,
+        rcv_timeout_ms: 250,
+        snd_timeout_ms: 250,
         ..Default::default()
     }
+}
+
+fn encode_pts(dst: &mut [u8], pts: u64) {
+    dst[0] = 0x21 | (((pts >> 30) & 0x07) << 1) as u8;
+    dst[1] = ((pts >> 22) & 0xFF) as u8;
+    dst[2] = 0x01 | (((pts >> 15) & 0x7F) << 1) as u8;
+    dst[3] = ((pts >> 7) & 0xFF) as u8;
+    dst[4] = 0x01 | ((pts & 0x7F) << 1) as u8;
+}
+
+/// Build a 7x188=1316-byte MPEG-TS datagram with valid 0..15 Continuity Counters on PID 0x0100,
+/// a 59.94 fps B-frame-reordered video PES PTS on packet 0, and a sequence ID tag.
+fn make_mpegts_video_datagram(frame_idx: usize, gop_offsets: &[usize]) -> Vec<u8> {
+    let mut buf = vec![0xFFu8; 1316];
+    let gop = gop_offsets.len();
+    let display_idx = (frame_idx / gop) * gop + gop_offsets[frame_idx % gop];
+    let pts = 90_000 + ((display_idx as u64) * 90_000 * 1001) / 60_000;
+
+    let base_cc = (frame_idx * 7) as u8;
+    for slot in 0..7 {
+        let p = &mut buf[slot * 188..(slot + 1) * 188];
+        p[0] = 0x47;
+        p[1] = if slot == 0 { 0x41 } else { 0x01 }; // PUSI on slot 0, PID 0x0100
+        p[2] = 0x00;
+        p[3] = 0x10 | ((base_cc.wrapping_add(slot as u8)) & 0x0F); // payload only + valid CC
+        if slot == 0 {
+            p[4..13].copy_from_slice(&[0x00, 0x00, 0x01, 0xE0, 0x00, 0x00, 0x80, 0x80, 0x05]);
+            encode_pts(&mut p[13..18], pts);
+            p[18..22].copy_from_slice(&(frame_idx as u32).to_be_bytes());
+        }
+    }
+    buf
+}
+
+fn http_get(addr: SocketAddr, path: &str) -> (u16, Vec<u8>) {
+    let mut s = TcpStream::connect(addr).expect("connect api");
+    s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    s.write_all(req.as_bytes()).unwrap();
+    let mut resp = Vec::new();
+    let _ = s.read_to_end(&mut resp);
+    let hdr_end = resp
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("HTTP header delimiter");
+    let head = String::from_utf8_lossy(&resp[..hdr_end]);
+    let status = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse::<u16>().ok())
+        .unwrap_or(0);
+    (status, resp[hdr_end + 4..].to_vec())
+}
+
+fn fetch_stats(addr: SocketAddr) -> StatsSnapshot {
+    let (status, body) = http_get(addr, "/v1/stats");
+    assert_eq!(status, 200, "GET /v1/stats status={status}");
+    serde_json::from_slice(&body).expect("parse StatsSnapshot JSON")
 }
 
 fn wait_until<F: Fn() -> bool>(timeout: Duration, pred: F) -> bool {
@@ -117,15 +112,122 @@ fn wait_until<F: Fn() -> bool>(timeout: Duration, pred: F) -> bool {
         }
         thread::sleep(Duration::from_millis(25));
     }
-    false
+    pred()
+}
+
+/// Deterministic in-process UDP fault-injection proxy (no root / tc required) supporting
+/// packet drop, burst drop, jitter delay, and packet reordering on caller->server media flow.
+struct UdpImpairmentProxy {
+    listen_addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+#[derive(Clone, Copy)]
+struct ImpairmentProfile {
+    /// Drop 1 out of every N data packets (> 64 bytes) from client -> server (0 = disabled).
+    drop_every_n: u64,
+    /// Burst drop window [burst_start, burst_end) in data packet index (0, 0 = disabled).
+    burst_start: u64,
+    burst_end: u64,
+    /// Reorder pair every M data packets (0 = disabled).
+    reorder_every_m: u64,
+    /// Artificial jitter delay in milliseconds on every 3rd packet.
+    jitter_ms: u64,
+}
+
+impl UdpImpairmentProxy {
+    fn start(target: SocketAddr, profile: ImpairmentProfile) -> Self {
+        let front = UdpSocket::bind("127.0.0.1:0").expect("bind proxy front");
+        let back = UdpSocket::bind("127.0.0.1:0").expect("bind proxy back");
+        front.set_read_timeout(Some(Duration::from_millis(10))).unwrap();
+        back.set_read_timeout(Some(Duration::from_millis(10))).unwrap();
+        let listen_addr = front.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_c = Arc::clone(&stop);
+
+        let handle = thread::spawn(move || {
+            let mut client_addr: Option<SocketAddr> = None;
+            let mut buf = [0u8; 2048];
+            let mut data_idx = 0u64;
+            let mut held_for_reorder: Option<Vec<u8>> = None;
+
+            while !stop_c.load(Ordering::Relaxed) {
+                if let Ok((n, src)) = front.recv_from(&mut buf) {
+                    client_addr = Some(src);
+                    // SRT data packets have MSB=0 on first byte and payload > 16 bytes; keep handshake/control intact.
+                    let is_srt_data = n > 64 && (buf[0] & 0x80) == 0;
+                    if is_srt_data {
+                        data_idx += 1;
+                        if profile.burst_end > profile.burst_start
+                            && data_idx >= profile.burst_start
+                            && data_idx < profile.burst_end
+                        {
+                            continue; // drop entire burst
+                        }
+                        if profile.drop_every_n > 0 && data_idx % profile.drop_every_n == 0 {
+                            continue; // drop packet
+                        }
+                        if profile.jitter_ms > 0 && data_idx % 3 == 0 {
+                            thread::sleep(Duration::from_millis(profile.jitter_ms));
+                        }
+                        if profile.reorder_every_m > 0 && data_idx % profile.reorder_every_m == 0 {
+                            if held_for_reorder.is_none() {
+                                held_for_reorder = Some(buf[..n].to_vec());
+                                continue;
+                            }
+                        }
+                    }
+                    let _ = back.send_to(&buf[..n], target);
+                    if let Some(held) = held_for_reorder.take() {
+                        let _ = back.send_to(&held, target);
+                    }
+                }
+                while let Ok((n, _)) = back.recv_from(&mut buf) {
+                    if let Some(caddr) = client_addr {
+                        let _ = front.send_to(&buf[..n], caddr);
+                    }
+                }
+            }
+        });
+
+        Self {
+            listen_addr,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn addr(&self) -> SocketAddr {
+        self.listen_addr
+    }
+}
+
+impl Drop for UdpImpairmentProxy {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
 }
 
 #[test]
-fn point_to_point_srt_relay_stats_fps_and_preview_tap() {
-    let mut engine = EngineHandle::start(test_engine_config(512)).expect("start engine");
+fn point_to_point_srt_relay_conservation_ts_cc_latency_readonly_and_preview() {
+    let mut engine = EngineHandle::start(test_engine_config(256)).expect("start engine");
     let ingest_addr = engine.ingest_addr();
     let egress_addr = engine.egress_listen_addr().expect("egress listener addr");
     let api_addr = engine.api_addr();
+    let instance_id = engine.instance_id().to_string();
+    assert_eq!(instance_id.len(), 32, "instance_id must be 32-char hex");
+
+    // Empty idle engine must report None (N/A) for latency percentiles.
+    let idle = fetch_stats(api_addr);
+    assert_eq!(idle.instance_id, instance_id);
+    assert!(idle.latency.queue_wait.p50_ms.is_none());
+    assert!(idle.latency.srt_send.p95_ms.is_none());
+    assert!(idle.latency.ingest_to_egress.p99_ms.is_none());
+    assert!(idle.app.conservation_ok);
 
     let opts = test_client_opts();
     let sender = connect_live_caller(&[ingest_addr], BondingMode::None, &opts).expect("connect sender");
@@ -137,19 +239,17 @@ fn point_to_point_srt_relay_stats_fps_and_preview_tap() {
             let s = fetch_stats(api_addr);
             s.ingest.connected && s.egress.connected
         }),
-        "expected both ingest and egress connected"
+        "both ingest and egress should be connected"
     );
 
-    // Stream 120 frames at real 59.94 fps (~2.0s) so PTS-exact FPS meter locks cleanly.
-    let total_frames = 120usize;
-    let recv_thread = thread::spawn(move || {
+    let total_frames = 90usize;
+    let recv_handle = thread::spawn(move || {
         let mut received_ids = Vec::with_capacity(total_frames);
         let mut buf = vec![0u8; 2048];
-        let deadline = Instant::now() + Duration::from_secs(6);
+        let deadline = Instant::now() + Duration::from_secs(5);
         while received_ids.len() < total_frames && Instant::now() < deadline {
             match receiver.recv_msg(&mut buf) {
                 Ok(n) if n == 1316 => {
-                    assert_eq!(buf[0], 0x47);
                     let id = u32::from_be_bytes([buf[18], buf[19], buf[20], buf[21]]);
                     received_ids.push(id);
                 }
@@ -158,50 +258,44 @@ fn point_to_point_srt_relay_stats_fps_and_preview_tap() {
                 Err(e) => panic!("receiver error: {e}"),
             }
         }
-        (received_ids, receiver)
+        received_ids
     });
 
-    // Spawn an on-demand preview client mid-stream to test GET /v1/ts
     let preview_handle = thread::spawn(move || {
-        thread::sleep(Duration::from_millis(400));
-        let mut stream = TcpStream::connect_timeout(&api_addr, Duration::from_secs(2))
-            .expect("connect preview");
-        stream
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .expect("preview timeout");
-        let req = "GET /v1/ts HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
-        stream.write_all(req.as_bytes()).expect("write preview req");
-        let mut chunk = vec![0u8; 4096];
-        let mut total = Vec::new();
-        while total.len() < 1316 {
-            match stream.read(&mut chunk) {
+        assert!(wait_until(Duration::from_secs(2), || {
+            let (st, body) = http_get(api_addr, "/v1/healthz");
+            if st != 200 {
+                return false;
+            }
+            let h: HealthSnapshot = serde_json::from_slice(&body).unwrap();
+            h.flowing
+        }));
+        let mut s = TcpStream::connect(api_addr).expect("connect preview");
+        s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        s.write_all(b"GET /v1/ts HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut out = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while out.len() < 4096 && Instant::now() < deadline {
+            match s.read(&mut tmp) {
                 Ok(0) => break,
-                Ok(n) => total.extend_from_slice(&chunk[..n]),
+                Ok(n) => out.extend_from_slice(&tmp[..n]),
                 Err(_) => break,
             }
         }
-        total
+        out
     });
 
     let gop_offsets = [0usize, 3, 1, 2];
-    let start = Instant::now();
     for i in 0..total_frames {
-        let target = start + Duration::from_micros(((i as f64) * 16_683.33) as u64);
-        let now = Instant::now();
-        if target > now {
-            thread::sleep(target - now);
-        }
         let pkt = make_mpegts_video_datagram(i, &gop_offsets);
-        let sent = sender.send_msg(&pkt).expect("send mpegts datagram");
-        assert_eq!(sent, 1316);
+        sender.send_msg(&pkt).expect("send packet");
+        thread::sleep(Duration::from_millis(16));
     }
 
-    let (received_ids, _receiver_keepalive) = recv_thread.join().expect("recv thread");
-    assert_eq!(
-        received_ids.len(),
-        total_frames,
-        "expected all {total_frames} datagrams delivered end-to-end"
-    );
+    let received_ids = recv_handle.join().expect("recv thread");
+    assert_eq!(received_ids.len(), total_frames);
     for (idx, id) in received_ids.iter().enumerate() {
         assert_eq!(*id as usize, idx, "packet order/integrity mismatch at {idx}");
     }
@@ -214,139 +308,222 @@ fn point_to_point_srt_relay_stats_fps_and_preview_tap() {
     let head = String::from_utf8_lossy(&preview_bytes[..hdr_end]);
     assert!(head.contains("200 OK"), "preview expected 200 OK, got {head}");
     assert!(head.contains("video/mp2t"));
-    assert_eq!(
-        preview_bytes[hdr_end + 4],
-        0x47,
-        "preview body must start with MPEG-TS sync byte 0x47"
-    );
+    assert_eq!(preview_bytes[hdr_end + 4], 0x47);
 
-    // Wait for at least one stats tick after stream finishes and check monotonic sample_seq.
-    thread::sleep(Duration::from_millis(300));
+    // Wait for sampler ticks and verify strictly read-only GET /v1/stats behavior.
+    thread::sleep(Duration::from_millis(260));
     let s1 = fetch_stats(api_addr);
+    let s1_again = fetch_stats(api_addr);
+    assert_eq!(
+        s1_again.app.tx_ok_pkts, s1.app.tx_ok_pkts,
+        "GET /v1/stats must be strictly read-only and never clear counters"
+    );
+    thread::sleep(Duration::from_millis(220));
     let s2 = fetch_stats(api_addr);
-    assert!(s2.sample_seq > s1.sample_seq, "sample_seq must strictly increase");
-    assert_eq!(s2.app.sent_ok_pkts, total_frames as u64);
-    assert_eq!(s2.app.sent_ok_bytes, (total_frames * 1316) as u64);
-    assert_eq!(s2.app.send_err_pkts, 0);
+    assert!(
+        s2.sample_seq > s1.sample_seq,
+        "sampler thread must advance sample_seq: s1={} s2={}",
+        s1.sample_seq,
+        s2.sample_seq
+    );
+    assert!(s2.sampled_at_ms >= s1.sampled_at_ms);
+
+    // Exact packet & byte conservation
+    assert!(s2.app.conservation_ok, "app={:?}", s2.app);
+    assert_eq!(s2.app.pkt_imbalance, 0);
+    assert_eq!(s2.app.byte_imbalance, 0);
+    assert_eq!(s2.app.rx_ok_pkts, total_frames as u64);
+    assert_eq!(s2.app.rx_ok_bytes, (total_frames * 1316) as u64);
+    assert_eq!(s2.app.tx_ok_pkts, total_frames as u64);
+    assert_eq!(s2.app.tx_ok_bytes, (total_frames * 1316) as u64);
+    assert_eq!(s2.app.tx_failed_pkts, 0);
     assert_eq!(s2.app.queue_drop_pkts, 0);
-    assert!(s2.ingest.pkt_total >= total_frames as u64);
-    assert!(s2.egress.pkt_total >= total_frames as u64);
-    assert!(
-        s2.ingest.rtt_ms.is_finite() && s2.ingest.rtt_ms >= 0.0,
-        "expected valid ingest RTT, got {}",
-        s2.ingest.rtt_ms
-    );
-    assert!(
-        s2.egress.rtt_ms.is_finite() && s2.egress.rtt_ms >= 0.0,
-        "expected valid egress RTT, got {}",
-        s2.egress.rtt_ms
-    );
-    assert!(s2.ingest.tsbpd_ms > 0.0, "expected positive ingest TSBPD latency from srt_bistats");
+    assert_eq!(s2.app.reconnect_flush_pkts, 0);
+    assert_eq!(s2.app.rx_errors_total, 0);
+    assert_eq!(s2.app.connect_errors_total, 0);
+
+    // MPEG-TS CC integrity on both ingest and egress-submitted streams (7 TS pkts per 1316B payload)
+    assert_eq!(s2.ingest_ts.ts_packets_total, (total_frames * 7) as u64);
+    assert_eq!(s2.egress_ts.ts_packets_total, (total_frames * 7) as u64);
+    assert_eq!(s2.ingest_ts.cc_errors_total, 0);
+    assert_eq!(s2.egress_ts.cc_errors_total, 0);
+    assert_eq!(s2.ingest_ts.sync_errors_total, 0);
+    assert_eq!(s2.egress_ts.sync_errors_total, 0);
+
+    // Engine-internal latency percentiles populated
+    assert_eq!(s2.latency.queue_wait.samples_total, total_frames as u64);
+    assert_eq!(s2.latency.srt_send.samples_total, total_frames as u64);
+    assert_eq!(s2.latency.ingest_to_egress.samples_total, total_frames as u64);
+    assert!(s2.latency.queue_wait.p50_ms.is_some());
+    assert!(s2.latency.srt_send.p95_ms.is_some());
+    assert!(s2.latency.ingest_to_egress.p99_ms.is_some());
+    assert!(s2.latency.queue_peak >= 1);
+
+    // Explicit unsupported remote receiver stats semantics on egress
+    assert_eq!(s2.ingest.remote_rcv_stats_status, "local_receiver");
+    assert_eq!(s2.egress.remote_rcv_stats_status, "unsupported");
+    assert!(s2.egress.remote_rcv_drop_pkts.is_none());
+    assert!(s2.egress.remote_rcv_loss_pkts.is_none());
+
+    assert!(s2.ingest.tsbpd_ms > 0.0);
     assert!(s2.socket_buf.src_eff_bytes > 0);
     assert!(s2.socket_buf.dst_eff_bytes > 0);
-    assert!(
-        (s2.video_fps - 59.94).abs() < 1.0,
-        "expected inline PTS-exact FPS ~59.94, got {}",
-        s2.video_fps
-    );
-    assert!(
-        wait_until(Duration::from_secs(2), || fetch_stats(api_addr).preview_viewers == 0),
-        "preview_viewers must return to 0 after client closes"
-    );
+    assert!((s2.video_fps - 59.94).abs() < 1.0, "fps={}", s2.video_fps);
+    assert!(wait_until(Duration::from_secs(2), || {
+        fetch_stats(api_addr).preview_viewers == 0
+    }));
 
     let (hstatus, hbody) = http_get(api_addr, "/v1/healthz");
     assert_eq!(hstatus, 200);
     let health: HealthSnapshot = serde_json::from_slice(&hbody).expect("parse healthz");
     assert!(health.ok && health.flowing);
     assert_eq!(health.packets, total_frames as u64);
+    assert_eq!(health.instance_id, instance_id);
 
     drop(sender);
     engine.stop();
 }
 
 #[test]
-fn disconnected_receiver_does_not_block_ingest_or_copy_bitrate() {
+fn disconnected_receiver_overflow_reconnect_flush_and_strict_conservation() {
     let mut engine = EngineHandle::start(test_engine_config(16)).expect("start engine");
     let ingest_addr = engine.ingest_addr();
+    let egress_addr = engine.egress_listen_addr().expect("egress listener");
     let api_addr = engine.api_addr();
 
     let sender = connect_live_caller(&[ingest_addr], BondingMode::None, &test_client_opts())
         .expect("connect sender");
 
-    assert!(
-        wait_until(Duration::from_secs(2), || fetch_stats(api_addr).ingest.connected),
-        "ingest should connect even with no receiver"
-    );
+    assert!(wait_until(Duration::from_secs(2), || {
+        fetch_stats(api_addr).ingest.connected
+    }));
 
+    // Send 80 packets with NO receiver connected -> 64 evicted by queue overflow, 16 pending in queue.
     let gop_offsets = [0usize, 3, 1, 2];
     for i in 0..80 {
         let pkt = make_mpegts_video_datagram(i, &gop_offsets);
         sender.send_msg(&pkt).expect("send packet");
-        thread::sleep(Duration::from_millis(5));
+        thread::sleep(Duration::from_millis(4));
     }
 
-    thread::sleep(Duration::from_millis(350));
-    let stats = fetch_stats(api_addr);
+    assert!(wait_until(Duration::from_secs(2), || {
+        fetch_stats(api_addr).app.rx_ok_pkts == 80
+    }));
+    let s_disc = fetch_stats(api_addr);
+    assert!(s_disc.ingest.connected);
+    assert!(!s_disc.egress.connected);
+    assert_eq!(s_disc.egress.mbps, 0.0, "egress must never copy ingest bitrate");
+    assert!(s_disc.app.conservation_ok);
+    assert_eq!(s_disc.app.rx_ok_pkts, 80);
+    assert_eq!(s_disc.app.tx_ok_pkts, 0);
+    assert_eq!(s_disc.app.queue_drop_pkts, 64);
+    assert_eq!(s_disc.app.queue_drop_bytes, 64 * 1316);
+    assert_eq!(s_disc.app.queue_pending_pkts, 16);
+    assert_eq!(s_disc.app.queue_pending_bytes, 16 * 1316);
+    assert_eq!(s_disc.app.reconnect_flush_pkts, 0);
 
-    assert!(stats.ingest.connected);
-    assert!(!stats.egress.connected, "egress must be disconnected");
-    assert_eq!(
-        stats.egress.mbps, 0.0,
-        "egress mbps must NEVER copy ingest bitrate"
-    );
-    assert_eq!(stats.app.sent_ok_pkts, 0);
-    assert!(
-        stats.app.queue_drop_pkts > 0,
-        "bounded ring queue must drop overflow without blocking ingest, got {}",
-        stats.app.queue_drop_pkts
-    );
-    assert!(stats.ingest.pkt_total >= 80);
+    // Now connect receiver -> stale 16 queued packets must be flushed into reconnect_flush_* (separate from queue_drop!)
+    let receiver = connect_live_caller(&[egress_addr], BondingMode::None, &test_client_opts())
+        .expect("connect receiver");
+    assert!(wait_until(Duration::from_secs(2), || {
+        let s = fetch_stats(api_addr);
+        s.egress.connected && s.app.reconnect_flush_pkts == 16
+    }));
+
+    // Send 20 live packets and verify they deliver cleanly while conservation stays 100% exact.
+    let recv_th = thread::spawn(move || {
+        let mut count = 0usize;
+        let mut buf = vec![0u8; 2048];
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while count < 20 && Instant::now() < deadline {
+            match receiver.recv_msg(&mut buf) {
+                Ok(1316) => count += 1,
+                Ok(_) => {}
+                Err(e) if e.is_timeout_or_wouldblock() => continue,
+                Err(_) => break,
+            }
+        }
+        count
+    });
+    for i in 80..100 {
+        let pkt = make_mpegts_video_datagram(i, &gop_offsets);
+        sender.send_msg(&pkt).expect("send live after reconnect");
+        thread::sleep(Duration::from_millis(8));
+    }
+    assert_eq!(recv_th.join().unwrap(), 20);
+
+    let s_after = fetch_stats(api_addr);
+    assert!(s_after.app.conservation_ok, "app={:?}", s_after.app);
+    assert_eq!(s_after.app.rx_ok_pkts, 100);
+    assert_eq!(s_after.app.tx_ok_pkts, 20);
+    assert_eq!(s_after.app.queue_drop_pkts, 64);
+    assert_eq!(s_after.app.reconnect_flush_pkts, 16);
+    assert_eq!(s_after.app.reconnect_flush_bytes, 16 * 1316);
+    assert_eq!(s_after.app.queue_pending_pkts, 0);
+    assert_eq!(s_after.app.inflight_pkts, 0);
 
     drop(sender);
     engine.stop();
 }
 
 #[test]
-fn native_srt_bonding_broadcast_ingest_reports_members_and_survives_link_failure() {
+fn connect_errors_are_strictly_separated_from_media_tx_failures() {
+    // Allocate a closed UDP port so egress caller connect reliably fails without hanging.
+    let tmp_udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let unreachable_addr = tmp_udp.local_addr().unwrap();
+    drop(tmp_udp);
+
+    let mut cfg = test_engine_config(32);
+    cfg.egress = EgressMode::Caller(vec![unreachable_addr]);
+    cfg.bonding_mode = BondingMode::None;
+
+    let mut engine = EngineHandle::start(cfg).expect("start caller engine");
+    let api_addr = engine.api_addr();
+
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            fetch_stats(api_addr).app.connect_errors_total >= 1
+        }),
+        "expected connect_errors_total >= 1 on unreachable egress caller target"
+    );
+    let snap = fetch_stats(api_addr);
+    assert!(snap.app.connect_errors_total >= 1);
+    assert_eq!(
+        snap.app.tx_failed_pkts, 0,
+        "connect failures must NEVER be counted as media tx_failed_pkts"
+    );
+    assert!(snap.app.conservation_ok);
+    engine.stop();
+}
+
+#[test]
+fn native_srt_bonding_broadcast_deduplicates_group_stats_and_survives_link_failure() {
     let mut engine = EngineHandle::start(test_engine_config(256)).expect("start engine");
     let ingest_addr = engine.ingest_addr();
     let egress_addr = engine.egress_listen_addr().expect("egress listener");
     let api_addr = engine.api_addr();
 
     let opts = test_client_opts();
-    // Connect a 2-member SRT_GTYPE_BROADCAST Bonding Caller to the engine's ingest listener.
-    let bonded_sender = connect_live_caller(
-        &[ingest_addr, ingest_addr],
-        BondingMode::Broadcast,
-        &opts,
-    )
-    .expect("connect 2-member broadcast bonding caller");
-    assert!(bonded_sender.is_group(), "sender must be an SRT_GROUP");
+    let bonded_sender =
+        connect_live_caller(&[ingest_addr, ingest_addr], BondingMode::Broadcast, &opts)
+            .expect("connect 2-member broadcast bonding caller");
+    assert!(bonded_sender.is_group());
 
     let receiver =
         connect_live_caller(&[egress_addr], BondingMode::None, &opts).expect("connect receiver");
 
-    assert!(
-        wait_until(Duration::from_secs(3), || {
-            let s = fetch_stats(api_addr);
-            s.ingest.connected
-                && s.egress.connected
-                && s.ingest.is_bonding
-                && s.ingest.bonding_members.len() >= 2
-        }),
-        "expected 2-member bonding ingest group connected, got: {:?}",
-        fetch_stats(api_addr).ingest
-    );
+    assert!(wait_until(Duration::from_secs(3), || {
+        let s = fetch_stats(api_addr);
+        s.ingest.connected
+            && s.egress.connected
+            && s.ingest_bonding.enabled
+            && s.ingest_bonding.members.len() >= 2
+    }));
 
-    let snap_before = fetch_stats(api_addr);
-    assert_eq!(snap_before.ingest.bonding_mode, "broadcast");
-    assert_eq!(snap_before.ingest.bonding_members.len(), 2);
-
-    // Start receiver thread expecting 60 packets across a mid-stream single-link cut!
     let recv_thread = thread::spawn(move || {
         let mut received = Vec::new();
         let mut buf = vec![0u8; 2048];
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(8);
         while received.len() < 60 && Instant::now() < deadline {
             match receiver.recv_msg(&mut buf) {
                 Ok(n) if n == 1316 => {
@@ -365,10 +542,39 @@ fn native_srt_bonding_broadcast_ingest_reports_members_and_survives_link_failure
     for i in 0..30 {
         let pkt = make_mpegts_video_datagram(i, &gop_offsets);
         bonded_sender.send_msg(&pkt).expect("send phase1 bonded");
-        thread::sleep(Duration::from_millis(10));
+        thread::sleep(Duration::from_millis(12));
     }
 
-    // Cut member link #0 mid-stream; Broadcast group must seamlessly deliver remaining 30 packets on member #1!
+    // The final packets can reach the receiver after a sampler tick under runner contention.
+    // Observe both counter sources before cutting link 0.
+    assert!(
+        wait_until(Duration::from_secs(3), || {
+            let stats = fetch_stats(api_addr);
+            stats.ingest_bonding.native_group.valid
+                && stats.ingest_bonding.native_group.unique_pkts_total >= 30
+                && stats.ingest_bonding.path_total_pkts >= 55
+        }),
+        "expected sampled group and physical-path totals for the first phase"
+    );
+    let mid = fetch_stats(api_addr);
+    assert!(mid.ingest_bonding.enabled);
+    assert_eq!(mid.ingest_bonding.mode, "broadcast");
+    assert!(mid.ingest_bonding.native_group.supported);
+    assert_eq!(
+        mid.ingest_bonding.native_group.unique_pkts_total, 30,
+        "native SRT group unique packets must reflect deduplicated media (30), not 60 physical pkts"
+    );
+    assert!(
+        mid.ingest_bonding.path_total_pkts >= 55,
+        "physical path total across 2 broadcast links should reflect ~2x traffic, got {}",
+        mid.ingest_bonding.path_total_pkts
+    );
+    assert_eq!(
+        mid.ingest.pkt_unique_total, 30,
+        "top-level ingest.pkt_unique_total must stay deduplicated"
+    );
+
+    // Cut member link #0 mid-stream; member #1 must deliver remaining 30 packets with 0 group drops.
     let sender_members = bonded_sender.group_data().expect("sender group_data");
     assert_eq!(sender_members.len(), 2);
     unsafe {
@@ -377,27 +583,113 @@ fn native_srt_bonding_broadcast_ingest_reports_members_and_survives_link_failure
 
     for i in 30..60 {
         let pkt = make_mpegts_video_datagram(i, &gop_offsets);
-        bonded_sender.send_msg(&pkt).expect("send phase2 after single-link failure");
-        thread::sleep(Duration::from_millis(10));
+        bonded_sender.send_msg(&pkt).expect("send phase2 after cut");
+        thread::sleep(Duration::from_millis(12));
     }
 
     let received = recv_thread.join().expect("bonding recv thread");
-    assert_eq!(
-        received.len(),
-        60,
-        "Broadcast bonding must deliver all 60 packets seamlessly across single-link failure (got {})",
-        received.len()
+    assert_eq!(received, (0..60).collect::<Vec<u32>>());
+
+    assert!(
+        wait_until(Duration::from_secs(3), || {
+            let stats = fetch_stats(api_addr);
+            stats.ingest_bonding.native_group.valid
+                && stats.ingest_bonding.native_group.unique_pkts_total >= 60
+        }),
+        "expected sampled group totals for the second phase"
     );
+    let fin = fetch_stats(api_addr);
+    assert!(fin.app.conservation_ok);
+    assert_eq!(fin.app.rx_ok_pkts, 60);
+    assert_eq!(fin.app.tx_ok_pkts, 60);
+    assert_eq!(fin.ingest_bonding.native_group.unique_pkts_total, 60);
+    assert_eq!(fin.ingest_bonding.native_group.group_drop_pkts_total, Some(0));
+    assert_eq!(fin.ingest_ts.cc_errors_total, 0);
+    assert_eq!(fin.egress_ts.cc_errors_total, 0);
 
     drop(bonded_sender);
     engine.stop();
 }
 
 #[test]
-fn egress_bonding_caller_with_aes_encryption_delivers_end_to_end() {
-    use srt_engine::srt::create_live_listener;
+fn live_ingest_single_broadcast_single_broadcast_keeps_counters_and_media() {
+    let mut engine = EngineHandle::start(test_engine_config(256)).expect("start engine");
+    let api_addr = engine.api_addr();
+    let ingest_addr = engine.ingest_addr();
+    let opts = test_client_opts();
+    let receiver = connect_live_caller(
+        &[engine.egress_listen_addr().expect("egress listener")],
+        BondingMode::None,
+        &opts,
+    )
+    .expect("connect receiver");
+    let instance = engine.instance_id().to_owned();
+    const MESSAGES: usize = 20;
+    let phases = [
+        (BondingMode::None, 20, 0),
+        (BondingMode::Broadcast, 20, 20),
+        (BondingMode::None, 40, 20),
+        (BondingMode::Broadcast, 40, 40),
+    ];
 
-    let pass = "srt-cam-v4-secret-key".to_string();
+    for (phase, (mode, single_total, group_total)) in phases.into_iter().enumerate() {
+        let expect_group = matches!(mode, BondingMode::Broadcast);
+        let endpoints = if expect_group {
+            vec![ingest_addr, ingest_addr]
+        } else {
+            vec![ingest_addr]
+        };
+        let sender = connect_live_caller(&endpoints, mode, &opts).expect("connect phase sender");
+        assert!(wait_until(Duration::from_secs(4), || {
+            let s = fetch_stats(api_addr);
+            s.ingest.connected
+                && s.egress.connected
+                && s.ingest.reconnects_total == phase as u64 + 1
+                && s.ingest.is_bonding == expect_group
+                && (!expect_group || s.ingest_bonding.members.len() == 2)
+        }), "phase {phase} never established its expected session");
+
+        let start = phase * MESSAGES;
+        let end = start + MESSAGES;
+        for seq in start..end {
+            sender
+                .send_msg(&make_mpegts_video_datagram(seq, &[0, 3, 1, 2]))
+                .expect("send");
+            thread::sleep(Duration::from_millis(7));
+        }
+        let mut buf = [0; 2048];
+        let mut received = Vec::with_capacity(MESSAGES);
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while received.len() < MESSAGES && Instant::now() < deadline {
+            match receiver.recv_msg(&mut buf) {
+                Ok(1316) => received.push(u32::from_be_bytes(buf[18..22].try_into().unwrap())),
+                Ok(n) => panic!("unexpected media message length: {n}"),
+                Err(e) if e.is_timeout_or_wouldblock() => continue,
+                Err(e) => panic!("receive phase {phase}: {e}"),
+            }
+        }
+        assert_eq!(received, (start as u32..end as u32).collect::<Vec<_>>());
+        assert!(wait_until(Duration::from_secs(2), || {
+            let s = fetch_stats(api_addr);
+            s.instance_id == instance
+                && s.ingest.pkt_unique_total == end as u64
+                && s.ingest.single_pkt_total == single_total
+                && s.ingest_bonding.native_group.unique_pkts_total == group_total
+                && s.app.rx_ok_pkts == end as u64
+                && s.app.tx_ok_pkts == end as u64
+                && s.app.conservation_ok
+        }), "phase {phase} counter mismatch: {:?}", fetch_stats(api_addr));
+        drop(sender);
+        assert!(wait_until(Duration::from_secs(6), || !fetch_stats(api_addr).ingest.connected),
+            "phase {phase} did not disconnect");
+    }
+
+    engine.stop();
+}
+
+#[test]
+fn simultaneous_bidirectional_bonding_ingest_and_egress_with_backup_failover() {
+    let pass = "srt-cam-v401-dual-bond".to_string();
     let dst_opts = SocketOpts {
         rcvbuf_bytes: 2 * 1024 * 1024,
         sndbuf_bytes: 2 * 1024 * 1024,
@@ -419,18 +711,32 @@ fn egress_bonding_caller_with_aes_encryption_delivers_end_to_end() {
     cfg.passphrase = Some(pass.clone());
     cfg.pbkeylen = 16;
 
-    let mut engine = EngineHandle::start(cfg).expect("start bonding caller engine");
+    let mut engine = EngineHandle::start(cfg).expect("start dual-bonding engine");
     let ingest_addr = engine.ingest_addr();
     let api_addr = engine.api_addr();
 
+    let cut_primary = Arc::new(AtomicBool::new(false));
+    let cut_primary_c = Arc::clone(&cut_primary);
+
     let recv_thread = thread::spawn(move || {
         let (sock, _) = receiver_ln.accept().expect("accept bonded caller");
-        assert!(sock.is_group(), "accepted egress connection must be SRT_GROUP");
+        assert!(sock.is_group());
         sock.set_io_timeouts(300, 300);
         let mut received = Vec::new();
         let mut buf = vec![0u8; 2048];
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while received.len() < 40 && Instant::now() < deadline {
+        let mut cut_done = false;
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while received.len() < 50 && Instant::now() < deadline {
+            if !cut_done && cut_primary_c.load(Ordering::Relaxed) {
+                if let Ok(members) = sock.group_data() {
+                    if let Some(active) = members.iter().find(|m| m.status_str() == "running") {
+                        unsafe {
+                            let _ = srt_sys::srt_close(active.socket_id);
+                        }
+                        cut_done = true;
+                    }
+                }
+            }
             match sock.recv_msg(&mut buf) {
                 Ok(n) if n == 1316 => {
                     let id = u32::from_be_bytes([buf[18], buf[19], buf[20], buf[21]]);
@@ -438,45 +744,238 @@ fn egress_bonding_caller_with_aes_encryption_delivers_end_to_end() {
                 }
                 Ok(_) => {}
                 Err(e) if e.is_timeout_or_wouldblock() => continue,
-                Err(e) => panic!("encrypted receiver error: {e}"),
+                Err(e) => panic!("dual-bonding receiver error: {e}"),
             }
         }
         (received, sock)
     });
 
+    // Connect 2-member Broadcast Bonding sender on ingest at the SAME TIME as 2-member Backup Bonding on egress!
     let mut sender_opts = test_client_opts();
     sender_opts.passphrase = Some(pass);
     sender_opts.pbkeylen = 16;
-    let sender = connect_live_caller(&[ingest_addr], BondingMode::None, &sender_opts)
-        .expect("connect encrypted sender");
+    let bonded_sender =
+        connect_live_caller(&[ingest_addr, ingest_addr], BondingMode::Broadcast, &sender_opts)
+            .expect("connect encrypted broadcast ingest");
 
     assert!(
-        wait_until(Duration::from_secs(3), || {
+        wait_until(Duration::from_secs(4), || {
             let s = fetch_stats(api_addr);
-            s.ingest.connected && s.egress.connected && s.egress.is_bonding
+            s.ingest_bonding.enabled
+                && s.ingest_bonding.members.len() == 2
+                && s.egress_bonding.enabled
+                && s.egress_bonding.members.len() == 2
         }),
-        "expected encrypted ingest + bonded backup egress connected"
+        "both ingest_bonding and egress_bonding must report 2 members simultaneously"
     );
 
     let gop_offsets = [0usize, 3, 1, 2];
-    for i in 0..40 {
+    for i in 0..25 {
         let pkt = make_mpegts_video_datagram(i, &gop_offsets);
-        sender.send_msg(&pkt).expect("send encrypted packet");
-        thread::sleep(Duration::from_millis(10));
+        bonded_sender.send_msg(&pkt).expect("send dual-bond p1");
+        thread::sleep(Duration::from_millis(12));
     }
 
-    let (received, _keep_sock) = recv_thread.join().expect("encrypted recv thread");
-    assert_eq!(received.len(), 40);
+    // Trigger Backup egress primary link failover mid-stream!
+    cut_primary.store(true, Ordering::Relaxed);
+    thread::sleep(Duration::from_millis(80));
+
+    for i in 25..50 {
+        let pkt = make_mpegts_video_datagram(i, &gop_offsets);
+        bonded_sender.send_msg(&pkt).expect("send dual-bond p2");
+        thread::sleep(Duration::from_millis(12));
+    }
+
+    let (received, _keep) = recv_thread.join().expect("recv thread");
+    assert!(
+        received.len() >= 35 && received.iter().any(|&id| id >= 45),
+        "backup failover must switch to standby link and deliver post-failover packets (got {}/50, max_id={:?})",
+        received.len(),
+        received.iter().max()
+    );
 
     thread::sleep(Duration::from_millis(250));
     let snap = fetch_stats(api_addr);
-    assert!(snap.ingest.encrypted, "ingest must report AES encrypted");
-    assert!(snap.egress.encrypted, "egress must report AES encrypted");
-    assert_eq!(snap.egress.bonding_mode, "backup");
-    assert_eq!(snap.egress.bonding_members.len(), 2);
-    assert_eq!(snap.app.sent_ok_pkts, 40);
-    assert_eq!(snap.app.send_err_pkts, 0);
+    assert!(snap.ingest.encrypted && snap.egress.encrypted);
+    assert!(snap.ingest_bonding.enabled && snap.ingest_bonding.mode == "broadcast");
+    assert_eq!(snap.ingest_bonding.members.len(), 2);
+    assert!(snap.egress_bonding.enabled && snap.egress_bonding.mode == "backup");
+    assert!(snap.egress_bonding.native_group.supported);
+    assert_eq!(snap.egress_bonding.native_group.remote_rcv_stats_status, "unsupported");
+    assert!(snap.egress_bonding.native_group.remote_rcv_drop_pkts.is_none());
+    assert!(snap.app.conservation_ok);
+
+    drop(bonded_sender);
+    engine.stop();
+}
+
+#[test]
+fn single_link_udp_impairment_burst_triggers_ts_cc_error_and_preserves_conservation() {
+    let mut cfg = test_engine_config(256);
+    cfg.latency_ms = 60;
+    let mut engine = EngineHandle::start(cfg).expect("start engine");
+    let ingest_addr = engine.ingest_addr();
+    let egress_addr = engine.egress_listen_addr().expect("egress listener");
+    let api_addr = engine.api_addr();
+
+    // Inject moderate loss + jitter + reorder + an unrecoverable 35-packet blackout burst (> 60ms TSBPD)
+    let proxy = UdpImpairmentProxy::start(
+        ingest_addr,
+        ImpairmentProfile {
+            drop_every_n: 12,
+            burst_start: 20,
+            burst_end: 55,
+            reorder_every_m: 9,
+            jitter_ms: 4,
+        },
+    );
+
+    let mut opts = test_client_opts();
+    opts.latency_ms = 60;
+    let sender = connect_live_caller(&[proxy.addr()], BondingMode::None, &opts).expect("connect sender");
+    let receiver = connect_live_caller(&[egress_addr], BondingMode::None, &opts).expect("connect receiver");
+
+    assert!(wait_until(Duration::from_secs(3), || {
+        let s = fetch_stats(api_addr);
+        s.ingest.connected && s.egress.connected
+    }));
+
+    let recv_th = thread::spawn(move || {
+        let mut count = 0usize;
+        let mut buf = vec![0u8; 2048];
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < deadline {
+            match receiver.recv_msg(&mut buf) {
+                Ok(1316) => count += 1,
+                Ok(_) => {}
+                Err(e) if e.is_timeout_or_wouldblock() => {
+                    if count > 0 {
+                        // Drain until quiet after stream ends
+                        continue;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        count
+    });
+
+    let gop_offsets = [0usize, 3, 1, 2];
+    for i in 0..90 {
+        let pkt = make_mpegts_video_datagram(i, &gop_offsets);
+        sender.send_msg(&pkt).expect("send impaired single-link");
+        thread::sleep(Duration::from_millis(12));
+    }
+
+    let delivered = recv_th.join().unwrap();
+    assert!(delivered > 20, "expected partial delivery across burst, got {delivered}");
+
+    thread::sleep(Duration::from_millis(250));
+    let snap = fetch_stats(api_addr);
+    assert!(snap.app.conservation_ok, "app={:?}", snap.app);
+    assert_eq!(snap.app.pkt_imbalance, 0);
+    assert_eq!(snap.app.byte_imbalance, 0);
+    assert!(snap.ingest.pkt_lost_total > 0, "expected SRT loss on impaired link");
+    assert!(
+        snap.ingest_ts.cc_errors_total > 0 || snap.ingest.pkt_dropped_total > 0,
+        "burst > TSBPD should trigger either TS CC error or SRT drop: ts={:?} ingest={:?}",
+        snap.ingest_ts,
+        snap.ingest
+    );
 
     drop(sender);
     engine.stop();
+}
+
+#[test]
+fn isolated_fault_injection_broadcast_impairment_separates_member_loss_from_group_drops() {
+    let mut engine = EngineHandle::start(test_engine_config(256)).expect("start engine");
+    let ingest_addr = engine.ingest_addr();
+    let egress_addr = engine.egress_listen_addr().expect("egress listener");
+    let api_addr = engine.api_addr();
+
+    // Link 1 runs through heavy impairment proxy (20% drop + jitter + reorder + 10-pkt burst drop);
+    // Link 2 runs directly on clean loopback.
+    let proxy = UdpImpairmentProxy::start(
+        ingest_addr,
+        ImpairmentProfile {
+            drop_every_n: 5,
+            burst_start: 20,
+            burst_end: 32,
+            reorder_every_m: 7,
+            jitter_ms: 8,
+        },
+    );
+
+    let opts = test_client_opts();
+    let bonded_sender =
+        connect_live_caller(&[proxy.addr(), ingest_addr], BondingMode::Broadcast, &opts)
+            .expect("connect impaired+clean broadcast group");
+    let receiver =
+        connect_live_caller(&[egress_addr], BondingMode::None, &opts).expect("connect receiver");
+
+    assert!(wait_until(Duration::from_secs(4), || {
+        let s = fetch_stats(api_addr);
+        s.ingest_bonding.enabled && s.ingest_bonding.members.len() == 2 && s.egress.connected
+    }));
+
+    let recv_th = thread::spawn(move || {
+        let mut count = 0usize;
+        let mut buf = vec![0u8; 2048];
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while count < 60 && Instant::now() < deadline {
+            match receiver.recv_msg(&mut buf) {
+                Ok(1316) => count += 1,
+                Ok(_) => {}
+                Err(e) if e.is_timeout_or_wouldblock() => continue,
+                Err(_) => break,
+            }
+        }
+        count
+    });
+
+    let gop_offsets = [0usize, 3, 1, 2];
+    for i in 0..60 {
+        let pkt = make_mpegts_video_datagram(i, &gop_offsets);
+        bonded_sender.send_msg(&pkt).expect("send impaired broadcast");
+        thread::sleep(Duration::from_millis(12));
+    }
+
+    assert_eq!(recv_th.join().unwrap(), 60, "clean link must protect all 60 packets");
+
+    thread::sleep(Duration::from_millis(300));
+    let snap = fetch_stats(api_addr);
+    assert!(
+        snap.ingest_bonding.path_total_lost > 0,
+        "impaired member link must report physical path loss, got {:?}",
+        snap.ingest_bonding
+    );
+    assert_eq!(
+        snap.ingest_bonding.native_group.group_drop_pkts_total,
+        Some(0),
+        "native group drops must remain 0 when clean member protected the stream"
+    );
+    assert_eq!(
+        snap.ingest.pkt_dropped_total, 0,
+        "top-level ingest.pkt_dropped_total must NOT copy physical member losses/drops"
+    );
+    assert_eq!(snap.ingest_ts.cc_errors_total, 0);
+    assert_eq!(snap.egress_ts.cc_errors_total, 0);
+    assert!(snap.app.conservation_ok);
+
+    drop(bonded_sender);
+    engine.stop();
+}
+
+#[test]
+fn process_restart_produces_distinct_instance_id() {
+    let mut e1 = EngineHandle::start(test_engine_config(32)).expect("start e1");
+    let id1 = e1.instance_id().to_string();
+    e1.stop();
+
+    let mut e2 = EngineHandle::start(test_engine_config(32)).expect("start e2");
+    let id2 = e2.instance_id().to_string();
+    e2.stop();
+
+    assert_ne!(id1, id2, "each engine process startup must mint a unique instance_id");
 }

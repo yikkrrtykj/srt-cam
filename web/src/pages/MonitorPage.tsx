@@ -600,6 +600,9 @@ export function MonitorPage({
                           <StatusBadge tone={activeStatus.tone} showDot>
                             {activeStatus.label}
                           </StatusBadge>
+                          {activeGroup.legs.length > 1 && (
+                            <span className="text-[11px] text-[#98A1B0]">制作端切换与最终画面连续性未知</span>
+                          )}
                           {hasMultipleDirections && (
                             <span className="rounded border border-[#232730] bg-[#16191F] px-2 py-0.5 text-[11px] text-[#8B94A5]">
                               {activeGroup.direction_label}

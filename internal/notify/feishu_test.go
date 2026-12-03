@@ -44,11 +44,20 @@ func TestAlertDebounceEscalationAndRecovery(t *testing.T) {
 		DirectionLabel: "上海制作中心 → 海外现场",
 		ExpectedActive: true,
 		Severity:       model.SeverityDegradedProtected,
-		Summary:        "主路电信中断，备路正常兜底",
+		Summary:        "主路电信入站无流，备路观测到转发流量",
 		ProtectedBy:    "备路[vps-2/备用公网]",
 		Legs: []model.LegLiveView{
 			{Role: "primary", NodeID: "vps-1", ChannelID: "srt-cam5", NodeOnline: true, Sample: model.ChannelSample{FaultCode: model.FaultUpstreamOffline, FaultLayer: "upstream"}},
 		},
+	}
+
+	unknown := degraded
+	unknown.Severity = model.SeverityTelemetryUnknown
+	unknown.ProtectedBy = ""
+	unknown.Summary = "节点管理遥测不可达"
+	am.Evaluate(ctx, t0.Add(-time.Minute), "测试场次", []model.SignalGroupLiveView{unknown}, true)
+	if len(fake.cards) != 0 {
+		t.Fatalf("missing telemetry opened an alert: %+v", fake.cards)
 	}
 
 	// t0 and t0+5s: inside 10s debounce -> zero alerts
@@ -64,6 +73,12 @@ func TestAlertDebounceEscalationAndRecovery(t *testing.T) {
 		t.Fatalf("expected 1 orange card, got %+v", fake.cards)
 	}
 
+	cardText := fake.cards[0].Title + strings.Join(fake.cards[0].Lines, "\n")
+	if strings.Contains(cardText, "在播") || strings.Contains(cardText, "接管") ||
+		!strings.Contains(cardText, "观测到通流的转发路径") || !strings.Contains(cardText, "连续性**：未知") {
+		t.Fatalf("unexpected protection wording: %s", cardText)
+	}
+
 	// t0+20s: escalate to CRITICAL_OUTAGE -> immediate red card despite cooldown
 	critical := degraded
 	critical.Severity = model.SeverityCriticalOutage
@@ -72,6 +87,12 @@ func TestAlertDebounceEscalationAndRecovery(t *testing.T) {
 	am.Evaluate(ctx, t0.Add(20*time.Second), "测试场次", []model.SignalGroupLiveView{critical}, true)
 	if len(fake.cards) != 2 || fake.cards[1].Template != "red" {
 		t.Fatalf("expected escalation red card, got %+v", fake.cards)
+	}
+
+	am.Evaluate(ctx, t0.Add(30*time.Second), "测试场次", []model.SignalGroupLiveView{unknown}, true)
+	evs, err := st.QueryFaultEvents(ctx, "ob-pgm", t0.Unix()-10, t0.Unix()+100, 10)
+	if len(fake.cards) != 2 || err != nil || len(evs) != 1 || evs[0].EndTS != 0 {
+		t.Fatalf("missing telemetry altered an active incident: cards=%+v events=%+v err=%v", fake.cards, evs, err)
 	}
 
 	// t0+40s: recover -> green card + fault_event closed in SQLite
@@ -83,7 +104,7 @@ func TestAlertDebounceEscalationAndRecovery(t *testing.T) {
 		t.Fatalf("expected green recovery card, got %+v", fake.cards)
 	}
 
-	evs, err := st.QueryFaultEvents(ctx, "ob-pgm", t0.Unix()-10, t0.Unix()+100, 10)
+	evs, err = st.QueryFaultEvents(ctx, "ob-pgm", t0.Unix()-10, t0.Unix()+100, 10)
 	if err != nil || len(evs) != 1 || evs[0].EndTS != t0.Add(40*time.Second).Unix() {
 		t.Fatalf("expected 1 closed fault_event in sqlite, got %+v err=%v", evs, err)
 	}

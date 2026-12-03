@@ -1,7 +1,9 @@
 package config
 
 import (
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -156,5 +158,74 @@ func TestValidateEditLock(t *testing.T) {
 	okDel.SignalGroups = []SignalGroupConfig{cur.SignalGroups[0]}
 	if err := ValidateEditLock(cur, okDel); err != nil {
 		t.Fatalf("expected deleting stopped stream to succeed, got: %v", err)
+	}
+}
+
+func TestBackupConfigFileAndLegacyModeBRejection(t *testing.T) {
+	dir := t.TempDir()
+	origPath := filepath.Join(dir, "event-sheet.json")
+	raw := []byte(`{
+  "event_name": "Legacy Mode B",
+  "sites": {"venue": "A", "hub": "B"},
+  "signal_groups": [
+    {
+      "id": "p1",
+      "name": "PASS-1",
+      "direction": "venue_to_hub",
+      "redundancy_type": "single",
+      "legs": [{"role": "single", "node_id": "vps-1", "channel_id": "srt-pass1", "mode": "udp-passthrough", "in_port": 31111, "out_port": 20001}]
+    }
+  ]
+}`)
+	if err := os.WriteFile(origPath, raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	bakPath, err := BackupConfigFile(origPath)
+	if err != nil {
+		t.Fatalf("BackupConfigFile failed: %v", err)
+	}
+	if bakPath == origPath {
+		t.Fatalf("backup path must differ from original path")
+	}
+	bakData, err := os.ReadFile(bakPath)
+	if err != nil || string(bakData) != string(raw) {
+		t.Fatalf("backup content mismatch: err=%v", err)
+	}
+
+	_, err = NewEventStore(origPath, "vps-1")
+	if err == nil {
+		t.Fatalf("expected legacy Mode B event-sheet to be rejected")
+	}
+	msg := err.Error()
+	for _, want := range []string{"udp-passthrough", "check-config", "v2-final"} {
+		if !strings.Contains(msg, want) {
+			t.Fatalf("expected %q in migration/rollback guidance error, got: %s", want, msg)
+		}
+	}
+	afterOrig, err := os.ReadFile(origPath)
+	if err != nil || string(afterOrig) != string(raw) {
+		t.Fatalf("original legacy config file must never be mutated on rejection")
+	}
+}
+
+func TestBackupConfigFilePreservesRapidCopies(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	var copies []string
+	for _, content := range []string{"before upgrade", "candidate", "after rollback"} {
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		copyPath, err := BackupConfigFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		copies = append(copies, copyPath)
+	}
+	for i, want := range []string{"before upgrade", "candidate", "after rollback"} {
+		raw, err := os.ReadFile(copies[i])
+		if err != nil || string(raw) != want {
+			t.Fatalf("backup %d = %q, err=%v, want %q", i, raw, err, want)
+		}
 	}
 }

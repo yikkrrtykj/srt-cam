@@ -302,7 +302,7 @@ export function AlertsPage({ overview, onRefreshOverview }: Props) {
                 />
               </div>
               <div className="space-y-1.5">
-                <label className="block text-[11.5px] text-[#98A1B0]">备节点接管 (秒)</label>
+                <label className="block text-[11.5px] text-[#98A1B0]">备用告警节点启用延时 (秒)</label>
                 <Input
                   type="number"
                   min={5}
@@ -494,7 +494,8 @@ export function AlertsPage({ overview, onRefreshOverview }: Props) {
               </thead>
               <tbody className="divide-y divide-[#1A1E26]">
                 {events.slice(0, 50).map((ev) => {
-                  const sm = severityMeta(ev.severity);
+                  const managementOnly = ev.fault_code === "NODE_UNREACHABLE";
+                  const sm = severityMeta(managementOnly ? "TELEMETRY_UNKNOWN" : ev.severity);
                   return (
                     <tr key={ev.id} className="hover:bg-white/[0.02]">
                       <td className="tabular px-4 py-2 text-[#C8CFD9] whitespace-nowrap">
@@ -515,7 +516,7 @@ export function AlertsPage({ overview, onRefreshOverview }: Props) {
                       <td className="px-3 py-2 text-[#98A1B0] whitespace-nowrap">
                         {faultLayerLabel(ev.fault_layer)}
                       </td>
-                      <td className="px-4 py-2 text-[#D3D8E0]">{ev.summary}</td>
+                      <td className="px-4 py-2 text-[#D3D8E0]">{managementOnly ? "管理遥测不可达，媒体状态待确认" : ev.summary}</td>
                     </tr>
                   );
                 })}

@@ -1,5 +1,5 @@
 import { ArrowRight, Lock, RotateCcw } from "lucide-react";
-import type { LegLiveView, SignalGroupLiveView } from "@/types";
+import type { BondingGroupStatus, BondingMemberStatus, LegLiveView, SignalGroupLiveView } from "@/types";
 import { formatUptime, legTone, type BroadcastTone } from "@/api";
 import { StatusBadge, TallyDot } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -58,7 +58,7 @@ function bondingModeLabel(mode?: string): string {
   if (!mode) return "";
   const m = mode.toLowerCase();
   if (m === "broadcast") return "双发合流";
-  if (m === "backup" || m === "mainbackup") return "主备无缝";
+  if (m === "backup" || m === "mainbackup") return "主备模式";
   if (m === "balancing") return "负载均衡";
   return mode;
 }
@@ -69,6 +69,96 @@ function memberStatusMeta(status: string): { label: string; tone: BroadcastTone 
   if (st === "idle") return { label: "待命", tone: "idle" };
   if (st === "pending") return { label: "建链中", tone: "warn" };
   return { label: "断开", tone: "crit" };
+}
+
+function BondingGroupStrip({
+  label,
+  group,
+  fallbackMembers,
+  fallbackMode,
+}: {
+  label: string;
+  group?: BondingGroupStatus;
+  fallbackMembers?: BondingMemberStatus[];
+  fallbackMode?: string;
+}) {
+  const members = group?.members ?? fallbackMembers ?? [];
+  const mode = group?.mode || fallbackMode;
+  if (!group?.enabled && members.length === 0) return null;
+
+  const isEgress = group?.direction === "egress";
+  const onlineCount = members.filter((m) => m.status.toLowerCase() === "running").length;
+  const native = group?.native_group;
+  const nativeDrop = native?.group_drop_pkts;
+  const remoteUnsupported = group?.native_group?.remote_rcv_stats_status === "unsupported";
+
+  return (
+    <div className="border-t border-[#1E222B] bg-[#0D1014] px-3.5 py-2.5">
+      <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="font-medium text-[#98A1B0]">
+            SRT Bonding 成员链路 · {label}
+            {mode ? `（${bondingModeLabel(mode)}）` : ""}
+          </span>
+          {group && native?.supported && native.valid !== false && (
+            <span className="tabular text-[#6F7889]">
+              组去重 {group.native_group.unique_mbps.toFixed(2)} Mb/s · 物理路径合计{" "}
+              {group.path_total_mbps.toFixed(2)} Mb/s
+              {typeof nativeDrop === "number" && (
+                <>
+                  {" "}
+                  ·{" "}
+                  <span className={nativeDrop > 0 ? "text-[#F87171]" : "text-[#98A1B0]"}>
+                    {isEgress ? "本机组发送弃包" : "本机组接收弃包"} {nativeDrop}
+                  </span>
+                </>
+              )}
+              {group.path_total_dropped > 0 && (
+                <span className="text-[#FBBF24]"> · 路径弃包 {group.path_total_dropped}</span>
+              )}
+            </span>
+          )}
+          {isEgress && remoteUnsupported && (
+            <span className="rounded border border-[#2A2F3A] bg-[#151820] px-1.5 py-0.5 text-[10px] text-[#8B94A5]">
+              远端接收状态未知
+            </span>
+          )}
+        </div>
+        <span className="tabular text-[#6F7889]">
+          在线 {onlineCount} / {members.length}
+        </span>
+      </div>
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-1.5">
+        {members.map((m, idx) => {
+          const st = memberStatusMeta(m.status);
+          const showRtt = m.rtt_valid !== undefined ? m.rtt_valid && m.rtt_ms > 0 : m.rtt_ms > 0;
+          return (
+            <div
+              key={`${label}-${m.token}-${idx}`}
+              className="flex items-center justify-between gap-2 rounded border border-[#1E222B] bg-[#13161B] px-2.5 py-1.5 text-[11px]"
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                <StatusBadge tone={st.tone}>{st.label}</StatusBadge>
+                <span className="tabular text-[#E6E9EF] truncate">
+                  成员 #{idx + 1} · {m.peer_ip || `SID ${m.token}`}
+                </span>
+                {(m.weight ?? 0) > 0 && (
+                  <span className="tabular text-[10px] text-[#757E8F]">W{m.weight}</span>
+                )}
+              </div>
+              <div className="tabular flex items-center gap-2.5 text-[#98A1B0] shrink-0">
+                <span className="text-[#E6E9EF]">{m.mbps.toFixed(2)} M</span>
+                <span>{showRtt ? `${m.rtt_ms.toFixed(0)}ms` : "-"}</span>
+                <span className={m.dropped > 0 ? "text-[#F87171]" : "text-[#757E8F]"} title="成员会话累计丢包/弃包">
+                  累计 丢{m.lost}/弃{m.dropped}
+                </span>
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
 }
 
 export function SignalHealthPanel({ group, legStats, highRttMs, onRestartLeg }: Props) {
@@ -105,15 +195,28 @@ export function SignalHealthPanel({ group, legStats, highRttMs, onRestartLeg }: 
             ? "warn"
             : "ok";
 
-        const srcBadge = connBadge(s.src_connected, s.src_mbps);
-        const dstBadge = connBadge(s.dst_connected, s.dst_mbps, s.fault_code === "DOWNSTREAM_OFFLINE");
+        const statsUnknown = s.fault_code === "NO_NATIVE_STATS" || s.fault_code === "STATS_STALE";
+        const unknownBadge = { tone: "warn" as const, label: "待确认" };
+        const srcBadge = statsUnknown ? unknownBadge : connBadge(s.src_connected, s.src_mbps);
+        const dstBadge = statsUnknown ? unknownBadge : connBadge(s.dst_connected, s.dst_mbps, s.fault_code === "DOWNSTREAM_OFFLINE");
 
         const hasBufInfo = (s.src_buf_req_bytes ?? 0) > 0 || (s.dst_buf_req_bytes ?? 0) > 0;
         const bufReq = Math.max(s.src_buf_req_bytes ?? 0, s.dst_buf_req_bytes ?? 0);
         const bufEffCandidates = [s.src_buf_eff_bytes ?? 0, s.dst_buf_eff_bytes ?? 0].filter((v) => v > 0);
         const bufEff = bufEffCandidates.length > 0 ? Math.min(...bufEffCandidates) : 0;
-        const appErrs = (s.app_send_errs ?? 0) + (s.app_queue_drops ?? 0);
-        const bondingMembers = s.bonding_members ?? [];
+        const appErrs =
+          (s.app_send_errs ?? 0) +
+          (s.app_queue_drops ?? 0) +
+          (s.app_connect_errors ?? 0) +
+          (s.app_rx_errors ?? 0);
+        const hasIngestBonding = Boolean(s.ingest_bonding?.enabled);
+        const hasEgressBonding = Boolean(s.egress_bonding?.enabled);
+        const showLegacyBonding = !hasIngestBonding && !hasEgressBonding && (s.bonding_members?.length ?? 0) > 0;
+
+        const showIngestPathRate =
+          (s.ingest_path_mbps ?? 0) > 0 && s.src_mbps > 0 && (s.ingest_path_mbps ?? 0) > s.src_mbps * 1.15;
+        const showEgressPathRate =
+          (s.egress_path_mbps ?? 0) > 0 && s.dst_mbps > 0 && (s.egress_path_mbps ?? 0) > s.dst_mbps * 1.15;
 
         return (
           <div
@@ -135,10 +238,32 @@ export function SignalHealthPanel({ group, legStats, highRttMs, onRestartLeg }: 
                     </span>
                   </TooltipTrigger>
                   <TooltipContent>
-                    {s.engine_version ? `数据面引擎：${s.engine_version}` : "Rust + libsrt 原生零跳转发引擎"}
+                    {s.engine_version
+                      ? `数据面引擎：${s.engine_version}${s.instance_id ? ` · 实例 #${s.instance_id.slice(0, 8)}` : ""}`
+                      : "Rust + libsrt 原生零跳转发引擎"}
                   </TooltipContent>
                 </Tooltip>
-                {s.bonding_mode && (
+                {s.stats_stale && (
+                  <span className="tabular rounded border border-[#5B4016] bg-[#251C0D] px-1.5 py-0.5 text-[10.5px] text-[#FBBF24]">
+                    遥测过期 {((s.stats_age_ms ?? 0) / 1000).toFixed(1)}s
+                  </span>
+                )}
+                {!s.stats_stale && s.fault_code === "NO_NATIVE_STATS" && s.process_state === "running" && (
+                  <span className="rounded border border-[#542228] bg-[#251316] px-1.5 py-0.5 text-[10.5px] text-[#FCA5A5]">
+                    {s.stats_status === "invalid" ? "遥测无效" : s.stats_status === "unsupported" ? "遥测不支持" : "统计不可用"}
+                  </span>
+                )}
+                {hasIngestBonding && (
+                  <span className="rounded border border-[#1E4645] bg-[#102627] px-1.5 py-0.5 text-[10.5px] text-[#2DD4BF]">
+                    入站 Bonding · {bondingModeLabel(s.ingest_bonding?.mode)}
+                  </span>
+                )}
+                {hasEgressBonding && (
+                  <span className="rounded border border-[#1E3A5F] bg-[#0F1E33] px-1.5 py-0.5 text-[10.5px] text-[#38BDF8]">
+                    出站 Bonding · {bondingModeLabel(s.egress_bonding?.mode)}
+                  </span>
+                )}
+                {!hasIngestBonding && !hasEgressBonding && s.bonding_mode && (
                   <span className="rounded border border-[#1E4645] bg-[#102627] px-1.5 py-0.5 text-[10.5px] text-[#2DD4BF]">
                     Bonding · {bondingModeLabel(s.bonding_mode)}
                   </span>
@@ -182,7 +307,7 @@ export function SignalHealthPanel({ group, legStats, highRttMs, onRestartLeg }: 
                     {s.path_medium}
                   </StatusBadge>
                 )}
-                {!leg.node_online && <StatusBadge tone="crit">服务器离线</StatusBadge>}
+                {!leg.node_online && <StatusBadge tone="warn">管理遥测不可达</StatusBadge>}
               </div>
 
               <div className="flex items-center gap-2.5">
@@ -210,7 +335,15 @@ export function SignalHealthPanel({ group, legStats, highRttMs, onRestartLeg }: 
                   </div>
                   <div className="tabular mt-0.5 flex flex-wrap gap-x-3 text-[11.5px] text-[#98A1B0]">
                     <span>IP {s.src_peer_ip || "-"}</span>
-                    <span>{s.src_mbps.toFixed(2)} Mb/s</span>
+                    <span>
+                      {s.src_mbps.toFixed(2)} Mb/s
+                      {showIngestPathRate && (
+                        <span className="text-[10.5px] text-[#6F7889]">
+                          {" "}
+                          (物理 {(s.ingest_path_mbps ?? 0).toFixed(2)})
+                        </span>
+                      )}
+                    </span>
                     <span>RTT {s.src_rtt_ms > 0 ? `${s.src_rtt_ms.toFixed(0)}ms` : "-"}</span>
                   </div>
                 </div>
@@ -242,7 +375,9 @@ export function SignalHealthPanel({ group, legStats, highRttMs, onRestartLeg }: 
                     <div className="tabular text-[12.5px] font-medium text-[#FBBF24]">{s.src_retrans}</div>
                   </div>
                   <div className="rounded border border-[#1E222B] bg-[#13161B] px-2 py-1.5">
-                    <div className="text-[10px] text-[#757E8F]">未恢复弃包</div>
+                    <div className="text-[10px] text-[#757E8F]">
+                      {hasIngestBonding ? "组未恢复弃包" : "未恢复弃包"}
+                    </div>
                     <div
                       className={cn(
                         "tabular text-[12.5px] font-medium",
@@ -285,14 +420,17 @@ export function SignalHealthPanel({ group, legStats, highRttMs, onRestartLeg }: 
                     </div>
                   </div>
                   <div className="rounded border border-[#1E222B] bg-[#13161B] px-2 py-1.5">
-                    <div className="text-[10px] text-[#757E8F]">发送队列</div>
+                    <div className="text-[10px] text-[#757E8F]">发送队列 (峰值)</div>
                     <div className={cn("tabular text-[12px] font-medium", appErrs > 0 ? "text-[#F87171]" : "text-[#E6E9EF]")}>
                       {s.queue_depth ?? 0}/{s.queue_cap ?? 512}
+                      {(s.queue_peak ?? 0) > 0 && (
+                        <span className="text-[10.5px] font-normal text-[#757E8F]"> ({s.queue_peak})</span>
+                      )}
                     </div>
                   </div>
                   <div className="rounded border border-[#1E222B] bg-[#13161B] px-2 py-1.5">
                     <div className="text-[10px] text-[#757E8F]">
-                      {appErrs > 0 ? "发包错 / 弃包" : "系统缓冲丢包"}
+                      {appErrs > 0 ? "发包错 / 溢出" : "系统 UDP 溢出"}
                     </div>
                     <div
                       className={cn(
@@ -328,7 +466,15 @@ export function SignalHealthPanel({ group, legStats, highRttMs, onRestartLeg }: 
                   </div>
                   <div className="tabular mt-0.5 flex flex-wrap gap-x-3 text-[11.5px] text-[#98A1B0]">
                     <span>IP {s.dst_peer_ip || "-"}</span>
-                    <span>{s.dst_mbps.toFixed(2)} Mb/s</span>
+                    <span>
+                      {s.dst_mbps.toFixed(2)} Mb/s
+                      {showEgressPathRate && (
+                        <span className="text-[10.5px] text-[#6F7889]">
+                          {" "}
+                          (物理 {(s.egress_path_mbps ?? 0).toFixed(2)})
+                        </span>
+                      )}
+                    </span>
                     <span>RTT {s.dst_rtt_ms > 0 ? `${s.dst_rtt_ms.toFixed(0)}ms` : "-"}</span>
                   </div>
                 </div>
@@ -350,7 +496,7 @@ export function SignalHealthPanel({ group, legStats, highRttMs, onRestartLeg }: 
 
                 <div className="grid grid-cols-3 gap-1.5 pt-0.5">
                   <div className="rounded border border-[#1E222B] bg-[#13161B] px-2 py-1.5">
-                    <div className="text-[10px] text-[#757E8F]">网络丢包</div>
+                    <div className="text-[10px] text-[#757E8F]">发端报告丢包</div>
                     <div className="tabular text-[12.5px] font-medium text-[#E6E9EF]">{s.dst_lost}</div>
                   </div>
                   <div className="rounded border border-[#1E222B] bg-[#13161B] px-2 py-1.5">
@@ -358,7 +504,7 @@ export function SignalHealthPanel({ group, legStats, highRttMs, onRestartLeg }: 
                     <div className="tabular text-[12.5px] font-medium text-[#FBBF24]">{s.dst_retrans}</div>
                   </div>
                   <div className="rounded border border-[#1E222B] bg-[#13161B] px-2 py-1.5">
-                    <div className="text-[10px] text-[#757E8F]">未恢复弃包</div>
+                    <div className="text-[10px] text-[#757E8F]">发端未恢复弃包</div>
                     <div
                       className={cn(
                         "tabular text-[12.5px] font-medium",
@@ -372,48 +518,15 @@ export function SignalHealthPanel({ group, legStats, highRttMs, onRestartLeg }: 
               </div>
             </div>
 
-            {/* Native SRT Bonding Member Links */}
-            {bondingMembers.length > 0 && (
-              <div className="border-t border-[#1E222B] bg-[#0D1014] px-3.5 py-2.5">
-                <div className="mb-1.5 flex items-center justify-between text-[11px]">
-                  <span className="font-medium text-[#98A1B0]">
-                    SRT Bonding 成员链路
-                    {s.bonding_mode ? `（${bondingModeLabel(s.bonding_mode)}）` : ""}
-                  </span>
-                  <span className="tabular text-[#6F7889]">
-                    在线 {bondingMembers.filter((m) => m.status.toLowerCase() === "running").length} /{" "}
-                    {bondingMembers.length}
-                  </span>
-                </div>
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-1.5">
-                  {bondingMembers.map((m, idx) => {
-                    const st = memberStatusMeta(m.status);
-                    return (
-                      <div
-                        key={`${m.token}-${idx}`}
-                        className="flex items-center justify-between gap-2 rounded border border-[#1E222B] bg-[#13161B] px-2.5 py-1.5 text-[11px]"
-                      >
-                        <div className="flex items-center gap-2 min-w-0">
-                          <StatusBadge tone={st.tone}>{st.label}</StatusBadge>
-                          <span className="tabular text-[#E6E9EF] truncate">
-                            成员 #{idx + 1} · {m.peer_ip || `SID ${m.token}`}
-                          </span>
-                          {(m.weight ?? 0) > 0 && (
-                            <span className="tabular text-[10px] text-[#757E8F]">W{m.weight}</span>
-                          )}
-                        </div>
-                        <div className="tabular flex items-center gap-2.5 text-[#98A1B0] shrink-0">
-                          <span className="text-[#E6E9EF]">{m.mbps.toFixed(2)} M</span>
-                          <span>{m.rtt_ms > 0 ? `${m.rtt_ms.toFixed(0)}ms` : "-"}</span>
-                          <span className={m.dropped > 0 ? "text-[#F87171]" : "text-[#757E8F]"}>
-                            丢{m.lost}/弃{m.dropped}
-                          </span>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              </div>
+            {/* Independent Bidirectional Native SRT Bonding Member Strips */}
+            {hasIngestBonding && <BondingGroupStrip label="入站" group={s.ingest_bonding} />}
+            {hasEgressBonding && <BondingGroupStrip label="出站" group={s.egress_bonding} />}
+            {showLegacyBonding && (
+              <BondingGroupStrip
+                label="通道"
+                fallbackMembers={s.bonding_members}
+                fallbackMode={s.bonding_mode}
+              />
             )}
           </div>
         );

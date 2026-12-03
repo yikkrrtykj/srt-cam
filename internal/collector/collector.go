@@ -2,6 +2,7 @@ package collector
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"net/http"
@@ -120,11 +121,11 @@ func demoLogsText(nodeID, channelID string, now time.Time) string {
 	t := func(offsetSec int) string {
 		return now.Add(-time.Duration(offsetSec) * time.Second).UTC().Format(time.RFC3339)
 	}
-	return fmt.Sprintf(`%s [srt-engine] started srt-engine/4.0.0 (libsrt 1.5.4) channel=%s ingest=0.0.0.0:20001 egress=listener://0.0.0.0:21001 bonding=Auto api=http://127.0.0.1:28001 queue_cap=512 enc=false
+	return fmt.Sprintf(`%s [srt-engine] started srt-engine/4.0.1 (libsrt 1.5.4) channel=%s ingest=0.0.0.0:20001 egress=listener://0.0.0.0:21001 bonding=Auto api=http://127.0.0.1:28001 queue_cap=512 enc=false
 %s [srt-engine] ingest connected peer=198.51.100.41 group=true mode=broadcast rcvbuf=33554432/33554432 (capped=false)
-%s [srt-engine] egress connected peer=203.0.113.21 group=false mode=single sndbuf=33554432/33554432 (capped=false) flushed_stale=0
+%s [srt-engine] egress connected peer=203.0.113.21 group=true mode=backup sndbuf=33554432/33554432 (capped=false) flushed_stale=0
 %s [srt-engine] egress session ended: SRT error 6001 (sys=0): async send buffer full (node=%s)
-%s [srt-engine] egress connected peer=203.0.113.21 group=false mode=single sndbuf=33554432/33554432 (capped=false) flushed_stale=2`,
+%s [srt-engine] egress connected peer=203.0.113.21 group=true mode=backup sndbuf=33554432/33554432 (capped=false) flushed_stale=2`,
 		t(1400), channelID,
 		t(1395),
 		t(1394),
@@ -253,6 +254,7 @@ func (c *Collector) collectRelay(
 	info, err := c.docker.Inspect(ctx, cid)
 	if err != nil {
 		sample.ProcessState = info.Status
+		sample.StatsStatus = "unavailable"
 		return sample
 	}
 	sample.ProcessState = info.Status
@@ -264,13 +266,24 @@ func (c *Collector) collectRelay(
 	if info.Running {
 		if apiPort := engineAPIPort(leg.InPort); apiPort > 0 {
 			baseURL := fmt.Sprintf("http://127.0.0.1:%d", apiPort)
-			if stats, err := FetchEngineStats(ctx, c.engineClient, baseURL); err == nil {
+			stats, err := FetchEngineStats(ctx, c.engineClient, baseURL)
+			sample.FetchedAtMs = time.Now().UnixMilli()
+			switch {
+			case errors.Is(err, errInvalidEngineStats), err == nil && stats.ChannelID != cid:
+				sample.StatsStatus = "invalid"
+			case err != nil:
+				sample.StatsStatus = "unavailable"
+			default:
 				c.mu.Lock()
 				c.engineDelta.Apply(cid, stats, &sample)
 				c.mu.Unlock()
 			}
+		} else {
+			sample.FetchedAtMs = now.UnixMilli()
+			sample.StatsStatus = "unsupported"
 		}
 	} else {
+		sample.StatsStatus = "unavailable"
 		c.mu.Lock()
 		c.engineDelta.Reset(cid)
 		c.mu.Unlock()
@@ -324,10 +337,14 @@ func engineAPIPort(inPort int) int {
 	return 0
 }
 
+func floatPtr(v float64) *float64 { return &v }
+func int64Ptr(v int64) *int64     { return &v }
+
 // collectDemo generates realistic bidirectional broadcast telemetry (including a periodic
 // primary-path dip protected by a healthy backup path) for offline preview and UI testing.
 func (c *Collector) collectDemo(sheet config.EventSheet) (model.NodeLiveStatus, []model.ChannelSample) {
 	now := time.Now()
+	nowMs := now.UnixMilli()
 	elapsed := now.Sub(c.demoStart).Seconds()
 	cycle := int(elapsed) % 120 // 2-minute demo loop
 
@@ -374,21 +391,28 @@ func (c *Collector) collectDemo(sheet config.EventSheet) (model.NodeLiveStatus, 
 			}
 
 			s := model.ChannelSample{
-				Timestamp:      now.Unix(),
-				NodeID:         c.cfg.NodeID,
-				ChannelID:      leg.ChannelID,
-				Mode:           model.ModeSRTRelay,
-				ProcessState:   procState,
-				RestartCount:   0,
-				UptimeSec:      uptime,
-				EngineVersion:  "srt-engine/4.0.0",
-				HasNativeStats: !stopped,
-				PathMedium:     "WAN",
-				SrcBufReqBytes: 33554432,
-				SrcBufEffBytes: 33554432,
-				DstBufReqBytes: 33554432,
-				DstBufEffBytes: 33554432,
-				QueueCap:       512,
+				Timestamp:             now.Unix(),
+				NodeID:                c.cfg.NodeID,
+				ChannelID:             leg.ChannelID,
+				Mode:                  model.ModeSRTRelay,
+				ProcessState:          procState,
+				RestartCount:          0,
+				UptimeSec:             uptime,
+				EngineVersion:         "srt-engine/4.0.1",
+				InstanceID:            fmt.Sprintf("demo000000000000000000000000%04d", idx+1),
+				SampledAtMs:           nowMs - 120,
+				FetchedAtMs:           nowMs,
+				StatsAgeMs:            120,
+				StatsStatus:           "ok",
+				EgressRemoteRcvStatus: "unsupported",
+				HasNativeStats:        !stopped,
+				PathMedium:            "WAN",
+				SrcBufReqBytes:        33554432,
+				SrcBufEffBytes:        33554432,
+				DstBufReqBytes:        33554432,
+				DstBufEffBytes:        33554432,
+				QueueCap:              512,
+				AppConservationOK:     true,
 			}
 
 			if !stopped && grp.ExpectedActive {
@@ -397,14 +421,21 @@ func (c *Collector) collectDemo(sheet config.EventSheet) (model.NodeLiveStatus, 
 				s.SrcConnected = true
 				s.DstConnected = true
 				s.SrcMbps = baseRate + jitter
+				s.IngestLogicalMbps = s.SrcMbps
+				s.IngestPathMbps = s.SrcMbps
 				s.DstMbps = baseRate + jitter
+				s.EgressLogicalMbps = s.DstMbps
+				s.EgressPathMbps = s.DstMbps
 				s.SrcPackets = int64(s.SrcMbps * 180)
 				s.DstPackets = int64(s.DstMbps * 180)
+				s.AppRxOKPkts = s.SrcPackets
 				s.AppSentPkts = s.DstPackets
 				s.SrcBytes = int64(s.SrcMbps * 250000)
 				s.DstBytes = int64(s.DstMbps * 250000)
+				s.AppRxOKBytes = s.SrcBytes
 				s.AppSentBytes = s.DstBytes
 				s.QueueDepth = 2
+				s.QueuePeak = 6
 				s.SrcRTTMs = 38.0 + 4.0*math.Sin(elapsed/7.0+float64(idx))
 				s.DstRTTMs = 46.0 + 5.0*math.Cos(elapsed/9.0+float64(idx))
 				s.SrcBufMs = 44.0 + 6.0*math.Sin(elapsed/8.0+float64(idx))
@@ -414,6 +445,43 @@ func (c *Collector) collectDemo(sheet config.EventSheet) (model.NodeLiveStatus, 
 				s.DstLinkBWMbps = 42.0 + 3.5*math.Cos(elapsed/20.0+float64(idx))
 				s.SrcMaxBWMbps = 1000
 				s.DstMaxBWMbps = 1000
+				s.IngestTS = &model.TSContinuitySample{
+					TSPackets:  s.SrcPackets * 7,
+					ActivePIDs: 4,
+					HasTSLock:  true,
+				}
+				s.EgressTS = &model.TSContinuitySample{
+					TSPackets:  s.DstPackets * 7,
+					ActivePIDs: 4,
+					HasTSLock:  true,
+				}
+				s.EngineLatency = &model.EngineLatencySample{
+					QueueWait: model.LatencyMetricSample{
+						SamplesTotal:  s.AppSentPkts,
+						WindowSamples: 512,
+						P50Ms:         floatPtr(0.08),
+						P95Ms:         floatPtr(0.24),
+						P99Ms:         floatPtr(0.41),
+						MaxMs:         floatPtr(0.85),
+					},
+					SrtSend: model.LatencyMetricSample{
+						SamplesTotal:  s.AppSentPkts,
+						WindowSamples: 512,
+						P50Ms:         floatPtr(0.05),
+						P95Ms:         floatPtr(0.14),
+						P99Ms:         floatPtr(0.28),
+						MaxMs:         floatPtr(0.62),
+					},
+					IngestToEgress: model.LatencyMetricSample{
+						SamplesTotal:  s.AppSentPkts,
+						WindowSamples: 512,
+						P50Ms:         floatPtr(0.15),
+						P95Ms:         floatPtr(0.39),
+						P99Ms:         floatPtr(0.64),
+						MaxMs:         floatPtr(1.24),
+					},
+					QueuePeak: 6,
+				}
 				if idx%2 == 0 {
 					s.VideoFPS = 59.94
 				} else {
@@ -434,7 +502,6 @@ func (c *Collector) collectDemo(sheet config.EventSheet) (model.NodeLiveStatus, 
 					s.AudioDetail = "音轨 #1: AAC · 48 kHz · stereo · 192 kb/s"
 				}
 
-				// Show ARQ recovery with 0 unrecovered drops on healthy routes so Recovered vs Dropped is clear
 				if grp.ID == "id-pgm" {
 					s.SrcLost = 3
 					s.SrcRetrans = 3
@@ -443,24 +510,29 @@ func (c *Collector) collectDemo(sheet config.EventSheet) (model.NodeLiveStatus, 
 					s.DstRetrans = 2
 					s.DstDropped = 0
 				}
-				// Show amber TSBPD headroom (~84% of 250ms) without triggering outage on cam2
 				if grp.ID == "cam2" {
 					s.SrcRTTMs = 52.0 + 2.0*math.Sin(elapsed/6.0)
 				}
 
-				// Simulate native SRT Bonding + primary path degradation & failover window
+				// Simulate dual-direction native SRT Bonding + primary path degradation & failover window
 				if grp.ID == "en-pgm" && leg.Role == "primary" {
 					if cycle >= 25 && cycle < 40 {
 						s.SrcRetrans = 24
 						s.SrcDropped = 2
 					} else if cycle >= 40 && cycle <= 62 {
 						s.SrcMbps = 0
+						s.IngestLogicalMbps = 0
+						s.IngestPathMbps = 0
 						s.DstMbps = 0
+						s.EgressLogicalMbps = 0
+						s.EgressPathMbps = 0
 						s.SrcPackets = 0
 						s.DstPackets = 0
+						s.AppRxOKPkts = 0
 						s.AppSentPkts = 0
 						s.SrcBytes = 0
 						s.DstBytes = 0
+						s.AppRxOKBytes = 0
 						s.AppSentBytes = 0
 						s.QueueDepth = 0
 						s.SrcRetrans = 0
@@ -468,28 +540,126 @@ func (c *Collector) collectDemo(sheet config.EventSheet) (model.NodeLiveStatus, 
 						s.SrcConnected = false
 					}
 					if s.SrcConnected {
+						s.IngestPathMbps = s.SrcMbps * 2.0
+						inMembers := []model.BondingMemberStatus{
+							{
+								SocketID:    101,
+								Token:       101,
+								Status:      "running",
+								PeerIP:      srcPeerIP,
+								Weight:      2,
+								SampledAtMs: nowMs - 120,
+								Valid:       true,
+								Mbps:        s.SrcMbps,
+								RTTMs:       s.SrcRTTMs,
+								RTTValid:    true,
+								Lost:        s.SrcLost,
+								Retrans:     s.SrcRetrans,
+								Dropped:     s.SrcDropped,
+								Belated:     int64Ptr(0),
+							},
+							{
+								SocketID:    102,
+								Token:       102,
+								Status:      "running",
+								PeerIP:      "198.51.100.42",
+								Weight:      1,
+								SampledAtMs: nowMs - 120,
+								Valid:       true,
+								Mbps:        s.SrcMbps,
+								RTTMs:       s.SrcRTTMs + 6.5,
+								RTTValid:    true,
+								Lost:        0,
+								Retrans:     0,
+								Dropped:     0,
+								Belated:     int64Ptr(0),
+							},
+						}
+						s.IngestBonding = &model.BondingGroupStatus{
+							Enabled:     true,
+							Direction:   "ingest",
+							Mode:        "broadcast",
+							GroupID:     10001,
+							GroupState:  "connected",
+							SampledAtMs: nowMs - 120,
+							Valid:       true,
+							NativeGroup: model.GroupNativeStatsStatus{
+								Supported:            true,
+								UniquePkts:           s.SrcPackets,
+								UniqueBytes:          s.SrcBytes,
+								UniqueMbps:           s.SrcMbps,
+								GroupDropPkts:        int64Ptr(s.SrcDropped),
+								GroupDropBytes:       int64Ptr(s.SrcDropped * 1360),
+								RemoteRcvStatsStatus: "local_receiver",
+								RemoteRcvDropPkts:    int64Ptr(s.SrcDropped),
+							},
+							PathTotalMbps:    s.IngestPathMbps,
+							PathTotalPkts:    s.SrcPackets * 2,
+							PathTotalBytes:   s.SrcBytes * 2,
+							PathTotalLost:    s.SrcLost,
+							PathTotalRetrans: s.SrcRetrans,
+							PathTotalDropped: s.SrcDropped,
+							Members:          inMembers,
+						}
 						s.BondingMode = "broadcast"
-						s.BondingMembers = []model.BondingMemberStatus{
+						s.BondingMembers = inMembers
+
+						outMembers := []model.BondingMemberStatus{
 							{
-								Token:   101,
-								Status:  "running",
-								PeerIP:  srcPeerIP,
-								Weight:  2,
-								Mbps:    s.SrcMbps,
-								RTTMs:   s.SrcRTTMs,
-								Lost:    s.SrcLost,
-								Dropped: s.SrcDropped,
+								SocketID:    201,
+								Token:       201,
+								Status:      "running",
+								PeerIP:      dstPeerIP,
+								Weight:      2,
+								SampledAtMs: nowMs - 120,
+								Valid:       true,
+								Mbps:        s.DstMbps,
+								RTTMs:       s.DstRTTMs,
+								RTTValid:    true,
+								Lost:        0,
+								Retrans:     0,
+								Dropped:     0,
 							},
 							{
-								Token:   102,
-								Status:  "running",
-								PeerIP:  "198.51.100.42",
-								Weight:  1,
-								Mbps:    s.SrcMbps,
-								RTTMs:   s.SrcRTTMs + 6.5,
-								Lost:    0,
-								Dropped: 0,
+								SocketID:    202,
+								Token:       202,
+								Status:      "idle",
+								PeerIP:      "203.0.113.22",
+								Weight:      1,
+								SampledAtMs: nowMs - 120,
+								Valid:       true,
+								Mbps:        0,
+								RTTMs:       s.DstRTTMs + 8.0,
+								RTTValid:    true,
+								Lost:        0,
+								Retrans:     0,
+								Dropped:     0,
 							},
+						}
+						s.EgressBonding = &model.BondingGroupStatus{
+							Enabled:     true,
+							Direction:   "egress",
+							Mode:        "backup",
+							GroupID:     20001,
+							GroupState:  "connected",
+							SampledAtMs: nowMs - 120,
+							Valid:       true,
+							NativeGroup: model.GroupNativeStatsStatus{
+								Supported:            true,
+								UniquePkts:           s.DstPackets,
+								UniqueBytes:          s.DstBytes,
+								UniqueMbps:           s.DstMbps,
+								GroupDropPkts:        int64Ptr(0),
+								GroupDropBytes:       int64Ptr(0),
+								RemoteRcvStatsStatus: "unsupported",
+							},
+							PathTotalMbps:    s.DstMbps,
+							PathTotalPkts:    s.DstPackets,
+							PathTotalBytes:   s.DstBytes,
+							PathTotalLost:    0,
+							PathTotalRetrans: 0,
+							PathTotalDropped: 0,
+							Members:          outMembers,
 						}
 					}
 				}

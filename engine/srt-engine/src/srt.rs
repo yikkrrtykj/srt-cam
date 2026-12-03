@@ -107,6 +107,7 @@ pub struct SocketBufInspect {
 #[derive(Debug, Clone)]
 pub struct GroupMemberInfo {
     pub socket_id: SRTSOCKET,
+    pub token: i32,
     pub peer_ip: String,
     pub sock_state: i32,
     pub member_state: i32,
@@ -423,6 +424,7 @@ impl SrtSocket {
                 .unwrap_or_default();
             out.push(GroupMemberInfo {
                 socket_id: item.id,
+                token: item.token,
                 peer_ip,
                 sock_state: item.sockstate,
                 member_state: item.memberstate,

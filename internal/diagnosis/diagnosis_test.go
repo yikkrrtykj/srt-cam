@@ -8,6 +8,41 @@ import (
 	"github.com/yikkrrtykj/srt-cam/internal/model"
 )
 
+func TestUnavailableTelemetryCannotAssertMediaOutage(t *testing.T) {
+	for _, status := range []string{"unavailable", "unsupported", "invalid"} {
+		t.Run(status, func(t *testing.T) {
+			s := model.ChannelSample{ProcessState: "running", StatsStatus: status}
+			code, _, summary := DiagnoseChannel(s, model.HostSample{}, ChannelContext{ExpectedActive: true}, config.DefaultNodeConfig().Thresholds)
+			if code != model.FaultNoNativeStats || IsLegHardOutage(code) || strings.Contains(summary, "中转正常") {
+				t.Fatalf("unknown media state inferred from %s telemetry: %s %s", status, code, summary)
+			}
+		})
+	}
+}
+
+func TestBondingPathEvidenceDoesNotAssertProtection(t *testing.T) {
+	zero := int64(0)
+	tests := []struct {
+		name  string
+		group model.BondingGroupStatus
+		want  string
+	}{
+		{"unsupported", model.BondingGroupStatus{Enabled: true, PathTotalDropped: 2}, "组级统计不可用"},
+		{"ingest", model.BondingGroupStatus{Enabled: true, Valid: true, Direction: "ingest", PathTotalDropped: 2,
+			NativeGroup: model.GroupNativeStatsStatus{Supported: true, Valid: true, RemoteRcvStatsStatus: "local_receiver", GroupDropPkts: &zero}}, "本机组接收弃包 0"},
+		{"egress", model.BondingGroupStatus{Enabled: true, Valid: true, Direction: "egress", PathTotalDropped: 2,
+			NativeGroup: model.GroupNativeStatsStatus{Supported: true, Valid: true, RemoteRcvStatsStatus: "unsupported", GroupDropPkts: &zero}}, "远端接收状态未知"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			msg := checkBondingPathDegraded(&tt.group, "测试")
+			if !strings.Contains(msg, tt.want) || strings.Contains(msg, "已由") || strings.Contains(msg, "保护中") {
+				t.Fatalf("unexpected diagnosis: %s", msg)
+			}
+		})
+	}
+}
+
 func defaultThresholds() config.ThresholdConfig {
 	return config.DefaultNodeConfig().Thresholds
 }
@@ -55,15 +90,38 @@ func TestDiagnoseChannelAllScenarios(t *testing.T) {
 			wantCode: model.FaultCloudProcessDown, wantLayer: "cloud",
 		},
 		{
-			name: "host udp buffer drops",
+			name: "host udp buffer drops WITHOUT channel evidence must NOT blame healthy channel",
+			sample: model.ChannelSample{
+				NodeID: "vps-1", ChannelID: "srt-cam5", Mode: model.ModeSRTRelay,
+				ProcessState: "running", HasNativeStats: true, PathMedium: "WAN",
+				SrcConnected: true, SrcMbps: 12.0, SrcRTTMs: 40,
+				DstConnected: true, DstMbps: 12.0, DstRTTMs: 45,
+			},
+			host:     model.HostSample{NodeID: "vps-1", UDPRcvbufErrors: 45},
+			cctx:     cctx,
+			wantCode: model.FaultHealthy, wantLayer: "none",
+		},
+		{
+			name: "host udp buffer drops WITH channel evidence triggers CLOUD_UDP_BUF_DROP",
+			sample: model.ChannelSample{
+				NodeID: "vps-1", ChannelID: "srt-cam5", Mode: model.ModeSRTRelay,
+				ProcessState: "running", HasNativeStats: true, PathMedium: "WAN",
+				SrcConnected: true, SrcMbps: 12.0, SrcDropped: 3, DstConnected: true, DstMbps: 12.0,
+			},
+			host:     model.HostSample{NodeID: "vps-1", UDPRcvbufErrors: 45},
+			cctx:     cctx,
+			wantCode: model.FaultCloudUDPBufDrop, wantLayer: "cloud",
+		},
+		{
+			name: "stale engine telemetry triggers STATS_STALE",
 			sample: model.ChannelSample{
 				NodeID: "vps-1", ChannelID: "srt-cam5", Mode: model.ModeSRTRelay,
 				ProcessState: "running", HasNativeStats: true,
-				SrcMbps: 12.0, DstMbps: 12.0,
+				StatsStale: true, StatsStatus: "stale", StatsAgeMs: 12400,
+				SrcConnected: true, SrcMbps: 12.0, DstConnected: true, DstMbps: 12.0,
 			},
-			host: model.HostSample{NodeID: "vps-1", UDPRcvbufErrors: 45},
-			cctx: cctx,
-			wantCode: model.FaultCloudUDPBufDrop, wantLayer: "cloud",
+			host: healthyHost, cctx: cctx,
+			wantCode: model.FaultStatsStale, wantLayer: "cloud",
 		},
 		{
 			name: "upstream offline when expected active",
@@ -84,6 +142,16 @@ func TestDiagnoseChannelAllScenarios(t *testing.T) {
 			},
 			host: healthyHost, cctx: cctx,
 			wantCode: model.FaultDownstreamOffline, wantLayer: "downstream",
+		},
+		{
+			name: "egress connect errors while upstream flowing triggers APP_EGRESS_ERROR",
+			sample: model.ChannelSample{
+				NodeID: "vps-1", ChannelID: "srt-cam5", Mode: model.ModeSRTRelay,
+				ProcessState: "running", HasNativeStats: true,
+				SrcMbps: 12.0, SrcRTTMs: 40, DstMbps: 0, AppConnectErrors: 3,
+			},
+			host: healthyHost, cctx: cctx,
+			wantCode: model.FaultAppEgressError, wantLayer: "app",
 		},
 		{
 			name: "upstream congestion only",
@@ -127,7 +195,7 @@ func TestDiagnoseChannelAllScenarios(t *testing.T) {
 			wantCode: model.FaultNoNativeStats, wantLayer: "none",
 		},
 		{
-			name: "V4 egress application queue drops trigger downstream degraded",
+			name: "V4.0.1 egress application queue drops trigger APP_EGRESS_ERROR",
 			sample: model.ChannelSample{
 				NodeID: "vps-1", ChannelID: "srt-cam5", Mode: model.ModeSRTRelay,
 				ProcessState: "running", HasNativeStats: true, PathMedium: "WAN",
@@ -135,10 +203,10 @@ func TestDiagnoseChannelAllScenarios(t *testing.T) {
 				DstConnected: true, DstMbps: 11.8, DstRTTMs: 45, AppQueueDrops: 5,
 			},
 			host: healthyHost, cctx: cctx,
-			wantCode: model.FaultDownstreamDegraded, wantLayer: "downstream",
+			wantCode: model.FaultAppEgressError, wantLayer: "app",
 		},
 		{
-			name: "V4 egress application send errors trigger downstream degraded",
+			name: "V4.0.1 egress application send errors trigger APP_EGRESS_ERROR",
 			sample: model.ChannelSample{
 				NodeID: "vps-1", ChannelID: "srt-cam5", Mode: model.ModeSRTRelay,
 				ProcessState: "running", HasNativeStats: true, PathMedium: "WAN",
@@ -146,7 +214,52 @@ func TestDiagnoseChannelAllScenarios(t *testing.T) {
 				DstConnected: true, DstMbps: 11.8, DstRTTMs: 45, AppSendErrs: 2,
 			},
 			host: healthyHost, cctx: cctx,
-			wantCode: model.FaultDownstreamDegraded, wantLayer: "downstream",
+			wantCode: model.FaultAppEgressError, wantLayer: "app",
+		},
+		{
+			name: "V4.0.1 normal reconnect live-edge flush alone is NOT an error",
+			sample: model.ChannelSample{
+				NodeID: "vps-1", ChannelID: "srt-cam5", Mode: model.ModeSRTRelay,
+				ProcessState: "running", HasNativeStats: true, PathMedium: "WAN",
+				SrcConnected: true, SrcMbps: 12.0, SrcRTTMs: 40, SrcTSBPDMs: 250,
+				DstConnected: true, DstMbps: 12.0, DstRTTMs: 45, AppReconnectFlushPkts: 14,
+			},
+			host: healthyHost, cctx: cctx,
+			wantCode: model.FaultHealthy, wantLayer: "none",
+		},
+		{
+			name: "V4.0.1 MPEG-TS continuity error classified separately",
+			sample: model.ChannelSample{
+				NodeID: "vps-1", ChannelID: "srt-cam5", Mode: model.ModeSRTRelay,
+				ProcessState: "running", HasNativeStats: true, PathMedium: "WAN",
+				SrcConnected: true, SrcMbps: 12.0, SrcRTTMs: 40, SrcTSBPDMs: 250,
+				DstConnected: true, DstMbps: 12.0, DstRTTMs: 45,
+				IngestTS: &model.TSContinuitySample{TSPackets: 10000, CCErrors: 3, HasTSLock: true},
+			},
+			host: healthyHost, cctx: cctx,
+			wantCode: model.FaultTSContinuityError, wantLayer: "media",
+		},
+		{
+			name: "V4.0.1 Bonding member path degraded while group drop is 0 classified separately",
+			sample: model.ChannelSample{
+				NodeID: "vps-1", ChannelID: "srt-cam5", Mode: model.ModeSRTRelay,
+				ProcessState: "running", HasNativeStats: true, PathMedium: "WAN",
+				SrcConnected: true, SrcMbps: 12.0, SrcRTTMs: 40, SrcTSBPDMs: 250, SrcDropped: 0,
+				DstConnected: true, DstMbps: 12.0, DstRTTMs: 45,
+				IngestBonding: &model.BondingGroupStatus{
+					Enabled:          true,
+					Direction:        "ingest",
+					Mode:             "broadcast",
+					GroupState:       "degraded",
+					PathTotalDropped: 11,
+					Members: []model.BondingMemberStatus{
+						{SocketID: 1, Status: "running", Mbps: 12.0},
+						{SocketID: 2, Status: "broken", Mbps: 0, Dropped: 11},
+					},
+				},
+			},
+			host: healthyHost, cctx: cctx,
+			wantCode: model.FaultPathMemberDegraded, wantLayer: "path",
 		},
 		{
 			name: "TSBPD buffer margin exhausted (4xRTT > TSBPD)",
@@ -191,18 +304,18 @@ func TestEvaluateSignalGroupRedundancy(t *testing.T) {
 		},
 		{
 			Role: "backup", NodeID: "vps-3", ChannelID: "srt-cam1", Carrier: "联通", NodeOnline: true,
-			Sample: model.ChannelSample{FaultCode: model.FaultHealthy, FaultSummary: "联通正常"},
+			Sample: model.ChannelSample{FaultCode: model.FaultHealthy, FaultSummary: "联通正常", SrcMbps: 12, DstMbps: 11},
 		},
 	})
 	if sev != model.SeverityDegradedProtected {
 		t.Fatalf("severity = %s, want DEGRADED_PROTECTED", sev)
 	}
-	if !strings.Contains(protector, "联通") || !strings.Contains(summary, "在线") {
+	if !strings.Contains(protector, "联通") || !strings.Contains(summary, "本机入站 12.0 / 出站 11.0") || strings.Contains(summary, "接管") {
 		t.Fatalf("unexpected protected summary=%q protector=%q", summary, protector)
 	}
 
-	// Both legs offline -> CRITICAL_OUTAGE
-	sev2, _, _ := EvaluateSignalGroup(grp, []model.LegLiveView{
+	// One unavailable API and one confirmed failed path leave group media state unknown.
+	legs := []model.LegLiveView{
 		{
 			Role: "primary", NodeID: "vps-1", ChannelID: "srt-cam1", Carrier: "电信", NodeOnline: false,
 			Sample: model.ChannelSample{FaultCode: model.FaultNodeUnreachable, FaultSummary: "VPS-1 失联"},
@@ -211,9 +324,30 @@ func TestEvaluateSignalGroupRedundancy(t *testing.T) {
 			Role: "backup", NodeID: "vps-3", ChannelID: "srt-cam1", Carrier: "联通", NodeOnline: true,
 			Sample: model.ChannelSample{FaultCode: model.FaultUpstreamOffline, FaultSummary: "联通中断"},
 		},
-	})
-	if sev2 != model.SeverityCriticalOutage {
-		t.Fatalf("severity2 = %s, want CRITICAL_OUTAGE", sev2)
+	}
+	sev2, summary2, protector2 := EvaluateSignalGroup(grp, legs)
+	if sev2 != model.SeverityTelemetryUnknown || protector2 != "" ||
+		!strings.Contains(summary2, "管理遥测不可达") || !strings.Contains(summary2, "入站无流") {
+		t.Fatalf("unknown peer plus known outage = (%s, %q, %q)", sev2, summary2, protector2)
+	}
+
+	legs[0].NodeOnline = true
+	legs[0].Sample.FaultCode = model.FaultCloudProcessDown
+	if got, _, _ := EvaluateSignalGroup(grp, legs); got != model.SeverityCriticalOutage {
+		t.Fatalf("two observed path outages = %s", got)
+	}
+	legs[0].Sample = model.ChannelSample{FaultCode: model.FaultHealthy, SrcMbps: 12, DstMbps: 11}
+	got, summary, protector := EvaluateSignalGroup(grp, legs)
+	if got != model.SeverityDegradedProtected || !strings.HasPrefix(protector, "主(") || strings.Contains(summary, "接管") {
+		t.Fatalf("healthy primary, failed backup = (%s, %q, %q)", got, summary, protector)
+	}
+
+	for _, code := range []model.FaultCode{model.FaultNoNativeStats, model.FaultStatsStale} {
+		legs[1].Sample.FaultCode = code
+		got, summary, protector := EvaluateSignalGroup(grp, legs)
+		if got != model.SeverityTelemetryUnknown || protector != "" || !strings.Contains(summary, "本机入站 12.0") {
+			t.Fatalf("healthy relay with %s on its backup = (%s, %q, %q)", code, got, summary, protector)
+		}
 	}
 }
 
@@ -281,5 +415,27 @@ func TestEvaluateSignalGroupExpectedActiveOff(t *testing.T) {
 	})
 	if sevDual != model.SeverityHealthy {
 		t.Fatalf("primary healthy + backup idle with expected_active=false got %s, want HEALTHY", sevDual)
+	}
+}
+
+func TestRestartedRelayWithFlowDoesNotReportOutage(t *testing.T) {
+	sample := model.ChannelSample{
+		ProcessState: "running", RestartCount: 2, HasNativeStats: true,
+		SrcConnected: true, DstConnected: true, SrcMbps: 12, DstMbps: 11,
+	}
+	ctx := ChannelContext{PrevRestarts: 1, ExpectedActive: true}
+	sample.FaultCode, _, sample.FaultSummary = DiagnoseChannel(sample, model.HostSample{}, ctx, config.DefaultNodeConfig().Thresholds)
+	if sample.FaultCode != model.FaultCloudProcessRestarted {
+		t.Fatalf("flowing relay restart reported as %s", sample.FaultCode)
+	}
+	group := config.SignalGroupConfig{ExpectedActive: true}
+	got, _, _ := EvaluateSignalGroup(group, []model.LegLiveView{{NodeOnline: true, Sample: sample}})
+	if got != model.SeverityDegradedSingle {
+		t.Fatalf("flowing single relay restart aggregated as %s", got)
+	}
+	sample.HasNativeStats = false
+	code, _, _ := DiagnoseChannel(sample, model.HostSample{}, ctx, config.DefaultNodeConfig().Thresholds)
+	if code != model.FaultNoNativeStats {
+		t.Fatalf("running relay restart with missing data reported as %s", code)
 	}
 }

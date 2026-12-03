@@ -2,6 +2,7 @@ package storage
 
 import (
 	"context"
+	"path/filepath"
 	"testing"
 
 	"github.com/yikkrrtykj/srt-cam/internal/model"
@@ -163,3 +164,279 @@ func TestStoreFileBackedWAL(t *testing.T) {
 	}
 }
 
+func TestStoreV401MigrationRoundTripAndPeakDownsampling(t *testing.T) {
+	dbPath := t.TempDir() + "/legacy_v400.db"
+	// Create a minimal V2/V4.0.0 schema missing all V4.0.1 columns to verify idempotent upgrade.
+	rawDB, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = rawDB.db.Exec(`DROP TABLE channel_samples`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = rawDB.db.Exec(`
+CREATE TABLE channel_samples (
+	ts INTEGER NOT NULL,
+	node_id TEXT NOT NULL,
+	channel_id TEXT NOT NULL,
+	mode TEXT NOT NULL,
+	process_state TEXT NOT NULL,
+	restart_count INTEGER NOT NULL,
+	uptime_sec INTEGER NOT NULL,
+	src_connected INTEGER NOT NULL,
+	src_mbps REAL NOT NULL,
+	src_rtt_ms REAL NOT NULL,
+	src_lost INTEGER NOT NULL,
+	src_retrans INTEGER NOT NULL,
+	src_dropped INTEGER NOT NULL,
+	src_tsbpd_ms REAL NOT NULL,
+	src_peer_ip TEXT NOT NULL,
+	dst_connected INTEGER NOT NULL,
+	dst_mbps REAL NOT NULL,
+	dst_rtt_ms REAL NOT NULL,
+	dst_lost INTEGER NOT NULL,
+	dst_retrans INTEGER NOT NULL,
+	dst_dropped INTEGER NOT NULL,
+	dst_nak_count INTEGER NOT NULL,
+	dst_peer_ip TEXT NOT NULL,
+	path_medium TEXT NOT NULL,
+	has_native_stats INTEGER NOT NULL,
+	encrypted INTEGER NOT NULL,
+	fault_code TEXT NOT NULL,
+	fault_layer TEXT NOT NULL,
+	fault_summary TEXT NOT NULL
+);
+INSERT INTO channel_samples VALUES (
+	1700000000, 'vps-1', 'srt-cam1', 'srt-relay', 'running', 0, 100,
+	1, 10.0, 35.0, 0, 0, 0, 250.0, '198.51.100.1',
+	1, 10.0, 40.0, 0, 0, 0, 0, '203.0.113.1',
+	'WAN', 1, 0, 'HEALTHY', 'none', 'legacy row'
+);`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = rawDB.Close()
+
+	// Re-open with V4.0.1 Store.Open -> must migrate cleanly without losing legacy data.
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("upgrade from legacy schema failed: %v", err)
+	}
+	defer st.Close()
+
+	ctx := context.Background()
+	legacyRows, err := st.QueryChannelTimeline(ctx, "vps-1", "srt-cam1", 1699999990, 1700000010, 100)
+	if err != nil || len(legacyRows) != 1 || legacyRows[0].SrcMbps != 10.0 {
+		t.Fatalf("expected legacy row preserved after V4.0.1 migration, got rows=%+v err=%v", legacyRows, err)
+	}
+
+	// Insert V4.0.1 rich row with bidirectional Bonding, TS CC, latency, and conservation fields.
+	p50 := 0.14
+	dropZero := int64(0)
+	richTS := int64(1700001000)
+	rich := model.ChannelSample{
+		Timestamp:              richTS,
+		NodeID:                 "vps-1",
+		ChannelID:              "srt-cam2",
+		Mode:                   model.ModeSRTRelay,
+		ProcessState:           "running",
+		HasNativeStats:         true,
+		InstanceID:             "inst-v401-abcd",
+		SampledAtMs:            richTS*1000 - 110,
+		FetchedAtMs:            richTS * 1000,
+		StatsAgeMs:             110,
+		StatsStatus:            "ok",
+		SrcConnected:           true,
+		DstConnected:           true,
+		SrcMbps:                10.5,
+		IngestPathMbps:         21.0,
+		DstMbps:                10.5,
+		EgressPathMbps:         10.5,
+		EgressRemoteRcvStatus:  "unsupported",
+		AppRxOKPkts:            1000,
+		AppRxOKBytes:           1316000,
+		AppSentPkts:            995,
+		AppSentBytes:           1309420,
+		AppReconnectFlushPkts:  5,
+		AppReconnectFlushBytes: 6580,
+		AppConservationOK:      true,
+		QueuePeak:              19,
+		IngestBonding: &model.BondingGroupStatus{
+			Enabled:       true,
+			Direction:     "ingest",
+			Mode:          "broadcast",
+			GroupState:    "connected",
+			PathTotalMbps: 21.0,
+			NativeGroup:   model.GroupNativeStatsStatus{Supported: true, UniqueMbps: 10.5, GroupDropPkts: &dropZero},
+		},
+		EgressBonding: &model.BondingGroupStatus{
+			Enabled:     true,
+			Direction:   "egress",
+			Mode:        "backup",
+			GroupState:  "connected",
+			NativeGroup: model.GroupNativeStatsStatus{Supported: true, RemoteRcvStatsStatus: "unsupported"},
+		},
+		IngestTS:      &model.TSContinuitySample{TSPackets: 7000, CCErrors: 2, ActivePIDs: 4, HasTSLock: true},
+		EgressTS:      &model.TSContinuitySample{TSPackets: 6965, CCErrors: 1, ActivePIDs: 4, HasTSLock: true},
+		EngineLatency: &model.EngineLatencySample{QueueWait: model.LatencyMetricSample{SamplesTotal: 995, WindowSamples: 512, P50Ms: &p50}, QueuePeak: 19},
+		FaultCode:     model.FaultTSContinuityError,
+		FaultLayer:    "media",
+	}
+	if err := st.InsertSamples(ctx, model.HostSample{Timestamp: richTS, NodeID: "vps-1"}, []model.ChannelSample{rich}); err != nil {
+		t.Fatalf("insert V4.0.1 rich row: %v", err)
+	}
+	gotRich, err := st.QueryChannelTimeline(ctx, "vps-1", "srt-cam2", richTS-5, richTS+5, 100)
+	if err != nil || len(gotRich) != 1 {
+		t.Fatalf("query V4.0.1 rich row: len=%d err=%v", len(gotRich), err)
+	}
+	r := gotRich[0]
+	if r.InstanceID != "inst-v401-abcd" || r.StoredAtMs == 0 || r.AppReconnectFlushPkts != 5 || !r.AppConservationOK || r.QueuePeak != 19 {
+		t.Fatalf("V4.0.1 core fields mismatch: %+v", r)
+	}
+	if r.IngestBonding == nil || r.EgressBonding == nil || r.EgressBonding.NativeGroup.RemoteRcvStatsStatus != "unsupported" {
+		t.Fatalf("bidirectional bonding round-trip mismatch: in=%+v out=%+v", r.IngestBonding, r.EgressBonding)
+	}
+	if r.IngestTS == nil || r.IngestTS.CCErrors != 2 || r.EgressTS == nil || r.EgressTS.CCErrors != 1 {
+		t.Fatalf("TS CC round-trip mismatch: in=%+v out=%+v", r.IngestTS, r.EgressTS)
+	}
+	if r.EngineLatency == nil || r.EngineLatency.QueueWait.P50Ms == nil || *r.EngineLatency.QueueWait.P50Ms != 0.14 {
+		t.Fatalf("latency round-trip mismatch: %+v", r.EngineLatency)
+	}
+
+	// Peak-preserving downsampling test: insert 600 samples over 1200s with a single 2s burst spike
+	base := int64(1700100000)
+	var batch []model.ChannelSample
+	for i := int64(0); i < 600; i++ {
+		c := model.ChannelSample{
+			Timestamp:      base + i*2,
+			NodeID:         "vps-1",
+			ChannelID:      "srt-cam9",
+			Mode:           model.ModeSRTRelay,
+			ProcessState:   "running",
+			HasNativeStats: true,
+			SrcConnected:   true,
+			DstConnected:   true,
+			SrcMbps:        10.0,
+			DstMbps:        10.0,
+			SrcPackets:     500,
+			DstPackets:     500,
+			FaultCode:      model.FaultHealthy,
+			FaultLayer:     "none",
+		}
+		if i == 250 {
+			c.SrcLost = 25
+			c.SrcDropped = 17
+			c.DstDropped = 6
+			c.IngestTS = &model.TSContinuitySample{TSPackets: 3500, CCErrors: 9, HasTSLock: true}
+			c.FaultCode = model.FaultUpstreamDegraded
+			c.FaultLayer = "upstream"
+		}
+		batch = append(batch, c)
+	}
+	if err := st.InsertSamples(ctx, model.HostSample{Timestamp: base, NodeID: "vps-1"}, batch); err != nil {
+		t.Fatalf("insert downsampling batch: %v", err)
+	}
+
+	down, err := st.QueryChannelTimeline(ctx, "vps-1", "srt-cam9", base, base+1200, 20)
+	if err != nil {
+		t.Fatalf("downsampled query: %v", err)
+	}
+	if len(down) == 0 || len(down) > 25 {
+		t.Fatalf("expected ~20 downsampled buckets, got %d", len(down))
+	}
+	var sumPkts, sumLost, maxPeakDrop, maxPeakDstDrop, maxPeakCC int64
+	for _, b := range down {
+		sumPkts += b.SrcPackets
+		sumLost += b.SrcLost
+		if b.PeakSrcDropped > maxPeakDrop {
+			maxPeakDrop = b.PeakSrcDropped
+		}
+		if b.PeakDstDropped > maxPeakDstDrop {
+			maxPeakDstDrop = b.PeakDstDropped
+		}
+		if b.PeakTSCCErrors > maxPeakCC {
+			maxPeakCC = b.PeakTSCCErrors
+		}
+	}
+	if sumPkts != 600*500 || sumLost != 25 {
+		t.Fatalf("downsampling must preserve exact numerator/denominator sums: pkts=%d lost=%d", sumPkts, sumLost)
+	}
+	if maxPeakDrop != 17 || maxPeakDstDrop != 6 || maxPeakCC != 9 {
+		t.Fatalf("short 2s burst peak masked by downsampling: srcDrop=%d dstDrop=%d cc=%d", maxPeakDrop, maxPeakDstDrop, maxPeakCC)
+	}
+}
+
+func TestTimelineUsesCoherentLatestStateAndSeveritySelectedFault(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(filepath.Join(t.TempDir(), "history.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	for i, span := range []int64{300, 3600, 86400} {
+		from := int64(1728000000 + i*86400)
+		set := []model.ChannelSample{
+			{Timestamp: from + 1, InstanceID: "z-old", ProcessState: "running", HasNativeStats: true,
+				StatsStatus: "ok", SrcMbps: 12, AppShutdownDropPkts: 2, AppQueuePendingPkts: 7,
+				FaultCode: model.FaultUpstreamOffline, FaultLayer: "upstream", FaultSummary: "original outage",
+				IngestBonding:         &model.BondingGroupStatus{Enabled: true, GroupState: "degraded"},
+				IngestTS:              &model.TSContinuitySample{TSPackets: 99, CCErrors: 2, SyncErrors: 3, TEIErrors: 5},
+				AppIntervalAccounting: &model.AppIntervalAccounting{PendingDeltaPkts: 7}},
+			{Timestamp: from + 1, InstanceID: "a-new", ProcessState: "running",
+				StatsStatus: "stale", AppShutdownDropPkts: 3, AppQueuePendingPkts: 1,
+				FaultCode: model.FaultNodeUnreachable, FaultLayer: "cloud", FaultSummary: "legacy management API failure"},
+		}
+		for i := range set {
+			set[i].NodeID, set[i].ChannelID = "vps-1", "cam"
+			set[i].Mode = model.ModeSRTRelay
+		}
+		if err := st.InsertSamples(ctx, model.HostSample{Timestamp: from, NodeID: "vps-1"}, set); err != nil {
+			t.Fatal(err)
+		}
+		got, err := st.QueryChannelTimeline(ctx, "vps-1", "cam", from, from+span, 10)
+		if err != nil || len(got) != 1 {
+			t.Fatalf("span %d: got %d, error %v", span, len(got), err)
+		}
+		x := got[0]
+		if x.InstanceID != "a-new" || x.StatsStatus != "stale" || x.IngestBonding != nil || x.AppQueuePendingPkts != 1 ||
+			x.AppShutdownDropPkts != 5 || x.SrcMbps != 12 || x.HasNativeStats ||
+			x.FaultCode != model.FaultUpstreamOffline || x.FaultLayer != "upstream" || x.FaultSummary != "original outage" {
+			t.Fatalf("span %d incoherent bucket: %+v", span, x)
+		}
+		if h := x.TimelineBucket; h == nil || h.Samples != 2 || h.NativeSamples != 1 || !h.InstanceChanged ||
+			h.LatestTS != from+1 || h.FaultTS != from+1 || h.IngestTS == nil ||
+			h.IngestTS.TSPackets != 99 || h.IngestTS.CCErrors != 2 || h.IngestTS.SyncErrors != 3 || h.IngestTS.TEIErrors != 5 ||
+			x.IngestTS != nil || x.AppIntervalAccounting != nil {
+			t.Fatalf("span %d metadata: %+v", span, h)
+		}
+	}
+}
+
+func TestTimelineIntervalAccountingAggregatesSignedPendingChange(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(filepath.Join(t.TempDir(), "interval.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	const start = 1728000000
+	first := model.ChannelSample{
+		Timestamp: start + 1, NodeID: "vps", ChannelID: "cam", InstanceID: "same",
+		AppIntervalAccounting: &model.AppIntervalAccounting{PendingDeltaPkts: 3, PendingDeltaBytes: 3948},
+	}
+	second := first
+	second.Timestamp++
+	second.AppIntervalAccounting = &model.AppIntervalAccounting{PendingDeltaPkts: -2, PendingDeltaBytes: -2632}
+	if err := st.InsertSamples(ctx, model.HostSample{NodeID: "vps", Timestamp: start}, []model.ChannelSample{first, second}); err != nil {
+		t.Fatal(err)
+	}
+	out, err := st.QueryChannelTimeline(ctx, "vps", "cam", start, start+300, 10)
+	if err != nil || len(out) != 1 {
+		t.Fatalf("history: %v %v", out, err)
+	}
+	if got := out[0].AppIntervalAccounting; got == nil || got.PendingDeltaPkts != 1 || got.PendingDeltaBytes != 1316 || got.PktImbalance != 0 || got.ByteImbalance != 0 {
+		t.Fatalf("aggregate interval accounting: %+v", got)
+	}
+}

@@ -6,14 +6,19 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::fps::FpsReader;
+use crate::latency::LatencyTracker;
 use crate::preview::PreviewHub;
 use crate::ring::RingQueue;
 use crate::telemetry::{monotonic_now_ns, EngineTelemetry};
+use crate::ts_cc::TsCcMeter;
 
 pub struct HttpApiDeps {
     pub telemetry: Arc<EngineTelemetry>,
     pub ring: Arc<RingQueue>,
     pub fps: FpsReader,
+    pub ingest_ts: Arc<TsCcMeter>,
+    pub egress_ts: Arc<TsCcMeter>,
+    pub latency: Arc<LatencyTracker>,
     pub preview: Arc<PreviewHub>,
     pub shutdown: Arc<AtomicBool>,
     pub preview_timeout: Duration,
@@ -52,7 +57,6 @@ impl HttpApiServer {
 
     pub fn stop(&mut self) {
         self.shutdown.store(true, Ordering::Relaxed);
-        // Unblock listener.accept() immediately with a loopback connect.
         let wake_addr = if self.bound_addr.ip().is_unspecified() {
             SocketAddr::from(([127, 0, 0, 1], self.bound_addr.port()))
         } else {
@@ -96,7 +100,6 @@ fn handle_client(mut stream: TcpStream, deps: Arc<HttpApiDeps>) {
         if reader.read_line(&mut line).unwrap_or(0) == 0 {
             return;
         }
-        // Drain remaining request headers cleanly.
         let mut hdr = String::new();
         for _ in 0..64 {
             hdr.clear();
@@ -114,19 +117,29 @@ fn handle_client(mut stream: TcpStream, deps: Arc<HttpApiDeps>) {
     let path = raw_target.split('?').next().unwrap_or(raw_target);
 
     if method != "GET" {
-        let _ = write_simple(&mut stream, 405, "Method Not Allowed", "text/plain", b"method not allowed\n");
+        let _ = write_simple(
+            &mut stream,
+            405,
+            "Method Not Allowed",
+            "text/plain",
+            b"method not allowed\n",
+        );
         return;
     }
 
     match path {
         "/v1/stats" => {
+            // Strictly read-only: never invokes srt_bistats, never clears or mutates counters.
             let fps = deps.fps.fps(monotonic_now_ns());
+            let app = deps.ring.accounting_snapshot();
+            let lat = deps.latency.snapshot(app.queue_peak);
             let snap = deps.telemetry.stats_snapshot(
                 fps,
                 deps.preview.viewer_count(),
-                deps.ring.depth(),
-                deps.ring.cap(),
-                deps.ring.dropped_total(),
+                app,
+                deps.ingest_ts.snapshot(),
+                deps.egress_ts.snapshot(),
+                lat,
             );
             match serde_json::to_vec(&snap) {
                 Ok(body) => {
@@ -145,9 +158,13 @@ fn handle_client(mut stream: TcpStream, deps: Arc<HttpApiDeps>) {
         }
         "/v1/healthz" | "/healthz" => {
             let fps = deps.fps.fps(monotonic_now_ns());
-            let snap = deps
-                .telemetry
-                .health_snapshot(fps, deps.preview.viewer_count());
+            let app = deps.ring.accounting_snapshot();
+            let snap = deps.telemetry.health_snapshot(
+                fps,
+                deps.preview.viewer_count(),
+                app.rx_ok_pkts,
+                app.rx_ok_bytes,
+            );
             if let Ok(body) = serde_json::to_vec(&snap) {
                 let _ = write_simple(&mut stream, 200, "OK", "application/json", &body);
             }

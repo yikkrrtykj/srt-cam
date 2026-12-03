@@ -32,6 +32,10 @@ func main() {
 		runHashPassword(os.Args[2:])
 		return
 	}
+	if len(os.Args) > 1 && os.Args[1] == "check-config" {
+		runCheckConfig(os.Args[2:])
+		return
+	}
 
 	cfgPath := flag.String("config", "", "path to node config.json")
 	eventsPath := flag.String("events", "", "path to event-sheet.json")
@@ -264,6 +268,57 @@ func runHashPassword(args []string) {
 	fmt.Println(hash)
 }
 
+func runCheckConfig(args []string) {
+	fs := flag.NewFlagSet("check-config", flag.ExitOnError)
+	cfgPath := fs.String("config", "", "optional path to node config.json to validate")
+	eventsPath := fs.String("events", "", "path to event-sheet.json to validate")
+	backup := fs.Bool("backup", false, "create a timestamped read-only backup copy before validation without modifying the original file")
+	_ = fs.Parse(args)
+
+	if *cfgPath == "" && *eventsPath == "" {
+		log.Fatal("Usage: srt-camd check-config [--config /etc/srt-cam/config.json] [--events /etc/srt-cam/event-sheet.json] [--backup]")
+	}
+
+	nodeID := "vps-1"
+	if *cfgPath != "" {
+		if *backup {
+			bak, err := config.BackupConfigFile(*cfgPath)
+			if err != nil {
+				log.Fatalf("STOP: backup config failed: %v", err)
+			}
+			fmt.Printf("Backed up node config -> %s\n", bak)
+		}
+		cfg, err := config.LoadNodeConfig(*cfgPath)
+		if err != nil {
+			log.Fatalf("INVALID node config %q: %v", *cfgPath, err)
+		}
+		nodeID = cfg.NodeID
+		fmt.Printf("OK node config: %s (node_id=%s peers=%d)\n", *cfgPath, cfg.NodeID, len(cfg.Peers))
+	}
+
+	if *eventsPath != "" {
+		if _, err := os.Stat(*eventsPath); err != nil {
+			log.Fatalf("INVALID event sheet %q: %v", *eventsPath, err)
+		}
+		if *backup {
+			bak, err := config.BackupConfigFile(*eventsPath)
+			if err != nil {
+				log.Fatalf("STOP: backup event sheet failed: %v", err)
+			}
+			fmt.Printf("Backed up event sheet -> %s\n", bak)
+		}
+		evStore, err := config.NewEventStore(*eventsPath, nodeID)
+		if err != nil {
+			log.Fatalf("INVALID event sheet %q: %v", *eventsPath, err)
+		}
+		sheet := evStore.Get()
+		if err := config.ValidateEventSheet(sheet); err != nil {
+			log.Fatalf("INVALID event sheet %q: %v", *eventsPath, err)
+		}
+		fmt.Printf("OK event sheet: %s (event=%q groups=%d)\n", *eventsPath, sheet.EventName, len(sheet.SignalGroups))
+	}
+}
+
 // seedDemoHistory populates 20 minutes of realistic historical samples + a primary failover event
 // in --demo mode so the 4-layer synchronized timeline & evidence screenshot mode are immediately rich.
 func seedDemoHistory(ctx context.Context, store *storage.Store, cfg config.NodeConfig, sheet config.EventSheet) {
@@ -301,21 +356,29 @@ func seedDemoHistory(ctx context.Context, store *storage.Store, cfg config.NodeC
 					dstPeerIP = fmt.Sprintf("198.51.100.%d", 51+idx)
 				}
 				s := model.ChannelSample{
-					Timestamp:      ts,
-					NodeID:         cfg.NodeID,
-					ChannelID:      leg.ChannelID,
-					Mode:           leg.Mode,
-					ProcessState:   "running",
-					RestartCount:   0,
-					UptimeSec:      86400 * 4,
-					HasNativeStats: true,
-					EngineVersion:  "v4-demo",
-					PathMedium:     "WAN",
-					SrcBufReqBytes: 33554432,
-					SrcBufEffBytes: 33554432,
-					DstBufReqBytes: 33554432,
-					DstBufEffBytes: 33554432,
-					QueueCap:       512,
+					Timestamp:             ts,
+					NodeID:                cfg.NodeID,
+					ChannelID:             leg.ChannelID,
+					Mode:                  leg.Mode,
+					ProcessState:          "running",
+					RestartCount:          0,
+					UptimeSec:             86400 * 4,
+					HasNativeStats:        true,
+					EngineVersion:         "srt-engine/4.0.1",
+					InstanceID:            fmt.Sprintf("demo000000000000000000000000%04d", idx+1),
+					SampledAtMs:           ts*1000 - 120,
+					FetchedAtMs:           ts * 1000,
+					StoredAtMs:            ts*1000 + 20,
+					StatsAgeMs:            120,
+					StatsStatus:           "ok",
+					EgressRemoteRcvStatus: "unsupported",
+					AppConservationOK:     true,
+					PathMedium:            "WAN",
+					SrcBufReqBytes:        33554432,
+					SrcBufEffBytes:        33554432,
+					DstBufReqBytes:        33554432,
+					DstBufEffBytes:        33554432,
+					QueueCap:              512,
 				}
 				if grp.ExpectedActive {
 					s.SrcPeerIP = srcPeerIP
@@ -323,13 +386,20 @@ func seedDemoHistory(ctx context.Context, store *storage.Store, cfg config.NodeC
 					s.SrcConnected = true
 					s.DstConnected = true
 					s.SrcMbps = baseRate + 0.3*math.Sin(t/15.0+float64(idx))
+					s.IngestLogicalMbps = s.SrcMbps
+					s.IngestPathMbps = s.SrcMbps
 					s.DstMbps = s.SrcMbps
+					s.EgressLogicalMbps = s.DstMbps
+					s.EgressPathMbps = s.DstMbps
 					s.SrcPackets = int64(s.SrcMbps * 450)
 					s.DstPackets = int64(s.DstMbps * 450)
 					s.SrcBytes = int64(s.SrcMbps * 625000)
 					s.DstBytes = int64(s.DstMbps * 625000)
+					s.AppRxOKPkts = s.SrcPackets
+					s.AppRxOKBytes = s.SrcBytes
 					s.AppSentPkts = s.DstPackets
 					s.AppSentBytes = s.DstBytes
+					s.QueuePeak = 5
 					s.SrcRTTMs = 39.0 + 4.0*math.Sin(t/25.0+float64(idx))
 					s.DstRTTMs = 47.0 + 5.0*math.Cos(t/28.0+float64(idx))
 					s.SrcBufMs = 48.0 + 8.0*math.Sin(t/18.0+float64(idx))

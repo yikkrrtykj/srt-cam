@@ -1,12 +1,15 @@
-use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use srt_sys::*;
 
+use crate::latency::EngineLatencySnapshot;
+use crate::ring::AppAccountingSnapshot;
 use crate::srt::{bistats_raw, SocketBufInspect, SrtSocket};
+use crate::ts_cc::TsCcSnapshot;
 
 pub const ENGINE_VERSION: &str = concat!("srt-engine/", env!("CARGO_PKG_VERSION"));
 
@@ -14,15 +17,29 @@ pub const ENGINE_VERSION: &str = concat!("srt-engine/", env!("CARGO_PKG_VERSION"
 pub struct StatsSnapshot {
     pub engine_version: String,
     pub srt_version: String,
+    /// Unique random per-process identifier so control planes detect restarts reliably
+    /// without guessing solely from uptime or sample_seq.
+    pub instance_id: String,
     pub channel_id: String,
     pub ts_unix: i64,
+    /// UTC epoch milliseconds when the stats sampler last refreshed native libsrt metrics.
+    pub sampled_at_ms: i64,
+    /// Counter contract with independent single-link, group, and member totals.
+    #[serde(default)]
+    pub protocol_counters_version: u8,
     pub uptime_sec: i64,
+    /// Monotonic counter incremented ONLY by the periodic stats sampler (GET /v1/stats is strictly read-only).
     pub sample_seq: u64,
     pub video_fps: f64,
     pub preview_viewers: usize,
     pub ingest: LegStatsSnapshot,
     pub egress: LegStatsSnapshot,
-    pub app: AppEgressSnapshot,
+    pub ingest_bonding: BondingGroupSnapshot,
+    pub egress_bonding: BondingGroupSnapshot,
+    pub app: AppAccountingSnapshot,
+    pub ingest_ts: TsCcSnapshot,
+    pub egress_ts: TsCcSnapshot,
+    pub latency: EngineLatencySnapshot,
     pub socket_buf: SocketBufSnapshot,
 }
 
@@ -34,47 +51,109 @@ pub struct LegStatsSnapshot {
     pub is_bonding: bool,
     pub bonding_mode: String,
     pub reconnects_total: u64,
+    /// Logical media bitrate in Mb/s (deduplicated under Bonding; NEVER sum of duplicate broadcast links).
     pub mbps: f64,
+    /// Application-layer logical payload bitrate measured on media messages (Mb/s).
+    pub logical_mbps: f64,
+    /// Physical aggregate bitrate across SRT path(s) in Mb/s (equals member sum in Bonding mode).
+    pub path_mbps: f64,
     pub rtt_ms: f64,
     pub buf_ms: f64,
     pub tsbpd_ms: f64,
     pub link_bw_mbps: f64,
     pub max_bw_mbps: f64,
+    /// Unique protocol packets across single-link and native group sessions.
     pub pkt_total: u64,
     pub pkt_unique_total: u64,
+    /// Unique protocol bytes across single-link and native group sessions.
     pub byte_total: u64,
     pub byte_unique_total: u64,
+    /// Physical protocol traffic on single-link sessions, including retransmissions.
+    #[serde(default)]
+    pub single_pkt_total: u64,
+    #[serde(default)]
+    pub single_byte_total: u64,
     pub pkt_lost_total: u64,
     pub pkt_retrans_total: u64,
+    /// Local receive/send drops from single sockets and native groups.
     pub pkt_dropped_total: u64,
     pub pkt_belated_total: u64,
     pub pkt_nak_total: u64,
+    /// Explicit semantic availability of remote receiver stats ("local_receiver" on ingest, "unsupported" on egress).
+    pub remote_rcv_stats_status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_rcv_drop_pkts: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_rcv_loss_pkts: Option<u64>,
+    pub sampled_at_ms: i64,
+    pub stats_valid: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GroupNativeStats {
+    pub supported: bool,
+    #[serde(default)]
+    pub valid: bool,
+    #[serde(default)]
+    pub sampled_at_ms: i64,
+    pub unique_pkts_total: u64,
+    pub unique_bytes_total: u64,
+    pub unique_mbps: f64,
+    /// Group-level unrecovered receiver drops (ingest) or sender-side drops (egress).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_drop_pkts_total: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_drop_bytes_total: Option<u64>,
+    /// Explicit availability of remote receiver stats ("local_receiver" on ingest, "unsupported" on egress).
+    pub remote_rcv_stats_status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_rcv_drop_pkts: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_rcv_loss_pkts: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BondingGroupSnapshot {
+    pub enabled: bool,
+    pub direction: String, // "ingest" | "egress"
+    pub mode: String,
+    pub group_id: i32,
+    pub group_state: String, // "inactive" | "connected" | "degraded" | "disconnected"
+    pub sampled_at_ms: i64,
+    pub valid: bool,
+    /// Layer 2: SRT native group-level deduplicated statistics from `srt_bistats(group_id, clear=0)`.
+    pub native_group: GroupNativeStats,
+    /// Layer 3: Physical aggregate across member links (network overhead, NOT logical media bitrate/drop).
+    pub path_total_mbps: f64,
+    pub path_total_pkts: u64,
+    pub path_total_bytes: u64,
+    pub path_total_lost: u64,
+    pub path_total_retrans: u64,
+    pub path_total_dropped: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub bonding_members: Vec<BondingMemberSnapshot>,
+    pub members: Vec<BondingMemberSnapshot>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct BondingMemberSnapshot {
     pub socket_id: i32,
+    pub member_token: i32,
     pub peer_ip: String,
     pub status: String,
     pub weight: u16,
-    pub rtt_ms: f64,
+    pub joined_at_ms: i64,
+    pub sampled_at_ms: i64,
+    pub valid: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rtt_ms: Option<f64>,
     pub mbps: f64,
+    pub pkt_total: u64,
+    pub byte_total: u64,
     pub pkt_lost_total: u64,
+    pub pkt_retrans_total: u64,
     pub pkt_dropped_total: u64,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct AppEgressSnapshot {
-    pub sent_ok_pkts: u64,
-    pub sent_ok_bytes: u64,
-    pub send_err_pkts: u64,
-    pub queue_drop_pkts: u64,
-    pub queue_depth: usize,
-    pub queue_cap: usize,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub last_error: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pkt_belated_total: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -94,6 +173,7 @@ pub struct HealthSnapshot {
     pub bytes: u64,
     pub viewers: usize,
     pub video_fps: f64,
+    pub instance_id: String,
     pub engine_version: String,
 }
 
@@ -133,101 +213,420 @@ impl RateWindow {
             return 0.0;
         }
         let mbps = ((total_bytes - b0) as f64 * 8.0) / (dt * 1_000_000.0);
-        (mbps * 100.0).round() / 100.0
+        round2(mbps)
     }
 }
 
-struct LegAccumulator {
-    snap: LegStatsSnapshot,
+/// Tracks monotonic `*Total` baselines for a single SRT socket so deltas never rely on destructive clear
+/// (except for the two local-only fields `pktRcvRetrans` and `pktRcvBelated`, serialized under TelemetryState mutex).
+#[derive(Default)]
+struct SocketTotalBaseline {
+    initialized: bool,
+    pkt_total: u64,
+    pkt_unique_total: u64,
+    byte_total: u64,
+    byte_unique_total: u64,
+    pkt_lost_total: u64,
+    pkt_retrans_total: u64,
+    pkt_dropped_total: u64,
+    pkt_nak_total: u64,
+}
+
+impl SocketTotalBaseline {
+    fn delta_u64(cur: u64, prev: &mut u64, initialized: bool) -> u64 {
+        let d = if !initialized || cur < *prev {
+            cur
+        } else {
+            cur - *prev
+        };
+        *prev = cur;
+        d
+    }
+
+    // libsrt stores these native accumulated counters in C int fields. Convert
+    // to the unsigned bit pattern and distinguish a full wrap from a reset.
+    fn delta_counter32(cur: i32, prev: &mut u64, initialized: bool) -> u64 {
+        let cur = cur as u32;
+        let prior = *prev as u32;
+        if initialized && prior >= 0xf000_0000 && cur <= 0x0fff_ffff {
+            *prev = u64::from(cur);
+            return u64::from(cur.wrapping_sub(prior));
+        }
+        Self::delta_u64(u64::from(cur), prev, initialized)
+    }
+
+    fn extract_deltas(&mut self, st: &SRT_TRACEBSTATS, is_ingest: bool) -> SocketDeltas {
+        let init = self.initialized;
+        self.initialized = true;
+        if is_ingest {
+            SocketDeltas {
+                pkts: Self::delta_u64(st.pktRecvTotal.max(0) as u64, &mut self.pkt_total, init),
+                unique_pkts: Self::delta_u64(
+                    st.pktRecvUniqueTotal.max(0) as u64,
+                    &mut self.pkt_unique_total,
+                    init,
+                ),
+                bytes: Self::delta_u64(st.byteRecvTotal, &mut self.byte_total, init),
+                unique_bytes: Self::delta_u64(
+                    st.byteRecvUniqueTotal,
+                    &mut self.byte_unique_total,
+                    init,
+                ),
+                lost: Self::delta_counter32(
+                    st.pktRcvLossTotal,
+                    &mut self.pkt_lost_total,
+                    init,
+                ),
+                // libsrt 1.5.4 only provides receiver retransmissions & belated in local interval fields.
+                retrans: st.pktRcvRetrans.max(0) as u64,
+                dropped: Self::delta_counter32(
+                    st.pktRcvDropTotal,
+                    &mut self.pkt_dropped_total,
+                    init,
+                ),
+                belated: st.pktRcvBelated.max(0) as u64,
+                nak: Self::delta_counter32(
+                    st.pktSentNAKTotal,
+                    &mut self.pkt_nak_total,
+                    init,
+                ),
+            }
+        } else {
+            SocketDeltas {
+                pkts: Self::delta_u64(st.pktSentTotal.max(0) as u64, &mut self.pkt_total, init),
+                unique_pkts: Self::delta_u64(
+                    st.pktSentUniqueTotal.max(0) as u64,
+                    &mut self.pkt_unique_total,
+                    init,
+                ),
+                bytes: Self::delta_u64(st.byteSentTotal, &mut self.byte_total, init),
+                unique_bytes: Self::delta_u64(
+                    st.byteSentUniqueTotal,
+                    &mut self.byte_unique_total,
+                    init,
+                ),
+                lost: Self::delta_counter32(
+                    st.pktSndLossTotal,
+                    &mut self.pkt_lost_total,
+                    init,
+                ),
+                retrans: Self::delta_counter32(
+                    st.pktRetransTotal,
+                    &mut self.pkt_retrans_total,
+                    init,
+                ),
+                dropped: Self::delta_counter32(
+                    st.pktSndDropTotal,
+                    &mut self.pkt_dropped_total,
+                    init,
+                ),
+                belated: 0,
+                nak: Self::delta_counter32(
+                    st.pktRecvNAKTotal,
+                    &mut self.pkt_nak_total,
+                    init,
+                ),
+            }
+        }
+    }
+}
+
+struct SocketDeltas {
+    pkts: u64,
+    unique_pkts: u64,
+    bytes: u64,
+    unique_bytes: u64,
+    lost: u64,
+    retrans: u64,
+    dropped: u64,
+    belated: u64,
+    nak: u64,
+}
+
+#[derive(Default)]
+struct GroupTotalBaseline {
+    initialized: bool,
+    unique_pkts: u64,
+    unique_bytes: u64,
+    drop_pkts: u64,
+    drop_bytes: u64,
+}
+
+struct MemberTrack {
+    joined_at_ms: i64,
+    baseline: SocketTotalBaseline,
     rate_win: RateWindow,
-    /// Per-member last known total bytes for bonding member bitrate estimation.
-    member_prev: std::collections::HashMap<SRTSOCKET, (Instant, u64)>,
+    cum_retrans: u64,
+    cum_belated: u64,
+}
+
+struct LegAccumulator {
+    is_ingest: bool,
+    snap: LegStatsSnapshot,
+    bonding: BondingGroupSnapshot,
+    logical_rate_win: RateWindow,
+    group_unique_rate_win: RateWindow,
+    path_rate_win: RateWindow,
+    single_baseline: SocketTotalBaseline,
+    group_baseline: GroupTotalBaseline,
+    member_tracks: HashMap<(SRTSOCKET, i32), MemberTrack>,
 }
 
 impl LegAccumulator {
-    fn new() -> Self {
+    fn new(is_ingest: bool) -> Self {
+        let dir = if is_ingest { "ingest" } else { "egress" }.to_string();
+        let rcv_status = if is_ingest {
+            "local_receiver"
+        } else {
+            "unsupported"
+        }
+        .to_string();
+        let mut snap = LegStatsSnapshot::default();
+        snap.remote_rcv_stats_status = rcv_status.clone();
+
+        let mut bonding = BondingGroupSnapshot::default();
+        bonding.direction = dir;
+        bonding.group_state = "inactive".to_string();
+        bonding.native_group.remote_rcv_stats_status = rcv_status;
+
         Self {
-            snap: LegStatsSnapshot::default(),
-            rate_win: RateWindow::new(),
-            member_prev: std::collections::HashMap::new(),
+            is_ingest,
+            snap,
+            bonding,
+            logical_rate_win: RateWindow::new(),
+            group_unique_rate_win: RateWindow::new(),
+            path_rate_win: RateWindow::new(),
+            single_baseline: SocketTotalBaseline::default(),
+            group_baseline: GroupTotalBaseline::default(),
+            member_tracks: HashMap::new(),
         }
     }
 
     fn on_connected(
         &mut self,
+        group_id: i32,
         peer_ip: String,
         encrypted: bool,
         is_bonding: bool,
         bonding_mode: String,
+        now_ms: i64,
     ) {
         self.snap.connected = true;
         self.snap.peer_ip = peer_ip;
         self.snap.encrypted = encrypted;
         self.snap.is_bonding = is_bonding;
-        self.snap.bonding_mode = bonding_mode;
+        self.snap.bonding_mode = bonding_mode.clone();
         self.snap.reconnects_total += 1;
-        self.rate_win.clear();
-        self.member_prev.clear();
+        self.snap.sampled_at_ms = 0;
+        self.snap.stats_valid = false;
+        self.snap.remote_rcv_drop_pkts = None;
+        self.snap.remote_rcv_loss_pkts = None;
+        self.logical_rate_win.clear();
+        self.group_unique_rate_win.clear();
+        self.path_rate_win.clear();
+        self.single_baseline = SocketTotalBaseline::default();
+        self.group_baseline = GroupTotalBaseline::default();
+        self.member_tracks.clear();
+
+        self.bonding.enabled = is_bonding;
+        self.bonding.mode = bonding_mode;
+        self.bonding.group_id = if is_bonding { group_id } else { 0 };
+        self.bonding.group_state = if is_bonding {
+            "connected".to_string()
+        } else {
+            "inactive".to_string()
+        };
+        self.bonding.sampled_at_ms = now_ms;
+        self.bonding.valid = false;
+        self.bonding.native_group.valid = false;
+        self.bonding.members.clear();
     }
 
-    fn on_disconnected(&mut self) {
+    fn on_disconnected(&mut self, now_ms: i64) {
         self.snap.connected = false;
-        self.snap.peer_ip.clear();
-        self.snap.encrypted = false;
         self.snap.is_bonding = false;
         self.snap.bonding_mode.clear();
         self.snap.mbps = 0.0;
+        self.snap.logical_mbps = 0.0;
+        self.snap.path_mbps = 0.0;
         self.snap.rtt_ms = 0.0;
         self.snap.buf_ms = 0.0;
         self.snap.tsbpd_ms = 0.0;
         self.snap.link_bw_mbps = 0.0;
-        self.snap.max_bw_mbps = 0.0;
-        self.snap.bonding_members.clear();
-        self.rate_win.clear();
-        self.member_prev.clear();
+        self.logical_rate_win.clear();
+        self.group_unique_rate_win.clear();
+        self.path_rate_win.clear();
+        self.member_tracks.clear();
+
+        if self.bonding.enabled {
+            self.bonding.group_state = "disconnected".to_string();
+        } else {
+            self.bonding.group_state = "inactive".to_string();
+        }
+        self.bonding.path_total_mbps = 0.0;
+        self.bonding.native_group.unique_mbps = 0.0;
+        self.bonding.sampled_at_ms = now_ms;
+        self.bonding.valid = false;
+        self.bonding.native_group.valid = false;
+        self.bonding.members.clear();
     }
 
-    /// Poll `srt_bistats(..., clear=true, instantaneous=true)` on the active socket (or every member
-    /// of an active `SRT_GROUP`) and fold interval deltas into monotonically increasing cumulative totals.
-    fn sample_socket(&mut self, sock: &SrtSocket, is_ingest: bool, now: Instant) {
+    fn update_logical_app_rate(&mut self, now: Instant, app_logical_bytes: u64) {
         if !self.snap.connected {
+            self.snap.logical_mbps = 0.0;
             return;
         }
+        self.snap.logical_mbps = self.logical_rate_win.record(now, app_logical_bytes);
+    }
+
+    fn sample_socket(&mut self, sock: &SrtSocket, now: Instant, now_ms: i64) {
         if sock.is_group() {
-            self.sample_group(sock, is_ingest, now);
+            self.sample_group(sock, now, now_ms);
             return;
         }
-        let Ok(st) = sock.bistats(true, true) else {
+        self.sample_single(sock, now, now_ms);
+    }
+
+    fn sample_single(&mut self, sock: &SrtSocket, now: Instant, now_ms: i64) {
+        let Ok(st) = bistats_raw(sock.raw(), true, true) else {
+            self.snap.stats_valid = false;
             return;
         };
-        self.fold_single_stats(&st, is_ingest);
+        let d = self.single_baseline.extract_deltas(&st, self.is_ingest);
+        self.snap.pkt_total += d.pkts;
+        self.snap.pkt_unique_total += d.unique_pkts;
+        self.snap.byte_total += d.bytes;
+        self.snap.byte_unique_total += d.unique_bytes;
+        self.snap.pkt_lost_total += d.lost;
+        self.snap.pkt_retrans_total += d.retrans;
+        self.snap.pkt_dropped_total += d.dropped;
+        self.snap.pkt_belated_total += d.belated;
+        self.snap.pkt_nak_total += d.nak;
+
         self.snap.rtt_ms = round1(st.msRTT.max(0.0));
         self.snap.link_bw_mbps = round2(st.mbpsBandwidth.max(0.0));
         self.snap.max_bw_mbps = round2(st.mbpsMaxBW.max(0.0));
-        if is_ingest {
-            self.snap.buf_ms = f64::from(st.msRcvBuf.max(0));
+        if self.is_ingest {
+            self.snap.buf_ms = round1(f64::from(st.msRcvBuf.max(0)));
             self.snap.tsbpd_ms = f64::from(st.msRcvTsbPdDelay.max(0));
+            self.snap.remote_rcv_stats_status = "local_receiver".to_string();
+            self.snap.remote_rcv_drop_pkts = Some(self.snap.pkt_dropped_total);
+            self.snap.remote_rcv_loss_pkts = Some(self.snap.pkt_lost_total);
         } else {
-            self.snap.buf_ms = f64::from(st.msSndBuf.max(0));
+            self.snap.buf_ms = round1(f64::from(st.msSndBuf.max(0)));
             self.snap.tsbpd_ms = f64::from(st.msSndTsbPdDelay.max(0));
+            self.snap.remote_rcv_stats_status = "unsupported".to_string();
+            self.snap.remote_rcv_drop_pkts = None;
+            self.snap.remote_rcv_loss_pkts = None;
         }
-        let avg_mbps = self.rate_win.record(now, self.snap.byte_total);
-        if avg_mbps > 0.0 {
-            self.snap.mbps = avg_mbps;
+
+        let avg_mbps = self.path_rate_win.record(now, self.snap.byte_total);
+        let rate = if avg_mbps > 0.0 {
+            avg_mbps
         } else {
-            let instant_rate = if is_ingest {
+            let instant_rate = if self.is_ingest {
                 st.mbpsRecvRate
             } else {
                 st.mbpsSendRate
             };
-            self.snap.mbps = round2(instant_rate.max(0.0));
-        }
+            round2(instant_rate.max(0.0))
+        };
+        self.snap.path_mbps = rate;
+        self.snap.mbps = if self.snap.logical_mbps > 0.0 {
+            self.snap.logical_mbps
+        } else {
+            rate
+        };
+        self.snap.sampled_at_ms = now_ms;
+        self.snap.stats_valid = true;
+
+        self.bonding.enabled = false;
+        self.bonding.group_state = "inactive".to_string();
+        self.bonding.valid = false;
+        self.bonding.members.clear();
     }
 
-    fn sample_group(&mut self, sock: &SrtSocket, is_ingest: bool, now: Instant) {
+    fn sample_group(&mut self, sock: &SrtSocket, now: Instant, now_ms: i64) {
+        // 1. Native SRT group-level deduplicated stats via srt_bistats(group_id, clear=0, instantaneous=1).
+        // Calling with clear=0 guarantees zero destructive clearing / zero conflict with member stats.
+        self.bonding.native_group.valid = false;
+        self.bonding.native_group.unique_mbps = 0.0;
+        if let Ok(gst) = bistats_raw(sock.raw(), false, true) {
+            self.bonding.native_group.valid = true;
+            self.bonding.native_group.sampled_at_ms = now_ms;
+            let init = self.group_baseline.initialized;
+            self.group_baseline.initialized = true;
+
+            let (raw_uniq_pkts, raw_uniq_bytes, raw_drop_pkts, raw_drop_bytes) = if self.is_ingest {
+                (
+                    gst.pktRecvUniqueTotal.max(0) as u64,
+                    gst.byteRecvUniqueTotal,
+                    gst.pktRcvDropTotal,
+                    gst.byteRcvDropTotal,
+                )
+            } else {
+                (
+                    gst.pktSentUniqueTotal.max(0) as u64,
+                    gst.byteSentUniqueTotal,
+                    gst.pktSndDropTotal,
+                    gst.byteSndDropTotal,
+                )
+            };
+
+            let d_uniq_pkts =
+                SocketTotalBaseline::delta_u64(raw_uniq_pkts, &mut self.group_baseline.unique_pkts, init);
+            let d_uniq_bytes = SocketTotalBaseline::delta_u64(
+                raw_uniq_bytes,
+                &mut self.group_baseline.unique_bytes,
+                init,
+            );
+            let d_drop_pkts =
+                SocketTotalBaseline::delta_counter32(raw_drop_pkts, &mut self.group_baseline.drop_pkts, init);
+            let d_drop_bytes = SocketTotalBaseline::delta_u64(
+                raw_drop_bytes,
+                &mut self.group_baseline.drop_bytes,
+                init,
+            );
+
+            self.bonding.native_group.supported = true;
+            self.bonding.native_group.unique_pkts_total += d_uniq_pkts;
+            self.bonding.native_group.unique_bytes_total += d_uniq_bytes;
+            let next_drop_pkts =
+                self.bonding.native_group.group_drop_pkts_total.unwrap_or(0) + d_drop_pkts;
+            let next_drop_bytes =
+                self.bonding.native_group.group_drop_bytes_total.unwrap_or(0) + d_drop_bytes;
+            self.bonding.native_group.group_drop_pkts_total = Some(next_drop_pkts);
+            self.bonding.native_group.group_drop_bytes_total = Some(next_drop_bytes);
+            self.bonding.native_group.unique_mbps = self
+                .group_unique_rate_win
+                .record(now, self.bonding.native_group.unique_bytes_total);
+
+            if self.is_ingest {
+                self.bonding.native_group.remote_rcv_stats_status = "local_receiver".to_string();
+                self.bonding.native_group.remote_rcv_drop_pkts = Some(next_drop_pkts);
+                self.bonding.native_group.remote_rcv_loss_pkts = None; // per-path loss is NOT group media loss
+            } else {
+                self.bonding.native_group.remote_rcv_stats_status = "unsupported".to_string();
+                self.bonding.native_group.remote_rcv_drop_pkts = None;
+                self.bonding.native_group.remote_rcv_loss_pkts = None;
+            }
+        }
+
+        self.snap.stats_valid = self.bonding.native_group.valid;
+        if self.snap.stats_valid {
+            self.snap.sampled_at_ms = now_ms;
+        }
+
+        // 2. Per-member physical path stats via srt_group_data() + srt_bistats(member_id).
         let Ok(members) = sock.group_data() else {
+            self.bonding.valid = false;
+            self.bonding.group_state = "unknown".to_string();
+            self.bonding.path_total_mbps = 0.0;
+            self.bonding.members.clear();
             return;
         };
+
+        let mut seen_ids = HashSet::with_capacity(members.len());
         let mut out_members = Vec::with_capacity(members.len());
         let mut best_rtt = f64::INFINITY;
         let mut sum_buf_ms = 0.0f64;
@@ -235,56 +634,102 @@ impl LegAccumulator {
         let mut max_tsbpd = 0.0f64;
         let mut sum_link_bw = 0.0f64;
         let mut max_bw = 0.0f64;
+        let mut sum_member_mbps = 0.0f64;
         let mut active_peer = String::new();
+        let mut running_members = 0usize;
+        let mut broken_members = 0usize;
 
         for m in &members {
+            let identity = (m.socket_id, m.token);
+            seen_ids.insert(identity);
+            let track = self.member_tracks.entry(identity).or_insert_with(|| MemberTrack {
+                joined_at_ms: now_ms,
+                baseline: SocketTotalBaseline::default(),
+                rate_win: RateWindow::new(),
+                cum_retrans: 0,
+                cum_belated: 0,
+            });
+
+            if m.member_state == SRT_GST_RUNNING {
+                running_members += 1;
+                if active_peer.is_empty() && !m.peer_ip.is_empty() {
+                    active_peer = m.peer_ip.clone();
+                }
+            } else if m.member_state == SRT_GST_BROKEN {
+                broken_members += 1;
+            }
+
             let mut m_snap = BondingMemberSnapshot {
                 socket_id: m.socket_id,
+                member_token: m.token,
                 peer_ip: m.peer_ip.clone(),
                 status: m.status_str().to_string(),
                 weight: m.weight,
-                ..Default::default()
+                joined_at_ms: track.joined_at_ms,
+                sampled_at_ms: now_ms,
+                valid: false,
+                rtt_ms: None,
+                mbps: 0.0,
+                pkt_total: 0,
+                byte_total: 0,
+                pkt_lost_total: 0,
+                pkt_retrans_total: 0,
+                pkt_dropped_total: 0,
+                pkt_belated_total: None,
             };
-            if m.member_state == SRT_GST_RUNNING && active_peer.is_empty() && !m.peer_ip.is_empty()
-            {
-                active_peer = m.peer_ip.clone();
-            }
 
             if matches!(m.sock_state, SRTS_CONNECTED | SRTS_CLOSING | SRTS_BROKEN) {
                 if let Ok(st) = bistats_raw(m.socket_id, true, true) {
-                    self.fold_single_stats(&st, is_ingest);
-                    m_snap.rtt_ms = round1(st.msRTT.max(0.0));
-                    if is_ingest {
-                        m_snap.pkt_lost_total = st.pktRcvLossTotal.max(0) as u64;
-                        m_snap.pkt_dropped_total = st.pktRcvDropTotal.max(0) as u64;
+                    let d = track.baseline.extract_deltas(&st, self.is_ingest);
+                    track.cum_retrans += d.retrans;
+                    track.cum_belated += d.belated;
+
+                    // Accumulate physical network totals across all member paths (including departed members)
+                    self.bonding.path_total_pkts += d.pkts;
+                    self.bonding.path_total_bytes += d.bytes;
+                    self.bonding.path_total_lost += d.lost;
+                    self.bonding.path_total_retrans += d.retrans;
+                    self.bonding.path_total_dropped += d.dropped;
+
+                    m_snap.valid = true;
+                    m_snap.rtt_ms = if st.msRTT >= 0.0 && st.msRTT.is_finite() {
+                        Some(round1(st.msRTT))
                     } else {
+                        None
+                    };
+                    if self.is_ingest {
+                        m_snap.pkt_total = st.pktRecvTotal.max(0) as u64;
+                        m_snap.byte_total = st.byteRecvTotal;
+                        m_snap.pkt_lost_total = st.pktRcvLossTotal.max(0) as u64;
+                        m_snap.pkt_retrans_total = track.cum_retrans;
+                        m_snap.pkt_dropped_total = st.pktRcvDropTotal.max(0) as u64;
+                        m_snap.pkt_belated_total = Some(track.cum_belated);
+                    } else {
+                        m_snap.pkt_total = st.pktSentTotal.max(0) as u64;
+                        m_snap.byte_total = st.byteSentTotal;
                         m_snap.pkt_lost_total = st.pktSndLossTotal.max(0) as u64;
+                        m_snap.pkt_retrans_total = st.pktRetransTotal.max(0) as u64;
                         m_snap.pkt_dropped_total = st.pktSndDropTotal.max(0) as u64;
+                        m_snap.pkt_belated_total = None; // unsupported on sender side
                     }
 
-                    let cur_bytes = if is_ingest {
-                        st.byteRecvTotal
+                    let win_rate = track.rate_win.record(now, m_snap.byte_total);
+                    m_snap.mbps = if win_rate > 0.0 {
+                        win_rate
                     } else {
-                        st.byteSentTotal
-                    };
-                    if let Some((prev_t, prev_b)) = self.member_prev.insert(m.socket_id, (now, cur_bytes)) {
-                        let dt = now.duration_since(prev_t).as_secs_f64();
-                        if dt > 0.05 && cur_bytes >= prev_b {
-                            m_snap.mbps = round2(((cur_bytes - prev_b) as f64 * 8.0) / (dt * 1_000_000.0));
-                        }
-                    } else {
-                        m_snap.mbps = round2(if is_ingest {
+                        round2(if self.is_ingest {
                             st.mbpsRecvRate.max(0.0)
                         } else {
                             st.mbpsSendRate.max(0.0)
-                        });
-                    }
+                        })
+                    };
+                    sum_member_mbps += m_snap.mbps;
 
                     if m.member_state == SRT_GST_RUNNING {
                         if st.msRTT > 0.0 && st.msRTT < best_rtt {
                             best_rtt = st.msRTT;
                         }
-                        if is_ingest {
+                        if self.is_ingest {
                             sum_buf_ms += f64::from(st.msRcvBuf.max(0));
                             max_tsbpd = max_tsbpd.max(f64::from(st.msRcvTsbPdDelay.max(0)));
                         } else {
@@ -299,6 +744,16 @@ impl LegAccumulator {
             }
             out_members.push(m_snap);
         }
+
+        // Prune departed member sockets cleanly (their cumulative totals remain preserved in path_total_*).
+        self.member_tracks.retain(|id, _| seen_ids.contains(id));
+
+        let path_win_mbps = self.path_rate_win.record(now, self.bonding.path_total_bytes);
+        let eff_path_mbps = if path_win_mbps > 0.0 {
+            path_win_mbps
+        } else {
+            round2(sum_member_mbps)
+        };
 
         if !active_peer.is_empty() {
             self.snap.peer_ip = active_peer;
@@ -320,103 +775,115 @@ impl LegAccumulator {
         self.snap.tsbpd_ms = max_tsbpd;
         self.snap.link_bw_mbps = round2(sum_link_bw);
         self.snap.max_bw_mbps = round2(max_bw);
-        self.snap.bonding_members = out_members;
-        self.snap.mbps = self.rate_win.record(now, self.snap.byte_total);
-    }
+        self.snap.path_mbps = eff_path_mbps;
 
-    fn fold_single_stats(&mut self, st: &SRT_TRACEBSTATS, is_ingest: bool) {
-        if is_ingest {
-            self.snap.pkt_total += st.pktRecv.max(0) as u64;
-            self.snap.pkt_unique_total += st.pktRecvUnique.max(0) as u64;
-            self.snap.byte_total += st.byteRecv;
-            self.snap.byte_unique_total += st.byteRecvUnique;
-            self.snap.pkt_lost_total += st.pktRcvLoss.max(0) as u64;
-            self.snap.pkt_retrans_total += st.pktRcvRetrans.max(0) as u64;
-            self.snap.pkt_dropped_total += st.pktRcvDrop.max(0) as u64;
-            self.snap.pkt_belated_total += st.pktRcvBelated.max(0) as u64;
-            self.snap.pkt_nak_total += st.pktSentNAK.max(0) as u64;
+        // Logical media bitrate: strictly deduplicated (NEVER the sum of duplicate Broadcast paths!).
+        self.snap.mbps = if self.snap.logical_mbps > 0.0 {
+            self.snap.logical_mbps
+        } else if self.bonding.native_group.unique_mbps > 0.0 {
+            self.bonding.native_group.unique_mbps
         } else {
-            self.snap.pkt_total += st.pktSent.max(0) as u64;
-            self.snap.pkt_unique_total += st.pktSentUnique.max(0) as u64;
-            self.snap.byte_total += st.byteSent;
-            self.snap.byte_unique_total += st.byteSentUnique;
-            self.snap.pkt_lost_total += st.pktSndLoss.max(0) as u64;
-            self.snap.pkt_retrans_total += st.pktRetrans.max(0) as u64;
-            self.snap.pkt_dropped_total += st.pktSndDrop.max(0) as u64;
-            self.snap.pkt_nak_total += st.pktRecvNAK.max(0) as u64;
+            // Only fallback if rate windows have not yet warmed (< 2 ticks): pick max single-member rate, never sum.
+            out_members
+                .iter()
+                .map(|m| m.mbps)
+                .fold(0.0f64, f64::max)
+        };
+
+        // Do NOT copy physical member sum of lost/retrans into group media loss/drop; keep top-level
+        // pkt_lost_total / pkt_retrans_total at 0 unless single-link, while exposing member totals under bonding.
+        if self.is_ingest {
+            self.snap.remote_rcv_stats_status = "local_receiver".to_string();
+            self.snap.remote_rcv_drop_pkts = if self.bonding.native_group.valid {
+                self.bonding.native_group.group_drop_pkts_total
+            } else {
+                None
+            };
+            self.snap.remote_rcv_loss_pkts = None;
+        } else {
+            self.snap.remote_rcv_stats_status = "unsupported".to_string();
+            self.snap.remote_rcv_drop_pkts = None;
+            self.snap.remote_rcv_loss_pkts = None;
         }
+
+        self.bonding.enabled = true;
+        self.bonding.mode = self.snap.bonding_mode.clone();
+        self.bonding.group_id = sock.raw();
+        self.bonding.group_state = if running_members == 0 {
+            "disconnected".to_string()
+        } else if broken_members > 0 {
+            "degraded".to_string()
+        } else {
+            "connected".to_string()
+        };
+        self.bonding.sampled_at_ms = now_ms;
+        self.bonding.valid = true;
+        self.bonding.path_total_mbps = eff_path_mbps;
+        self.bonding.members = out_members;
+    }
+    // The compatibility totals combine only counter sources with the same units.
+    fn snapshot(&self) -> LegStatsSnapshot {
+        let mut snap = self.snap.clone();
+        snap.single_pkt_total = snap.pkt_total;
+        snap.single_byte_total = snap.byte_total;
+        snap.pkt_unique_total += self.bonding.native_group.unique_pkts_total;
+        snap.byte_unique_total += self.bonding.native_group.unique_bytes_total;
+        snap.pkt_total = snap.pkt_unique_total;
+        snap.byte_total = snap.byte_unique_total;
+        snap.pkt_dropped_total += self.bonding.native_group.group_drop_pkts_total.unwrap_or(0);
+        snap
     }
 }
 
 /// Shared telemetry store updated by the ingest/egress workers and 500ms stats sampler.
+/// HTTP `GET /v1/stats` is strictly read-only and never invokes `srt_bistats` or clears counters.
 pub struct EngineTelemetry {
     channel_id: String,
     srt_version: String,
+    instance_id: String,
     started_at: Instant,
     sample_seq: AtomicU64,
-
-    // Lock-free hot-path counters updated on every forwarded packet
-    ingest_app_pkts: AtomicU64,
-    ingest_app_bytes: AtomicU64,
+    sampled_at_ms: AtomicI64,
     last_ingest_unix: AtomicU64,
-    app_sent_ok_pkts: AtomicU64,
-    app_sent_ok_bytes: AtomicU64,
-    app_send_err_pkts: AtomicU64,
 
-    // Coarse-grained state protected by a short-lived Mutex
+    // Coarse-grained protocol stats state protected by a short-lived Mutex (also serializes srt_bistats).
     inner: Mutex<TelemetryState>,
 }
 
 struct TelemetryState {
     ingest: LegAccumulator,
     egress: LegAccumulator,
-    last_send_error: String,
     src_buf: SocketBufInspect,
     dst_buf: SocketBufInspect,
 }
 
 impl EngineTelemetry {
     pub fn new(channel_id: String, srt_version: String) -> Self {
+        let now_ms = unix_now_ms();
         Self {
             channel_id,
             srt_version,
+            instance_id: generate_instance_id(),
             started_at: Instant::now(),
-            sample_seq: AtomicU64::new(0),
-            ingest_app_pkts: AtomicU64::new(0),
-            ingest_app_bytes: AtomicU64::new(0),
+            sample_seq: AtomicU64::new(1),
+            sampled_at_ms: AtomicI64::new(now_ms),
             last_ingest_unix: AtomicU64::new(0),
-            app_sent_ok_pkts: AtomicU64::new(0),
-            app_sent_ok_bytes: AtomicU64::new(0),
-            app_send_err_pkts: AtomicU64::new(0),
             inner: Mutex::new(TelemetryState {
-                ingest: LegAccumulator::new(),
-                egress: LegAccumulator::new(),
-                last_send_error: String::new(),
+                ingest: LegAccumulator::new(true),
+                egress: LegAccumulator::new(false),
                 src_buf: SocketBufInspect::default(),
                 dst_buf: SocketBufInspect::default(),
             }),
         }
     }
 
+    pub fn instance_id(&self) -> &str {
+        &self.instance_id
+    }
+
     #[inline]
-    pub fn record_ingest_packet(&self, bytes: usize, now_unix: u64) {
-        self.ingest_app_pkts.fetch_add(1, Ordering::Relaxed);
-        self.ingest_app_bytes
-            .fetch_add(bytes as u64, Ordering::Relaxed);
+    pub fn mark_ingest_activity(&self, now_unix: u64) {
         self.last_ingest_unix.store(now_unix, Ordering::Relaxed);
-    }
-
-    #[inline]
-    pub fn record_egress_send_ok(&self, bytes: usize) {
-        self.app_sent_ok_pkts.fetch_add(1, Ordering::Relaxed);
-        self.app_sent_ok_bytes
-            .fetch_add(bytes as u64, Ordering::Relaxed);
-    }
-
-    pub fn record_egress_send_err(&self, err_msg: String) {
-        self.app_send_err_pkts.fetch_add(1, Ordering::Relaxed);
-        let mut guard = self.inner.lock().unwrap();
-        guard.last_send_error = err_msg;
     }
 
     pub fn set_src_buf(&self, buf: SocketBufInspect) {
@@ -431,63 +898,87 @@ impl EngineTelemetry {
 
     pub fn on_ingest_connected(
         &self,
+        group_id: i32,
         peer_ip: String,
         encrypted: bool,
         is_bonding: bool,
         bonding_mode: String,
         buf: SocketBufInspect,
     ) {
+        let now_ms = unix_now_ms();
         let mut guard = self.inner.lock().unwrap();
         guard
             .ingest
-            .on_connected(peer_ip, encrypted, is_bonding, bonding_mode);
+            .on_connected(group_id, peer_ip, encrypted, is_bonding, bonding_mode, now_ms);
         if buf.udp_rcv_eff > 0 {
             guard.src_buf = buf;
         }
     }
 
-    pub fn on_ingest_disconnected(&self, final_sock: Option<&SrtSocket>) {
+    pub fn on_ingest_disconnected(&self, final_sock: Option<&SrtSocket>, app_rx_bytes: u64) {
+        let now = Instant::now();
+        let now_ms = unix_now_ms();
         let mut guard = self.inner.lock().unwrap();
+        guard.ingest.update_logical_app_rate(now, app_rx_bytes);
         if let Some(sock) = final_sock {
-            guard.ingest.sample_socket(sock, true, Instant::now());
+            guard.ingest.sample_socket(sock, now, now_ms);
         }
-        guard.ingest.on_disconnected();
+        guard.ingest.on_disconnected(now_ms);
     }
 
     pub fn on_egress_connected(
         &self,
+        group_id: i32,
         peer_ip: String,
         encrypted: bool,
         is_bonding: bool,
         bonding_mode: String,
         buf: SocketBufInspect,
     ) {
+        let now_ms = unix_now_ms();
         let mut guard = self.inner.lock().unwrap();
         guard
             .egress
-            .on_connected(peer_ip, encrypted, is_bonding, bonding_mode);
-        guard.last_send_error.clear();
+            .on_connected(group_id, peer_ip, encrypted, is_bonding, bonding_mode, now_ms);
         if buf.udp_snd_eff > 0 {
             guard.dst_buf = buf;
         }
     }
 
-    pub fn on_egress_disconnected(&self, final_sock: Option<&SrtSocket>) {
+    pub fn on_egress_disconnected(&self, final_sock: Option<&SrtSocket>, app_tx_bytes: u64) {
+        let now = Instant::now();
+        let now_ms = unix_now_ms();
         let mut guard = self.inner.lock().unwrap();
+        guard.egress.update_logical_app_rate(now, app_tx_bytes);
         if let Some(sock) = final_sock {
-            guard.egress.sample_socket(sock, false, Instant::now());
+            guard.egress.sample_socket(sock, now, now_ms);
         }
-        guard.egress.on_disconnected();
+        guard.egress.on_disconnected(now_ms);
     }
 
-    pub fn poll_ingest(&self, sock: &SrtSocket) {
-        let mut guard = self.inner.lock().unwrap();
-        guard.ingest.sample_socket(sock, true, Instant::now());
-    }
-
-    pub fn poll_egress(&self, sock: &SrtSocket) {
-        let mut guard = self.inner.lock().unwrap();
-        guard.egress.sample_socket(sock, false, Instant::now());
+    /// Invoked ONLY by the single periodic `stats_loop` worker thread.
+    pub fn sample_tick(
+        &self,
+        ingest_sock: Option<&SrtSocket>,
+        egress_sock: Option<&SrtSocket>,
+        app_rx_bytes: u64,
+        app_tx_bytes: u64,
+    ) {
+        let now = Instant::now();
+        let now_ms = unix_now_ms();
+        {
+            let mut guard = self.inner.lock().unwrap();
+            guard.ingest.update_logical_app_rate(now, app_rx_bytes);
+            if let Some(sock) = ingest_sock {
+                guard.ingest.sample_socket(sock, now, now_ms);
+            }
+            guard.egress.update_logical_app_rate(now, app_tx_bytes);
+            if let Some(sock) = egress_sock {
+                guard.egress.sample_socket(sock, now, now_ms);
+            }
+            self.sampled_at_ms.store(now_ms, Ordering::Relaxed);
+            self.sample_seq.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     pub fn is_flowing(&self) -> bool {
@@ -498,50 +989,59 @@ impl EngineTelemetry {
         unix_now_sec().saturating_sub(last) <= 3
     }
 
-    pub fn health_snapshot(&self, video_fps: f64, viewers: usize) -> HealthSnapshot {
+    pub fn health_snapshot(
+        &self,
+        video_fps: f64,
+        viewers: usize,
+        rx_ok_pkts: u64,
+        rx_ok_bytes: u64,
+    ) -> HealthSnapshot {
         HealthSnapshot {
             ok: true,
             flowing: self.is_flowing(),
-            packets: self.ingest_app_pkts.load(Ordering::Relaxed),
-            bytes: self.ingest_app_bytes.load(Ordering::Relaxed),
+            packets: rx_ok_pkts,
+            bytes: rx_ok_bytes,
             viewers,
             video_fps,
+            instance_id: self.instance_id.clone(),
             engine_version: ENGINE_VERSION.to_string(),
         }
     }
 
+    /// Strictly read-only snapshot builder for `GET /v1/stats`.
+    /// Does NOT call `srt_bistats`, does NOT clear any counters, and does NOT mutate `sample_seq`.
     pub fn stats_snapshot(
         &self,
         video_fps: f64,
         viewers: usize,
-        queue_depth: usize,
-        queue_cap: usize,
-        queue_drop_pkts: u64,
+        app: AppAccountingSnapshot,
+        ingest_ts: TsCcSnapshot,
+        egress_ts: TsCcSnapshot,
+        latency: EngineLatencySnapshot,
     ) -> StatsSnapshot {
-        let seq = self.sample_seq.fetch_add(1, Ordering::Relaxed) + 1;
         let guard = self.inner.lock().unwrap();
         let src_capped = guard.src_buf.rcv_capped;
         let dst_capped = guard.dst_buf.snd_capped;
         StatsSnapshot {
             engine_version: ENGINE_VERSION.to_string(),
             srt_version: self.srt_version.clone(),
+            instance_id: self.instance_id.clone(),
             channel_id: self.channel_id.clone(),
             ts_unix: unix_now_sec() as i64,
+            sampled_at_ms: self.sampled_at_ms.load(Ordering::Relaxed),
+            protocol_counters_version: 1,
             uptime_sec: self.started_at.elapsed().as_secs() as i64,
-            sample_seq: seq,
+            sample_seq: self.sample_seq.load(Ordering::Relaxed),
             video_fps,
             preview_viewers: viewers,
-            ingest: guard.ingest.snap.clone(),
-            egress: guard.egress.snap.clone(),
-            app: AppEgressSnapshot {
-                sent_ok_pkts: self.app_sent_ok_pkts.load(Ordering::Relaxed),
-                sent_ok_bytes: self.app_sent_ok_bytes.load(Ordering::Relaxed),
-                send_err_pkts: self.app_send_err_pkts.load(Ordering::Relaxed),
-                queue_drop_pkts,
-                queue_depth,
-                queue_cap,
-                last_error: guard.last_send_error.clone(),
-            },
+            ingest: guard.ingest.snapshot(),
+            egress: guard.egress.snapshot(),
+            ingest_bonding: guard.ingest.bonding.clone(),
+            egress_bonding: guard.egress.bonding.clone(),
+            app,
+            ingest_ts,
+            egress_ts,
+            latency,
             socket_buf: SocketBufSnapshot {
                 src_req_bytes: guard.src_buf.udp_rcv_req,
                 src_eff_bytes: guard.src_buf.udp_rcv_eff,
@@ -553,10 +1053,36 @@ impl EngineTelemetry {
     }
 }
 
+fn generate_instance_id() -> String {
+    let mut buf = [0u8; 16];
+    let ok = std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut buf))
+        .is_ok();
+    if !ok {
+        let t = unix_now_ms() as u64;
+        let m = monotonic_now_ns() as u64;
+        let pid = std::process::id() as u64;
+        buf[..8].copy_from_slice(&(t ^ (pid << 32)).to_le_bytes());
+        buf[8..].copy_from_slice(&(m ^ 0x9e37_79b9_7f4a_7c15).to_le_bytes());
+    }
+    let mut out = String::with_capacity(32);
+    for b in buf {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
 pub fn unix_now_sec() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+pub fn unix_now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
 }
 
@@ -579,4 +1105,43 @@ fn round1(v: f64) -> f64 {
 
 fn round2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
+}
+
+#[cfg(test)]
+mod counter_tests {
+    use super::{LegAccumulator, SocketTotalBaseline};
+
+    #[test]
+    fn single_and_group_contribute_unique_counts_without_overwriting() {
+        let mut leg = LegAccumulator::new(true);
+        leg.snap.pkt_total = 100;
+        leg.snap.pkt_unique_total = 80;
+        leg.snap.pkt_lost_total = 9;
+        assert_eq!(leg.snapshot().pkt_total, 80);
+
+        leg.bonding.native_group.unique_pkts_total = 20;
+        leg.bonding.native_group.group_drop_pkts_total = Some(3);
+        leg.bonding.path_total_pkts = 40;
+        let group = leg.snapshot();
+        assert_eq!(group.pkt_total, 100);
+        assert_eq!(group.pkt_dropped_total, 3);
+        assert_eq!(group.single_pkt_total, 100);
+        assert_eq!(group.pkt_lost_total, 9);
+
+        leg.snap.pkt_total += 5;
+        leg.snap.pkt_unique_total += 5;
+        assert_eq!(leg.snapshot().pkt_total, 105);
+        leg.bonding.native_group.unique_pkts_total += 10;
+        assert_eq!(leg.snapshot().pkt_total, 115);
+    }
+
+    #[test]
+    fn signed_native_counter_tracks_signed_boundary_wrap_and_reset() {
+        let mut prior = i32::MAX as u64;
+        assert_eq!(SocketTotalBaseline::delta_counter32(i32::MIN, &mut prior, true), 1);
+        prior = u32::MAX as u64 - 1;
+        assert_eq!(SocketTotalBaseline::delta_counter32(3, &mut prior, true), 5);
+        prior = 150;
+        assert_eq!(SocketTotalBaseline::delta_counter32(4, &mut prior, true), 4);
+    }
 }

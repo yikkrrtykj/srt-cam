@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 
 	"github.com/yikkrrtykj/srt-cam/internal/model"
 )
@@ -350,7 +351,12 @@ func validateEventSheetStructure(sheet EventSheet) error {
 				return fmt.Errorf("signal_group %q leg[%d]: node_id and channel_id are required", g.ID, lidx)
 			}
 			if leg.Mode != model.ModeSRTRelay {
-				return fmt.Errorf("signal_group %q leg[%d]: unsupported mode %q (only srt-relay is supported in V4)", g.ID, lidx, leg.Mode)
+				return fmt.Errorf(
+					"signal_group %q leg[%d] (%s): retired/unsupported mode %q — V4 does NOT silently convert Mode B (udp-passthrough) configs; "+
+						"independent native SRT relays are not equivalent to legacy L4 passthrough without Makito hardware validation. "+
+						"Back up your file first (`srt-camd check-config --events <path> --backup`), then explicitly migrate to srt-relay or roll back to git tag `v2-final`",
+					g.ID, lidx, leg.ChannelID, leg.Mode,
+				)
 			}
 			roleCounts[leg.Role]++
 		}
@@ -359,6 +365,29 @@ func validateEventSheetStructure(sheet EventSheet) error {
 		}
 	}
 	return nil
+}
+
+// BackupConfigFile writes a unique, private backup copy before manual migration.
+func BackupConfigFile(srcPath string) (string, error) {
+	raw, err := os.ReadFile(srcPath)
+	if err != nil {
+		return "", err
+	}
+	pattern := filepath.Base(srcPath) + ".bak." + time.Now().UTC().Format("20060102T150405Z") + "-*"
+	backup, err := os.CreateTemp(filepath.Dir(srcPath), pattern)
+	if err != nil {
+		return "", err
+	}
+	_, writeErr := backup.Write(raw)
+	closeErr := backup.Close()
+	if writeErr != nil || closeErr != nil {
+		_ = os.Remove(backup.Name())
+		if writeErr != nil {
+			return "", writeErr
+		}
+		return "", closeErr
+	}
+	return backup.Name(), nil
 }
 
 // ValidateEditLock enforces Haivision-style stream lock rules: while a signal's stream switch

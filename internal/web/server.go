@@ -321,8 +321,8 @@ func BuildSignalGroupViews(sheet config.EventSheet, allNodes map[string]model.No
 				ProcessState: "node_unreachable",
 				PathMedium:   "-",
 				FaultCode:    model.FaultNodeUnreachable,
-				FaultLayer:   "cloud",
-				FaultSummary: fmt.Sprintf("云端节点 %s 失联或未配置", leg.NodeID),
+				FaultLayer:   "none",
+				FaultSummary: fmt.Sprintf("节点 %s 管理遥测不可达 · 媒体状态待确认", leg.NodeID),
 			}
 			if ok {
 				if node.DisplayName != "" {
@@ -334,12 +334,15 @@ func BuildSignalGroupViews(sheet config.EventSheet, allNodes map[string]model.No
 					if cs, found := node.Channels[leg.ChannelID]; found {
 						sample = cs
 					} else {
-						sample.ProcessState = "not_found"
-						sample.FaultCode = model.FaultCloudProcessDown
-						sample.FaultSummary = fmt.Sprintf("节点 %s 上未找到通道 %s", leg.NodeID, leg.ChannelID)
+						sample.ProcessState = "unknown"
+						sample.FaultCode = model.FaultNoNativeStats
+						sample.FaultSummary = fmt.Sprintf("节点 %s 暂无通道 %s 遥测 · 媒体状态待确认", leg.NodeID, leg.ChannelID)
+						if node.Error != "" {
+							sample.FaultSummary += " · " + node.Error
+						}
 					}
 				} else if node.Error != "" {
-					sample.FaultSummary = fmt.Sprintf("云端节点 %s 失联（%s）", leg.NodeID, node.Error)
+					sample.FaultSummary = fmt.Sprintf("节点 %s 管理遥测不可达（%s）· 媒体状态待确认", leg.NodeID, node.Error)
 				}
 			}
 			if !enabled {
@@ -377,18 +380,20 @@ func BuildSignalGroupViews(sheet config.EventSheet, allNodes map[string]model.No
 
 		sev, summary, protector := diagnosis.EvaluateSignalGroup(grp, legs)
 		out = append(out, model.SignalGroupLiveView{
-			ID:             grp.ID,
-			Name:           grp.Name,
-			Direction:      grp.Direction,
-			DirectionLabel: sheet.DirectionLabel(grp.Direction),
-			RedundancyType: grp.RedundancyType,
-			Enabled:        enabled,
-			ExpectedActive: grp.ExpectedActive,
-			Notes:          grp.Notes,
-			Severity:       sev,
-			Summary:        summary,
-			ProtectedBy:    protector,
-			Legs:           legs,
+			ID:                grp.ID,
+			Name:              grp.Name,
+			Direction:         grp.Direction,
+			DirectionLabel:    sheet.DirectionLabel(grp.Direction),
+			RedundancyType:    grp.RedundancyType,
+			Enabled:           enabled,
+			ExpectedActive:    grp.ExpectedActive,
+			Notes:             grp.Notes,
+			Severity:          sev,
+			Summary:           summary,
+			ProtectedBy:       protector,
+			ProductionSwitch:  "unknown",
+			MediaContinuity:   "unknown",
+			Legs:              legs,
 		})
 	}
 	return out
@@ -995,7 +1000,7 @@ func (s *Server) handlePutAlertConfig(w http.ResponseWriter, r *http.Request, us
 	}
 	if body.Feishu.WatchdogSec > 0 {
 		if body.Feishu.WatchdogSec < 5 || body.Feishu.WatchdogSec > 600 {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "备节点接管超时需在 5 ~ 600 秒之间"})
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "备用告警节点启用延时需在 5 ~ 600 秒之间"})
 			return
 		}
 		nextFeishu.WatchdogSec = body.Feishu.WatchdogSec

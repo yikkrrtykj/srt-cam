@@ -1,22 +1,166 @@
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-/// Bounded single-producer single-consumer ring queue decoupling SRT ingest from SRT egress.
-/// On overflow (disconnected or congested egress), the oldest packet is dropped so ingest
-/// NEVER stalls and `dropped_total` records every single application-layer queue drop.
+use serde::{Deserialize, Serialize};
+
+/// Consistent point-in-time snapshot of application-layer media message accounting.
+///
+/// Unit: application-layer SRT media messages (distinct from SRT protocol packets and 188-byte TS packets).
+/// Semantics: `tx_ok_pkts/bytes` means accepted by local `libsrt` (`srt_sendmsg2`), NOT remote decoder receipt.
+///
+/// Strict conservation invariant guaranteed under a single mutex for every snapshot:
+///   `rx_ok_pkts  == tx_ok_pkts  + tx_failed_pkts  + queue_drop_pkts  + reconnect_flush_pkts  + shutdown_drop_pkts  + queue_pending_pkts  + inflight_pkts`
+///   `rx_ok_bytes == tx_ok_bytes + tx_failed_bytes + queue_drop_bytes + reconnect_flush_bytes + shutdown_drop_bytes + queue_pending_bytes + inflight_bytes`
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AppAccountingSnapshot {
+    pub rx_ok_pkts: u64,
+    pub rx_ok_bytes: u64,
+    pub tx_ok_pkts: u64,
+    pub tx_ok_bytes: u64,
+    pub tx_failed_pkts: u64,
+    pub tx_failed_bytes: u64,
+    pub queue_drop_pkts: u64,
+    pub queue_drop_bytes: u64,
+    pub reconnect_flush_pkts: u64,
+    pub reconnect_flush_bytes: u64,
+    pub shutdown_drop_pkts: u64,
+    pub shutdown_drop_bytes: u64,
+    pub queue_pending_pkts: u64,
+    pub queue_pending_bytes: u64,
+    pub inflight_pkts: u64,
+    pub inflight_bytes: u64,
+    pub rx_errors_total: u64,
+    pub connect_errors_total: u64,
+    pub queue_depth: usize,
+    pub queue_cap: usize,
+    pub queue_peak: usize,
+    pub conservation_ok: bool,
+    pub pkt_imbalance: i64,
+    pub byte_imbalance: i64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub last_error: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub last_rx_error: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub last_connect_error: String,
+}
+
+struct QueuedItem {
+    payload: Arc<[u8]>,
+    rx_ns: i64,
+    enqueued_ns: i64,
+}
+
+struct QueueState {
+    buf: VecDeque<QueuedItem>,
+    closed: bool,
+
+    rx_ok_pkts: u64,
+    rx_ok_bytes: u64,
+    tx_ok_pkts: u64,
+    tx_ok_bytes: u64,
+    tx_failed_pkts: u64,
+    tx_failed_bytes: u64,
+    queue_drop_pkts: u64,
+    queue_drop_bytes: u64,
+    reconnect_flush_pkts: u64,
+    reconnect_flush_bytes: u64,
+    shutdown_drop_pkts: u64,
+    shutdown_drop_bytes: u64,
+    queue_pending_pkts: u64,
+    queue_pending_bytes: u64,
+    inflight_pkts: u64,
+    inflight_bytes: u64,
+    queue_peak: usize,
+
+    rx_errors_total: u64,
+    connect_errors_total: u64,
+    last_send_error: String,
+    last_rx_error: String,
+    last_connect_error: String,
+}
+
+/// Bounded single-producer single-consumer ring queue with single-mutex strict conservation accounting.
+///
+/// Decouples SRT ingest from SRT egress so slow/disconnected egress NEVER stalls ingest,
+/// while atomically accounting for every received message across queue, inflight, send, flush, and drop states.
 pub struct RingQueue {
     cap: usize,
     inner: Mutex<QueueState>,
     not_empty: Condvar,
-    depth: AtomicUsize,
-    dropped_total: AtomicU64,
 }
 
-struct QueueState {
-    buf: VecDeque<Arc<[u8]>>,
-    closed: bool,
+/// RAII handle for a message currently popped from the ring queue and in-flight inside egress send.
+/// Dropping without explicitly settling accounts it to `shutdown_drop` so conservation never breaks.
+pub struct InflightPacket {
+    queue: Arc<RingQueue>,
+    payload: Arc<[u8]>,
+    rx_ns: i64,
+    enqueued_ns: i64,
+    settled: bool,
+}
+
+impl InflightPacket {
+    #[inline]
+    pub fn payload(&self) -> &[u8] {
+        &self.payload
+    }
+
+    #[inline]
+    pub fn rx_ns(&self) -> i64 {
+        self.rx_ns
+    }
+
+    #[inline]
+    pub fn enqueued_ns(&self) -> i64 {
+        self.enqueued_ns
+    }
+
+    pub fn complete_tx_ok(mut self) {
+        self.settled = true;
+        let len = self.payload.len() as u64;
+        let mut g = self.queue.inner.lock().unwrap();
+        g.inflight_pkts -= 1;
+        g.inflight_bytes -= len;
+        g.tx_ok_pkts += 1;
+        g.tx_ok_bytes += len;
+    }
+
+    pub fn complete_tx_failed(mut self, err_msg: String) {
+        self.settled = true;
+        let len = self.payload.len() as u64;
+        let mut g = self.queue.inner.lock().unwrap();
+        g.inflight_pkts -= 1;
+        g.inflight_bytes -= len;
+        g.tx_failed_pkts += 1;
+        g.tx_failed_bytes += len;
+        g.last_send_error = err_msg;
+    }
+
+    pub fn complete_shutdown_drop(mut self) {
+        self.settled = true;
+        let len = self.payload.len() as u64;
+        let mut g = self.queue.inner.lock().unwrap();
+        g.inflight_pkts -= 1;
+        g.inflight_bytes -= len;
+        g.shutdown_drop_pkts += 1;
+        g.shutdown_drop_bytes += len;
+    }
+}
+
+impl Drop for InflightPacket {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.settled = true;
+            let len = self.payload.len() as u64;
+            let mut g = self.queue.inner.lock().unwrap();
+            g.inflight_pkts -= 1;
+            g.inflight_bytes -= len;
+            g.shutdown_drop_pkts += 1;
+            g.shutdown_drop_bytes += len;
+        }
+    }
 }
 
 impl RingQueue {
@@ -27,90 +171,328 @@ impl RingQueue {
             inner: Mutex::new(QueueState {
                 buf: VecDeque::with_capacity(cap),
                 closed: false,
+                rx_ok_pkts: 0,
+                rx_ok_bytes: 0,
+                tx_ok_pkts: 0,
+                tx_ok_bytes: 0,
+                tx_failed_pkts: 0,
+                tx_failed_bytes: 0,
+                queue_drop_pkts: 0,
+                queue_drop_bytes: 0,
+                reconnect_flush_pkts: 0,
+                reconnect_flush_bytes: 0,
+                shutdown_drop_pkts: 0,
+                shutdown_drop_bytes: 0,
+                queue_pending_pkts: 0,
+                queue_pending_bytes: 0,
+                inflight_pkts: 0,
+                inflight_bytes: 0,
+                queue_peak: 0,
+                rx_errors_total: 0,
+                connect_errors_total: 0,
+                last_send_error: String::new(),
+                last_rx_error: String::new(),
+                last_connect_error: String::new(),
             }),
             not_empty: Condvar::new(),
-            depth: AtomicUsize::new(0),
-            dropped_total: AtomicU64::new(0),
         }
     }
 
-    /// Push a packet without blocking. Returns true if an older packet was evicted.
-    pub fn push(&self, pkt: Arc<[u8]>) -> bool {
-        let mut guard = self.inner.lock().unwrap();
-        if guard.closed {
+    /// Record a successfully received media message and enqueue it without blocking.
+    /// Returns true if an older queued packet was evicted due to capacity overflow.
+    pub fn enqueue_rx(&self, payload: Arc<[u8]>, rx_ns: i64, enqueued_ns: i64) -> bool {
+        let len = payload.len() as u64;
+        let mut g = self.inner.lock().unwrap();
+        g.rx_ok_pkts += 1;
+        g.rx_ok_bytes += len;
+        if g.closed {
+            g.shutdown_drop_pkts += 1;
+            g.shutdown_drop_bytes += len;
             return false;
         }
         let mut evicted = false;
-        if guard.buf.len() >= self.cap {
-            guard.buf.pop_front();
-            self.dropped_total.fetch_add(1, Ordering::Relaxed);
-            evicted = true;
+        if g.buf.len() >= self.cap {
+            if let Some(old) = g.buf.pop_front() {
+                let old_len = old.payload.len() as u64;
+                g.queue_pending_pkts -= 1;
+                g.queue_pending_bytes -= old_len;
+                g.queue_drop_pkts += 1;
+                g.queue_drop_bytes += old_len;
+                evicted = true;
+            }
         }
-        guard.buf.push_back(pkt);
-        self.depth.store(guard.buf.len(), Ordering::Relaxed);
+        g.buf.push_back(QueuedItem {
+            payload,
+            rx_ns,
+            enqueued_ns,
+        });
+        g.queue_pending_pkts += 1;
+        g.queue_pending_bytes += len;
+        if g.buf.len() > g.queue_peak {
+            g.queue_peak = g.buf.len();
+        }
         self.not_empty.notify_one();
         evicted
     }
 
-    /// Pop the oldest queued packet, waiting up to `timeout`.
-    pub fn pop_timeout(&self, timeout: Duration) -> Option<Arc<[u8]>> {
-        let mut guard = self.inner.lock().unwrap();
-        if guard.buf.is_empty() && !guard.closed {
-            let (g, _) = self.not_empty.wait_timeout(guard, timeout).unwrap();
-            guard = g;
+    /// Pop the oldest queued packet into inflight state, waiting up to `timeout`.
+    pub fn pop_for_send(self: &Arc<Self>, timeout: Duration) -> Option<InflightPacket> {
+        let mut g = self.inner.lock().unwrap();
+        if g.buf.is_empty() && !g.closed {
+            let (guard, _) = self.not_empty.wait_timeout(g, timeout).unwrap();
+            g = guard;
         }
-        let item = guard.buf.pop_front();
-        self.depth.store(guard.buf.len(), Ordering::Relaxed);
-        item
+        let item = g.buf.pop_front()?;
+        let len = item.payload.len() as u64;
+        g.queue_pending_pkts -= 1;
+        g.queue_pending_bytes -= len;
+        g.inflight_pkts += 1;
+        g.inflight_bytes += len;
+        Some(InflightPacket {
+            queue: Arc::clone(self),
+            payload: item.payload,
+            rx_ns: item.rx_ns,
+            enqueued_ns: item.enqueued_ns,
+            settled: false,
+        })
     }
 
-    /// Flush stale buffered packets right before a freshly connected egress session starts
-    /// so the decoder resumes immediately at the live edge instead of replaying old frames.
-    pub fn flush(&self) -> usize {
-        let mut guard = self.inner.lock().unwrap();
-        let n = guard.buf.len();
-        guard.buf.clear();
-        self.depth.store(0, Ordering::Relaxed);
-        n
+    /// Flush stale buffered packets when a fresh egress session connects so the decoder starts
+    /// cleanly at the live edge, recording exact flushed packet and byte counts separately from queue overflow.
+    pub fn flush_for_reconnect(&self) -> (u64, u64) {
+        let mut g = self.inner.lock().unwrap();
+        let pkts = g.queue_pending_pkts;
+        let bytes = g.queue_pending_bytes;
+        if pkts > 0 {
+            g.buf.clear();
+            g.queue_pending_pkts = 0;
+            g.queue_pending_bytes = 0;
+            g.reconnect_flush_pkts += pkts;
+            g.reconnect_flush_bytes += bytes;
+        }
+        (pkts, bytes)
     }
 
+    /// Close queue on engine shutdown, moving remaining buffered packets into `shutdown_drop`.
     pub fn close(&self) {
-        let mut guard = self.inner.lock().unwrap();
-        guard.closed = true;
+        let mut g = self.inner.lock().unwrap();
+        g.closed = true;
+        if g.queue_pending_pkts > 0 {
+            g.buf.clear();
+            g.shutdown_drop_pkts += g.queue_pending_pkts;
+            g.shutdown_drop_bytes += g.queue_pending_bytes;
+            g.queue_pending_pkts = 0;
+            g.queue_pending_bytes = 0;
+        }
         self.not_empty.notify_all();
     }
 
-    pub fn depth(&self) -> usize {
-        self.depth.load(Ordering::Relaxed)
+    pub fn record_rx_error(&self, err_msg: String) {
+        let mut g = self.inner.lock().unwrap();
+        g.rx_errors_total += 1;
+        g.last_rx_error = err_msg;
+    }
+
+    pub fn record_connect_error(&self, err_msg: String) {
+        let mut g = self.inner.lock().unwrap();
+        g.connect_errors_total += 1;
+        g.last_connect_error = err_msg;
+    }
+
+    pub fn clear_egress_errors(&self) {
+        let mut g = self.inner.lock().unwrap();
+        g.last_send_error.clear();
+        g.last_connect_error.clear();
     }
 
     pub fn cap(&self) -> usize {
         self.cap
     }
 
-    pub fn dropped_total(&self) -> u64 {
-        self.dropped_total.load(Ordering::Relaxed)
+    /// Return a single-mutex-consistent conservation snapshot across all packet and byte counters.
+    pub fn accounting_snapshot(&self) -> AppAccountingSnapshot {
+        let g = self.inner.lock().unwrap();
+        let accounted_pkts = g
+            .tx_ok_pkts
+            .saturating_add(g.tx_failed_pkts)
+            .saturating_add(g.queue_drop_pkts)
+            .saturating_add(g.reconnect_flush_pkts)
+            .saturating_add(g.shutdown_drop_pkts)
+            .saturating_add(g.queue_pending_pkts)
+            .saturating_add(g.inflight_pkts);
+        let accounted_bytes = g
+            .tx_ok_bytes
+            .saturating_add(g.tx_failed_bytes)
+            .saturating_add(g.queue_drop_bytes)
+            .saturating_add(g.reconnect_flush_bytes)
+            .saturating_add(g.shutdown_drop_bytes)
+            .saturating_add(g.queue_pending_bytes)
+            .saturating_add(g.inflight_bytes);
+
+        let pkt_imbalance = (g.rx_ok_pkts as i128 - accounted_pkts as i128) as i64;
+        let byte_imbalance = (g.rx_ok_bytes as i128 - accounted_bytes as i128) as i64;
+
+        AppAccountingSnapshot {
+            rx_ok_pkts: g.rx_ok_pkts,
+            rx_ok_bytes: g.rx_ok_bytes,
+            tx_ok_pkts: g.tx_ok_pkts,
+            tx_ok_bytes: g.tx_ok_bytes,
+            tx_failed_pkts: g.tx_failed_pkts,
+            tx_failed_bytes: g.tx_failed_bytes,
+            queue_drop_pkts: g.queue_drop_pkts,
+            queue_drop_bytes: g.queue_drop_bytes,
+            reconnect_flush_pkts: g.reconnect_flush_pkts,
+            reconnect_flush_bytes: g.reconnect_flush_bytes,
+            shutdown_drop_pkts: g.shutdown_drop_pkts,
+            shutdown_drop_bytes: g.shutdown_drop_bytes,
+            queue_pending_pkts: g.queue_pending_pkts,
+            queue_pending_bytes: g.queue_pending_bytes,
+            inflight_pkts: g.inflight_pkts,
+            inflight_bytes: g.inflight_bytes,
+            rx_errors_total: g.rx_errors_total,
+            connect_errors_total: g.connect_errors_total,
+            queue_depth: g.buf.len(),
+            queue_cap: self.cap,
+            queue_peak: g.queue_peak,
+            conservation_ok: pkt_imbalance == 0 && byte_imbalance == 0,
+            pkt_imbalance,
+            byte_imbalance,
+            last_error: g.last_send_error.clone(),
+            last_rx_error: g.last_rx_error.clone(),
+            last_connect_error: g.last_connect_error.clone(),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread;
 
     #[test]
-    fn ring_drops_oldest_on_overflow_without_blocking() {
-        let q = RingQueue::new(3);
-        assert!(!q.push(Arc::from([1u8; 4])));
-        assert!(!q.push(Arc::from([2u8; 4])));
-        assert!(!q.push(Arc::from([3u8; 4])));
-        assert!(q.push(Arc::from([4u8; 4])));
-        assert!(q.push(Arc::from([5u8; 4])));
+    fn ring_conservation_holds_across_overflow_flush_send_fail_and_shutdown() {
+        let q = Arc::new(RingQueue::new(3));
+        assert!(!q.enqueue_rx(Arc::from([1u8; 100]), 1, 1));
+        assert!(!q.enqueue_rx(Arc::from([2u8; 200]), 2, 2));
+        assert!(!q.enqueue_rx(Arc::from([3u8; 300]), 3, 3));
+        // Evicts 100B, then 200B
+        assert!(q.enqueue_rx(Arc::from([4u8; 400]), 4, 4));
+        assert!(q.enqueue_rx(Arc::from([5u8; 500]), 5, 5));
 
-        assert_eq!(q.depth(), 3);
-        assert_eq!(q.dropped_total(), 2);
-        assert_eq!(q.pop_timeout(Duration::from_millis(10)).unwrap()[0], 3);
-        assert_eq!(q.pop_timeout(Duration::from_millis(10)).unwrap()[0], 4);
-        assert_eq!(q.pop_timeout(Duration::from_millis(10)).unwrap()[0], 5);
-        assert_eq!(q.depth(), 0);
+        let s1 = q.accounting_snapshot();
+        assert!(s1.conservation_ok);
+        assert_eq!(s1.rx_ok_pkts, 5);
+        assert_eq!(s1.rx_ok_bytes, 1500);
+        assert_eq!(s1.queue_drop_pkts, 2);
+        assert_eq!(s1.queue_drop_bytes, 300);
+        assert_eq!(s1.queue_pending_pkts, 3);
+        assert_eq!(s1.queue_pending_bytes, 1200);
+        assert_eq!(s1.queue_peak, 3);
+
+        // Pop 300B into inflight -> verify inflight is counted in conservation
+        let inf = q.pop_for_send(Duration::from_millis(10)).unwrap();
+        let s2 = q.accounting_snapshot();
+        assert!(s2.conservation_ok);
+        assert_eq!(s2.inflight_pkts, 1);
+        assert_eq!(s2.inflight_bytes, 300);
+        assert_eq!(s2.queue_pending_pkts, 2);
+        assert_eq!(s2.queue_pending_bytes, 900);
+        inf.complete_tx_ok();
+
+        // Pop 400B -> simulate send failure
+        let inf2 = q.pop_for_send(Duration::from_millis(10)).unwrap();
+        inf2.complete_tx_failed("SRT send timeout".to_string());
+
+        // Reconnect flush remaining 500B
+        let (fp, fb) = q.flush_for_reconnect();
+        assert_eq!((fp, fb), (1, 500));
+
+        // Enqueue 600B and close -> shutdown_drop
+        q.enqueue_rx(Arc::from([6u8; 600]), 6, 6);
+        q.close();
+
+        // Separate error counters
+        q.record_rx_error("recv broke".to_string());
+        q.record_connect_error("dial timeout".to_string());
+
+        let sf = q.accounting_snapshot();
+        assert!(sf.conservation_ok, "snapshot={sf:?}");
+        assert_eq!(sf.pkt_imbalance, 0);
+        assert_eq!(sf.byte_imbalance, 0);
+        assert_eq!(sf.rx_ok_pkts, 6);
+        assert_eq!(sf.rx_ok_bytes, 2100);
+        assert_eq!(sf.tx_ok_pkts, 1);
+        assert_eq!(sf.tx_ok_bytes, 300);
+        assert_eq!(sf.tx_failed_pkts, 1);
+        assert_eq!(sf.tx_failed_bytes, 400);
+        assert_eq!(sf.queue_drop_pkts, 2);
+        assert_eq!(sf.queue_drop_bytes, 300);
+        assert_eq!(sf.reconnect_flush_pkts, 1);
+        assert_eq!(sf.reconnect_flush_bytes, 500);
+        assert_eq!(sf.shutdown_drop_pkts, 1);
+        assert_eq!(sf.shutdown_drop_bytes, 600);
+        assert_eq!(sf.rx_errors_total, 1);
+        assert_eq!(sf.connect_errors_total, 1);
+    }
+
+    #[test]
+    fn concurrent_sampling_never_violates_packet_or_byte_conservation() {
+        let q = Arc::new(RingQueue::new(32));
+        let done = Arc::new(AtomicBool::new(false));
+
+        let q_prod = Arc::clone(&q);
+        let prod = thread::spawn(move || {
+            for i in 0..4000u32 {
+                let sz = 188 * ((i as usize % 7) + 1);
+                q_prod.enqueue_rx(Arc::from(vec![0x47u8; sz]), i as i64, i as i64);
+                if i % 500 == 250 {
+                    let _ = q_prod.flush_for_reconnect();
+                }
+            }
+        });
+
+        let q_cons = Arc::clone(&q);
+        let done_c = Arc::clone(&done);
+        let cons = thread::spawn(move || {
+            let mut n = 0u64;
+            while !done_c.load(Ordering::Relaxed) || q_cons.accounting_snapshot().queue_pending_pkts > 0 {
+                if let Some(pkt) = q_cons.pop_for_send(Duration::from_millis(5)) {
+                    n += 1;
+                    if n % 17 == 0 {
+                        pkt.complete_tx_failed("injected".to_string());
+                    } else {
+                        pkt.complete_tx_ok();
+                    }
+                }
+            }
+        });
+
+        let q_obs = Arc::clone(&q);
+        let done_o = Arc::clone(&done);
+        let obs = thread::spawn(move || {
+            let mut checks = 0u64;
+            while !done_o.load(Ordering::Relaxed) {
+                let s = q_obs.accounting_snapshot();
+                assert!(s.conservation_ok, "torn/imbalanced snapshot: {s:?}");
+                assert_eq!(s.pkt_imbalance, 0);
+                assert_eq!(s.byte_imbalance, 0);
+                checks += 1;
+            }
+            checks
+        });
+
+        prod.join().unwrap();
+        done.store(true, Ordering::Relaxed);
+        cons.join().unwrap();
+        let checks = obs.join().unwrap();
+        q.close();
+
+        let final_snap = q.accounting_snapshot();
+        assert!(checks > 10);
+        assert!(final_snap.conservation_ok, "final={final_snap:?}");
+        assert_eq!(final_snap.rx_ok_pkts, 4000);
+        assert_eq!(final_snap.queue_pending_pkts, 0);
+        assert_eq!(final_snap.inflight_pkts, 0);
     }
 }

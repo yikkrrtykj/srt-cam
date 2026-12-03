@@ -13,6 +13,7 @@ USERNAME="admin"
 PASSWORD=""
 CLUSTER_TOKEN=""
 OUT_DIR="deploy"
+CAMD_IMAGE="${SRT_CAM_CAMD_IMAGE:-srt-camd:v4.0.1}"
 FORCE=0
 BRING_UP=0
 TUNE_ONLY=0
@@ -204,11 +205,11 @@ fi
 HASH=""
 if [[ -x "./bin/srt-camd" ]]; then
   HASH="$(./bin/srt-camd hash-password --password "$PASSWORD")"
-elif command -v docker >/dev/null 2>&1 && docker image inspect srt-camd:v4 >/dev/null 2>&1; then
-  HASH="$(docker run --rm srt-camd:v4 hash-password --password "$PASSWORD")"
+elif command -v docker >/dev/null 2>&1 && docker image inspect "$CAMD_IMAGE" >/dev/null 2>&1; then
+  HASH="$(docker run --rm "$CAMD_IMAGE" hash-password --password "$PASSWORD")"
 else
-  echo "错误：未找到 ./bin/srt-camd 或本地镜像 srt-camd:v4，请先执行：" >&2
-  echo "  docker build -f deploy/Dockerfile.camd -t srt-camd:v4 ." >&2
+  echo "错误：未找到 ./bin/srt-camd 或本地镜像 $CAMD_IMAGE，请先执行：" >&2
+  echo "  docker build -f deploy/Dockerfile.camd -t $CAMD_IMAGE ." >&2
   exit 1
 fi
 
@@ -291,7 +292,7 @@ if [[ "$BRING_UP" -eq 1 ]]; then
     -v /var/run/docker.sock:/var/run/docker.sock \
     -v "${MOUNT_SRC}:/etc/srt-cam" \
     -v /var/lib/srt-cam:/var/lib/srt-cam \
-    srt-camd:v4 --config /etc/srt-cam/config.json --events /etc/srt-cam/event-sheet.json >/dev/null
+    "$CAMD_IMAGE" --config /etc/srt-cam/config.json --events /etc/srt-cam/event-sheet.json >/dev/null
   echo "[srt-cam] 完成！全部 10 路原生通道及控制面 srt-camd 均已运行。"
 fi
 
@@ -318,5 +319,5 @@ cat <<EOF
     -v /var/run/docker.sock:/var/run/docker.sock \\
     -v "${MOUNT_SRC}:/etc/srt-cam" \\
     -v /var/lib/srt-cam:/var/lib/srt-cam \\
-    srt-camd:v4 --config /etc/srt-cam/config.json --events /etc/srt-cam/event-sheet.json
+    "$CAMD_IMAGE" --config /etc/srt-cam/config.json --events /etc/srt-cam/event-sheet.json
 EOF
