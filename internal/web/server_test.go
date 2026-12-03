@@ -521,3 +521,39 @@ func TestGzipAndStaticCaching(t *testing.T) {
 	}
 }
 
+func TestBuildSignalGroupViewsMissingPeerTelemetry(t *testing.T) {
+	sheet := config.EventSheet{SignalGroups: []config.SignalGroupConfig{{
+		ID: "camera", ExpectedActive: true, RedundancyType: model.RedundancyDualHardware,
+		Legs: []config.LegConfig{
+			{Role: "primary", NodeID: "primary", ChannelID: "srt-cam1"},
+			{Role: "backup", NodeID: "backup", ChannelID: "srt-cam1"},
+		},
+	}}}
+	for _, tc := range []struct {
+		name string
+		node model.NodeLiveStatus
+		code model.FaultCode
+	}{
+		{"API unavailable", model.NodeLiveStatus{Error: "HTTP 503"}, model.FaultNodeUnreachable},
+		{"channel missing", model.NodeLiveStatus{Online: true}, model.FaultNoNativeStats},
+		{"snapshot expired", model.NodeLiveStatus{Online: true, Error: "stale"}, model.FaultNoNativeStats},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			nodes := map[string]model.NodeLiveStatus{
+				"primary": {
+					Online: true,
+					Channels: map[string]model.ChannelSample{
+						"srt-cam1": {FaultCode: model.FaultUpstreamOffline},
+					},
+				},
+				"backup": tc.node,
+			}
+			group := BuildSignalGroupViews(sheet, nodes)[0]
+			if group.Severity != model.SeverityTelemetryUnknown || group.ProtectedBy != "" ||
+				group.ProductionSwitch != "unknown" || group.MediaContinuity != "unknown" ||
+				group.Legs[1].Sample.FaultCode != tc.code || group.Legs[1].NodeOnline != tc.node.Online {
+				t.Fatalf("unexpected group after %s: %+v", tc.name, group)
+			}
+		})
+	}
+}

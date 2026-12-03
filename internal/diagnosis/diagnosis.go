@@ -248,18 +248,17 @@ func checkBondingPathDegraded(b *model.BondingGroupStatus, label string) string 
 	return path + " · 组接收状态未知"
 }
 
-// IsLegHealthy returns true if a leg is carrying healthy broadcast media.
+// IsLegHealthy reports healthy local relay observations.
 func IsLegHealthy(code model.FaultCode) bool {
 	return code == model.FaultHealthy || code == model.FaultTunnelLOWarning
 }
 
-// IsLegHardOutage returns true if the leg has lost media delivery or process/node availability.
+// IsLegHardOutage reports absent relay flow or a confirmed process failure.
 func IsLegHardOutage(code model.FaultCode) bool {
 	switch code {
 	case model.FaultCloudProcessDown,
 		model.FaultUpstreamOffline,
-		model.FaultDownstreamOffline,
-		model.FaultNodeUnreachable:
+		model.FaultDownstreamOffline:
 		return true
 	default:
 		return false
@@ -267,7 +266,7 @@ func IsLegHardOutage(code model.FaultCode) bool {
 }
 
 // EvaluateSignalGroup aggregates primary & backup legs across VPS nodes into
-// concise broadcast-operations severity, status text, and active backup identifier.
+// relay severity, status text, and the label of an observed healthy alternate relay.
 func EvaluateSignalGroup(
 	grp config.SignalGroupConfig,
 	legs []model.LegLiveView,
@@ -280,14 +279,13 @@ func EvaluateSignalGroup(
 	var idleLegs []model.LegLiveView
 	var degradedLegs []model.LegLiveView
 	var outageLegs []model.LegLiveView
+	var unknownLegs []model.LegLiveView
 
 	for _, leg := range legs {
-		if !leg.NodeOnline {
-			outageLegs = append(outageLegs, leg)
-			continue
-		}
 		code := leg.Sample.FaultCode
 		switch {
+		case !leg.NodeOnline || code == model.FaultNodeUnreachable || code == model.FaultNoNativeStats || code == model.FaultStatsStale || code == "":
+			unknownLegs = append(unknownLegs, leg)
 		case IsLegHealthy(code):
 			healthyLegs = append(healthyLegs, leg)
 		case !grp.ExpectedActive && code == model.FaultIdleExpectedOff:
@@ -299,16 +297,31 @@ func EvaluateSignalGroup(
 		}
 	}
 
-	if len(legs) > 0 && len(idleLegs) == len(legs) {
+	if len(legs) == 0 {
+		return model.SeverityTelemetryUnknown, "暂无通道遥测", ""
+	}
+	if len(unknownLegs) > 0 {
+		var observations []string
+		for _, leg := range unknownLegs {
+			observations = append(observations, shortLegTag(leg)+" "+shortFault(leg))
+		}
+		for _, leg := range outageLegs {
+			observations = append(observations, shortLegTag(leg)+" "+shortFault(leg))
+		}
+		for _, leg := range healthyLegs {
+			observations = append(observations, observedFlow(leg))
+		}
+		return model.SeverityTelemetryUnknown, strings.Join(observations, " · "), ""
+	}
+
+	if len(idleLegs) == len(legs) {
 		return model.SeverityIdle, "待机", ""
 	}
 
 	if len(healthyLegs) > 0 && len(healthyLegs)+len(idleLegs) == len(legs) {
 		if len(healthyLegs) >= 2 {
 			return model.SeverityHealthy,
-				fmt.Sprintf("主备在线 · %s %.1f / %s %.1f Mb/s",
-					shortLegTag(healthyLegs[0]), healthyLegs[0].Sample.SrcMbps,
-					shortLegTag(healthyLegs[1]), healthyLegs[1].Sample.SrcMbps),
+				observedFlow(healthyLegs[0]) + " · " + observedFlow(healthyLegs[1]),
 				""
 		}
 		return model.SeverityHealthy, healthyLegs[0].Sample.FaultSummary, ""
@@ -322,26 +335,23 @@ func EvaluateSignalGroup(
 			badParts = append(badParts, fmt.Sprintf("%s %s", shortLegTag(l), shortFault(l)))
 		}
 		return model.SeverityDegradedProtected,
-			fmt.Sprintf("%s · %s 在线 (%.1f Mb/s)",
-				strings.Join(badParts, "，"), protector, prot.Sample.SrcMbps),
+			strings.Join(badParts, "，") + " · " + observedFlow(prot),
 			protector
 	}
 
-	if len(outageLegs) > 0 {
-		if len(legs) >= 2 && len(outageLegs) == len(legs) {
-			return model.SeverityCriticalOutage,
-				fmt.Sprintf("主备中断 · %s %s / %s %s",
-					shortLegTag(legs[0]), shortFault(legs[0]),
-					shortLegTag(legs[1]), shortFault(legs[1])),
-				""
-		}
+	if len(outageLegs) == len(legs) {
 		if len(legs) == 1 {
 			return model.SeverityCriticalOutage, outageLegs[0].Sample.FaultSummary, ""
 		}
-		return model.SeverityCriticalOutage,
-			fmt.Sprintf("无健康备路 · %s %s，其余抖动",
-				shortLegTag(outageLegs[0]), shortFault(outageLegs[0])),
-			""
+		var outages []string
+		for _, leg := range outageLegs {
+			outages = append(outages, shortLegTag(leg)+" "+shortFault(leg))
+		}
+		return model.SeverityCriticalOutage, "各转发路径均异常 · " + strings.Join(outages, " / "), ""
+	}
+
+	if len(outageLegs) > 0 {
+		return model.SeverityDegradedSingle, shortLegTag(outageLegs[0]) + " " + shortFault(outageLegs[0]) + " · 暂无健康路径", ""
 	}
 
 	if len(degradedLegs) > 0 {
@@ -349,6 +359,10 @@ func EvaluateSignalGroup(
 	}
 
 	return model.SeverityIdle, "无数据", ""
+}
+
+func observedFlow(l model.LegLiveView) string {
+	return fmt.Sprintf("%s 本机入站 %.1f / 出站 %.1f Mb/s", shortLegTag(l), l.Sample.SrcMbps, l.Sample.DstMbps)
 }
 
 func shortLegTag(l model.LegLiveView) string {
@@ -365,8 +379,8 @@ func shortLegTag(l model.LegLiveView) string {
 }
 
 func shortFault(l model.LegLiveView) string {
-	if !l.NodeOnline {
-		return "节点离线"
+	if !l.NodeOnline || l.Sample.FaultCode == model.FaultNodeUnreachable {
+		return "管理遥测不可达"
 	}
 	switch l.Sample.FaultCode {
 	case model.FaultCloudProcessDown:
@@ -389,8 +403,8 @@ func shortFault(l model.LegLiveView) string {
 		return "TS连续性异常"
 	case model.FaultStatsStale:
 		return "遥测过期"
-	case model.FaultNoNativeStats:
-		return "无统计"
+	case model.FaultNoNativeStats, "":
+		return "遥测未知"
 	default:
 		return string(l.Sample.FaultCode)
 	}

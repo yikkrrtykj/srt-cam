@@ -58,7 +58,7 @@ function bondingModeLabel(mode?: string): string {
   if (!mode) return "";
   const m = mode.toLowerCase();
   if (m === "broadcast") return "双发合流";
-  if (m === "backup" || m === "mainbackup") return "主备无缝";
+  if (m === "backup" || m === "mainbackup") return "主备模式";
   if (m === "balancing") return "负载均衡";
   return mode;
 }
@@ -307,7 +307,7 @@ export function SignalHealthPanel({ group, legStats, highRttMs, onRestartLeg }: 
                     {s.path_medium}
                   </StatusBadge>
                 )}
-                {!leg.node_online && <StatusBadge tone="crit">服务器离线</StatusBadge>}
+                {!leg.node_online && <StatusBadge tone="warn">管理遥测不可达</StatusBadge>}
               </div>
 
               <div className="flex items-center gap-2.5">

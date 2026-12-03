@@ -7,7 +7,8 @@ export type GroupSeverity =
   | "STOPPED"
   | "DEGRADED_PROTECTED"
   | "DEGRADED_SINGLE"
-  | "CRITICAL_OUTAGE";
+  | "CRITICAL_OUTAGE"
+  | "TELEMETRY_UNKNOWN";
 
 export interface BondingMemberStatus {
   socket_id?: number;
@@ -314,6 +315,8 @@ export interface SignalGroupLiveView {
   severity: GroupSeverity;
   summary: string;
   protected_by?: string;
+  production_switch?: "unknown";
+  media_continuity?: "unknown";
   legs: LegLiveView[];
 }
 

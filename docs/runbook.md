@@ -19,9 +19,9 @@
 ## 2. 关键指标判读（分层定位）
 
 ### 推流段（`ingest` 与 `ingest_bonding`）
-- `ingest.connected == false` 或 `ingest.mbps < 0.1`：发端编码器（如现场 Makito X4 / vMix）未连通当前 VPS 的入站端口（`UDP 20001..20010`）。
-- `ingest.pkt_retrans_total` 增长但 `ingest.pkt_dropped_total == 0`：网络有抖动，但 SRT ARQ 重传已成功救回，未产生画面损坏。
-- `ingest.pkt_dropped_total` 增长：发端到 VPS 丢包已超过 `ingest.tsbpd_ms` 缓冲窗口。检查发端网络质量，并确认 SRT Latency ≥ `4 × RTT`。
+- 在有效遥测下，`ingest.connected == false` 表示当前 VPS 未观测到入站会话，`ingest.mbps < 0.1` 表示入站码率低于默认阈值。检查发端及 VPS 入站端口（`UDP 20001..20010`）。
+- `ingest.pkt_retrans_total` 增长但 `ingest.pkt_dropped_total == 0`：在有效采样窗口内观测到重传且本机 SRT 接收端未计入弃包。最终画面仍需在接收和制作输出端确认。
+- `ingest.pkt_dropped_total` 增长：本机 SRT 入站累计弃包增加。排查链路丢包、抖动和延迟设置。可用 `4 × RTT` 作为缓冲配置起点，并在实际弱网条件下验证重传余量。
 - **SRT Bonding 分层判读**：当 `ingest_bonding.enabled == true` 时：
   - `ingest.mbps` / `ingest_bonding.native_group.unique_mbps` 为**去重后逻辑媒体码率**；`ingest_bonding.path_total_mbps` 为**各物理成员码率合计**（双发 Broadcast 下约等于 2 倍媒体码率，属正常冗余开销）。
   - `ingest_bonding.native_group.group_drop_pkts_total` 记录本机组接收弃包。成员断链和成员弃包表示物理冗余能力下降。确认组级统计有效后再读取其结果。出站画面需由远端接收端确认。
@@ -29,7 +29,7 @@
 ### 中转节点、应用层守恒与内部耗时（`socket_buf` / `app` / `latency` / 宿主机 UDP）
 - **应用层收发守恒核验**：确认 `app.conservation_ok == true`（`pkt_imbalance == 0` 且 `byte_imbalance == 0`），满足：
   `rx_ok = tx_ok + tx_failed + queue_drop + reconnect_flush + shutdown_drop + queue_pending + inflight`。
-- **`app.tx_failed_pkts` 或 `app.queue_drop_pkts` 增长**：查看 `app.last_error` 与 `app.queue_depth / app.queue_cap`（峰值 `queue_peak`），说明出站拉流端消费阻塞或下行链路严重拥塞，导致有界环形队列背压弃包（入站不受影响，不会反向拖死发端）。
+- **`app.tx_failed_pkts` 或 `app.queue_drop_pkts` 增长**：查看 `app.last_error` 与 `app.queue_depth / app.queue_cap`（峰值 `queue_peak`），分别核对本机 SRT 发送失败和有界队列溢出。结合连接状态、发送错误与队列增长判断原因。
 - **`app.reconnect_flush_pkts` 增长**：表示新拉流端接入时清空队列中过旧的历史积压包以追齐直播边缘，属于**正常保护行为**，不代表发送错误。
 - **`app.connect_errors_total` / `app.rx_errors_total`**：分别记录出站建链失败（Caller 模式）与入站读包错误，与媒体发送失败 `tx_failed_pkts` 严格分离。
 - **`latency`（`queue_wait` / `srt_send` / `ingest_to_egress`）**：仅代表本机转发引擎内部排队与 `srt_sendmsg2` 调用耗时（约 10 秒滚动窗口，区间无样本时显示 `N/A`，进程峰值独立保留），**不代表端到端网络延迟或玻璃到玻璃画面延迟**。
@@ -37,7 +37,7 @@
   ```bash
   sudo bash scripts/init-node.sh --tune-only
   ```
-- **宿主机内核 UDP 溢出**：宿主机级 `UDPRcvbufErrors` 仅在通道同时存在丢包、限幅或 TS 连续性异常时才会归因于该通道，避免误伤同机其他正常通道：
+- **宿主机内核 UDP 溢出**：`UDPRcvbufErrors` 是宿主机计数。通道同时有丢包、限幅或 TS 连续性异常时，控制台提示联合排查。具体连接需要额外证据：
   ```bash
   grep '^Udp:' /proc/net/snmp
   ss -uanmp | grep -E ':(20001|21001)[[:space:]]'
@@ -46,16 +46,21 @@
 ### MPEG-TS 连续性检测（`ingest_ts` / `egress_ts`）
 - 引擎在主路径零解码检查 188 字节 MPEG-TS 头，输出 `cc_errors_total`、`sync_errors_total`、`tei_errors_total`、`duplicate_packets_total`、`discontinuity_events_total`、`active_pids`、`has_ts_lock`。
 - **排障定位法**：
-  - `ingest_ts.cc_errors_total` 增长：发端编码器输出本身或发端至 VPS 链路存在 TS 连续性中断。
-  - `ingest_ts.cc_errors_total == 0` 但 `egress_ts.cc_errors_total` 增长：说明中转容器内部发生过队列溢出（`queue_drop_pkts`）或重连追直播清空（`reconnect_flush_pkts`）。
-  - **边界说明**：CC 计数器为 4-bit（0–15）模 16 循环，CC 错误数**仅表示检测到 TS 连续性异常事件，不等于精确 UDP/SRT 丢包数或视频丢帧数**。
+  - `ingest_ts.cc_errors_total` 增长：VPS 入站观测到连续性异常。对齐编码器输出与 SRT 丢包、重传、弃包的时间，定位异常来源。
+  - `ingest_ts.cc_errors_total == 0` 但 `egress_ts.cc_errors_total` 增长：对齐应用队列、重连清空、发送错误与 TS 采样窗口，检查入站与本机出站观测之间的差异。
+  - CC 计数器以 4-bit（0–15）循环。单凭 CC 异常只能确认对应观测点存在 TS 序列异常，定位网络故障和量化丢帧需要额外证据。
 
 ### 拉流段（`egress` 与 `egress_bonding`）
-- `egress.connected == false` 且 `egress.mbps == 0`（同时 `ingest.mbps > 0`）：发端推流正常，接收端解码器未连接或地址/端口/密码不匹配（控制台显示「待拉流」）。
-- `egress.remote_rcv_stats_status == "unsupported"`：出站侧 `app.tx_ok_pkts` 仅表示本机 `libsrt` 已接受发送，`egress.pkt_lost_total` / `pkt_dropped_total` 为发端基于 NAK 与发送窗口的视角，**无法直接观测远端解码器内部真实解码丢包**。
+- `egress.connected == false` 且 `egress.mbps == 0`（同时 `ingest.mbps > 0`）：VPS 有入站流量且当前未观测到出站连接（控制台显示「待拉流」）。核对收端连接状态与配置。
+- `egress.remote_rcv_stats_status == "unsupported"`：出站侧 `app.tx_ok_pkts` 只确认本机 `libsrt` 接受发送。出站丢包和弃包为本机协议视角。远端接收、解码质量和最终输出须在收端单独核验。
 - 如同时启用了出站 Bonding（`egress_bonding.enabled == true`），`egress_bonding` 与 `ingest_bonding` 完全独立展示，互不覆盖。
 
 ---
+
+### 跨节点监看与主备路径
+
+- 管理接口不可达、快照过期或通道样本缺失时，媒体状态待确认。通过独立路径核对该节点的本机统计与实际收流。
+- 节点在线表示管理接口有响应。备路通流需要有效的入站和出站观测。一路异常时，`protected_by` 只标识观测到正常收发的转发路径，反映当前转发侧的保护能力。制作端切换与最终画面连续性保持未知，需独立核对硬件收端以及制作输出。
 
 ## 3. 安全抓包诊断（按单通道）
 
@@ -79,8 +84,8 @@ curl -s http://127.0.0.1:28001/v1/healthz | jq .
 1. 执行 `srt-camd check-config --config /etc/srt-cam/config.json --events /etc/srt-cam/event-sheet.json --backup` 完成配置备份与无旧 Mode B 核验。
 2. 执行 `sudo bash scripts/init-node.sh --tune-only`，确认 `rmem_max` 与 `wmem_max` 均为 `33554432`，控制台各通道显示 `缓冲 32 MB ✓`。
 3. 确认防火墙与云厂商安全组已放行 `UDP 20001–20010`、`UDP 21001–21010` 及控制台 TCP 端口。
-4. 使用真实 **Haivision Makito X4** 编/解码器完成推拉流压测与双向 SRT Bonding 拔线切换验证，确认 `app.conservation_ok == true`、`src_dropped == 0`、`dst_dropped == 0`、`app.tx_failed_pkts == 0`、`app.queue_drop_pkts == 0`、`ingest_ts.cc_errors_total == 0` 且视频帧率稳定。
-5. 完成 72 小时连续稳定性拷机与双 VPS 跨网主备切换演练，确认无内存增长或遥测漂移后再清理旧版回滚镜像。
+4. 使用真实 **Haivision Makito X4** 编/解码器完成推拉流压测与双向 SRT Bonding 拔线切换验证，对齐本机守恒、SRT 弃包、应用发送与队列计数、TS CC、收端解码质量及制作输出记录。独立记录切换时间与实际画面连续性。
+5. 完成 72 小时连续稳定性拷机与双 VPS 跨网主备切换演练，核对内存、遥测及最终输出表现，并保留在用回滚镜像。
 
 ## 5. 升级与回滚
 
@@ -117,6 +122,8 @@ docker run --rm -v "$PWD/deploy:/etc/srt-cam:ro" "$SRT_CAM_CAMD_IMAGE" \
 3. 同时加载备份中的 `compose.yml` 与 `compose.rollback.yml`。执行 `docker compose -f "$backup/compose.yml" -f "$backup/compose.rollback.yml" config --images`，确认十路都指向备份标签。使用原部署的 Compose 项目名，执行同样两个 `-f` 参数的 `up -d --no-build --pull never`，再从备份标签启动控制面。
 4. 核对 Image ID、版本、十路状态、历史查询和实际收流。为再次升级保留独立备份，并重新验证候选 Image ID。
 
+自动化 Docker 验收覆盖十路引擎的镜像 ID 和健康检查，以及控制面、配置、SQLite 的保存和恢复。FFmpeg 实际收流每次只验证一个测试通道，回滚和再升级后分别复核。控制面重启期间的同实例继续收流也以单通道验证。
+
 ### 历史统计口径
 
 降采样点的时间为区间标签。区间内增量求和，码率取有效样本均值，RTT 和短时弃包峰值取最大值。连接状态、实例、成员、队列积压及延迟直方图摘要来自区间最后一次观测。故障码、层和摘要来自同一条最高严重度记录，严重度相同时采用最新记录。接口通过 `timeline_bucket` 返回样本数、有效采样数、最后观测和故障时间，以及区间内是否见到实例变化。
@@ -132,4 +139,4 @@ SRT_BENCH_CHANNELS=10 SRT_BENCH_MBPS=20 SRT_BENCH_SECONDS=1800 \
   bash tests/compare-load.sh /path/to/v400/srt-engine /path/to/candidate/srt-engine ./load-20m-rep1
 ```
 
-分别用 10 Mb/s 与 20 Mb/s，每个负载运行三次，中间一轮设置 `SRT_BENCH_ORDER=candidate-first`。用 `SRT_BENCH_PREVIEW=1` 开启 HTTP TS 预览读取，用 `SRT_BENCH_STATS_MS` 调整客户端采样间隔。逐包比对有效载荷和顺序，并保留 CPU、RSS、统计 API 大小与耗时、应用层计数及延迟样本。CI 的短跑只验证脚本和计数口径。
+分别用 10 Mb/s 与 20 Mb/s，每个负载运行三次，中间一轮设置 `SRT_BENCH_ORDER=candidate-first`。用 `SRT_BENCH_PREVIEW=1` 开启原始 HTTP TS 预览读取。该负载覆盖字节读取，FFmpeg 解码性能需要独立测试。用 `SRT_BENCH_STATS_MS` 调整客户端采样间隔。逐包比对有效载荷和顺序，并保留 CPU、RSS、统计 API 大小与耗时、应用层计数及延迟样本。CI 的短跑只验证脚本和计数口径。

@@ -65,12 +65,16 @@ func (m *Manager) UpdatePeers(peers []config.PeerNodeConfig) {
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	previous := make(map[string]config.PeerNodeConfig, len(m.cfg.Peers))
+	for _, p := range m.cfg.Peers {
+		previous[p.NodeID] = p
+	}
 	m.cfg.Peers = cp
 
 	keep := make(map[string]bool, len(cp))
 	for _, p := range cp {
 		keep[p.NodeID] = true
-		if cur, ok := m.peers[p.NodeID]; ok {
+		if cur, ok := m.peers[p.NodeID]; ok && previous[p.NodeID].APIURL == p.APIURL && previous[p.NodeID].APIToken == p.APIToken {
 			cur.DisplayName = p.DisplayName
 			cur.Region = p.Region
 			cur.PublicIP = p.PublicIP
@@ -119,7 +123,12 @@ func (m *Manager) PollPeers(ctx context.Context, sheet config.EventSheet) {
 			defer wg.Done()
 			st := m.fetchPeerLive(ctx, peer)
 			m.mu.Lock()
-			m.peers[peer.NodeID] = st
+			for _, current := range m.cfg.Peers {
+				if current == peer {
+					m.peers[peer.NodeID] = st
+					break
+				}
+			}
 			m.mu.Unlock()
 		}(p)
 	}
@@ -190,6 +199,14 @@ func (m *Manager) QueryPeerTimeline(ctx context.Context, nodeID, channelID strin
 	var payload PeerTimelinePayload
 	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
 		return PeerTimelinePayload{}, err
+	}
+	if payload.NodeID != nodeID {
+		return PeerTimelinePayload{}, fmt.Errorf("peer %s timeline response node ID mismatch", nodeID)
+	}
+	for _, sample := range payload.Channel {
+		if sample.NodeID != nodeID || sample.ChannelID != channelID {
+			return PeerTimelinePayload{}, fmt.Errorf("peer %s timeline response channel identity mismatch", nodeID)
+		}
 	}
 	return payload, nil
 }
@@ -387,6 +404,10 @@ func (m *Manager) fetchPeerLive(ctx context.Context, peer config.PeerNodeConfig)
 		fallback.Error = err.Error()
 		return fallback
 	}
+	if st.NodeID != peer.NodeID {
+		fallback.Error = "管理接口返回的节点标识不符"
+		return fallback
+	}
 	if st.DisplayName == "" {
 		st.DisplayName = peer.DisplayName
 	}
@@ -398,8 +419,18 @@ func (m *Manager) fetchPeerLive(ctx context.Context, peer config.PeerNodeConfig)
 	}
 	st.Online = true
 	st.Error = ""
-	if st.Channels == nil {
-		st.Channels = map[string]model.ChannelSample{}
+	// A reachable API can still serve an old snapshot when its collector stalls.
+	maxAgeSec := int64(max(30, 3*m.cfg.SampleIntervalSec+3))
+	ageSec := time.Now().Unix() - st.UpdatedAt
+	if st.UpdatedAt <= 0 || ageSec > maxAgeSec || ageSec < -maxAgeSec {
+		st.Channels = nil
+		st.Host = model.HostSample{}
+		st.Error = "节点遥测时间无效或已过期"
+	}
+	for id, sample := range st.Channels {
+		if sample.NodeID != peer.NodeID || sample.ChannelID != id {
+			delete(st.Channels, id)
+		}
 	}
 	return st
 }

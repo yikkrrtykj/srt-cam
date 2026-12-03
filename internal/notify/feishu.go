@@ -225,6 +225,15 @@ func (a *AlertManager) Evaluate(ctx context.Context, now time.Time, eventName st
 			a.states[grp.ID] = st
 		}
 
+		if grp.Severity == model.SeverityTelemetryUnknown {
+			// Missing telemetry can neither open a media incident nor confirm recovery.
+			if st.activeSev == "" {
+				st.firstBadAt = time.Time{}
+			}
+			a.mu.Unlock()
+			continue
+		}
+
 		if !isBad {
 			// Recovery transition
 			if st.activeSev != "" {
@@ -250,7 +259,8 @@ func (a *AlertManager) Evaluate(ctx context.Context, now time.Time, eventName st
 							fmt.Sprintf("**场次**：%s", eventName),
 							fmt.Sprintf("**原状态**：%s", severityLabel(prevSev)),
 							fmt.Sprintf("**持续**：%s（%s ~ %s）", dur, startTS.Format("15:04:05"), now.Format("15:04:05")),
-							fmt.Sprintf("**当前**：%s", grp.Summary),
+							fmt.Sprintf("**当前转发观测**：%s", grp.Summary),
+							"**制作端切换与最终画面连续性**：未知",
 						},
 						LinkURL: timelineLinkFor(cfg.DashboardBaseURL, grp.ID),
 					})
@@ -324,8 +334,9 @@ func (a *AlertManager) Evaluate(ctx context.Context, now time.Time, eventName st
 				fmt.Sprintf("**详情**：%s", grp.Summary),
 			}
 			if grp.ProtectedBy != "" {
-				lines = append(lines, fmt.Sprintf("**在播路径**：%s", grp.ProtectedBy))
+				lines = append(lines, fmt.Sprintf("**观测到通流的转发路径**：%s", grp.ProtectedBy))
 			}
+			lines = append(lines, "**制作端切换与最终画面连续性**：未知")
 			_ = sender.Send(ctx, FeishuCard{
 				Title:    fmt.Sprintf("[%s] %s", severityLabel(grp.Severity), grp.Name),
 				Template: tpl,
@@ -371,9 +382,9 @@ func severityRank(s model.GroupSeverity) int {
 func severityLabel(s model.GroupSeverity) string {
 	switch s {
 	case model.SeverityCriticalOutage:
-		return "告警 · 链路中断"
+		return "告警 · 转发路径中断"
 	case model.SeverityDegradedProtected:
-		return "降级 · 备路在播"
+		return "降级 · 有可用转发路径"
 	case model.SeverityDegradedSingle:
 		return "警告 · 链路抖动"
 	default:

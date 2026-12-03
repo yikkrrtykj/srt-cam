@@ -34,6 +34,42 @@ async function run() {
     await historyResponse;
     assert.equal(await page.getByRole("tab", { name: "历史趋势" }).getAttribute("aria-selected"), "true");
     assert.deepEqual(errors, []);
+
+    const ov = await fetch(url + "/api/v1/overview").then((response) => response.json());
+    const dual = ov.groups.find((group) => group.enabled && group.legs.length === 2);
+    assert.ok(dual, "demo must include an enabled dual-path group");
+    const [primary, backup] = dual.legs;
+    const unknown = {
+      ...dual,
+      id: "peer-telemetry-unavailable",
+      name: "Peer telemetry unavailable",
+      // An older control plane can still report this old severity during a rolling upgrade.
+      severity: "CRITICAL_OUTAGE",
+      legs: [{ ...primary, node_online: false, sample: { ...primary.sample, fault_code: "NODE_UNREACHABLE" } }, backup],
+    };
+    const protectedRoute = {
+      ...dual,
+      id: "observed-relay-route",
+      name: "Observed relay route",
+      severity: "DEGRADED_PROTECTED",
+      legs: [
+        { ...primary, node_online: true, sample: { ...primary.sample, fault_code: "UPSTREAM_OFFLINE" } },
+        { ...backup, node_online: true, sample: { ...backup.sample, fault_code: "HEALTHY" } },
+      ],
+    };
+    const wall = await browser.newPage({ viewport: { width: 1600, height: 900 } });
+    wall.on("pageerror", (error) => errors.push(error.message));
+    await wall.route("**/api/v1/stream", (route) => route.abort());
+    await wall.route("**/api/v1/overview", (route) => route.fulfill({
+      json: { ...ov, groups: [unknown, protectedRoute] },
+    }));
+    await wall.goto(url);
+    await wall.getByTestId("monitor-toolbar").getByRole("button", { name: "多画面墙" }).click();
+    const tiles = wall.getByTestId("wall-tile");
+    await tiles.filter({ hasText: unknown.name }).getByText("遥测未知", { exact: true }).waitFor();
+    await tiles.filter({ hasText: protectedRoute.name }).getByText("有可用路径", { exact: true }).waitFor();
+    assert.equal(await tiles.getByText("备路接管", { exact: true }).count(), 0);
+    assert.deepEqual(errors, []);
     console.log("Browser smoke passed: multiviewer, workbench and history request");
   } finally {
     await browser.close();

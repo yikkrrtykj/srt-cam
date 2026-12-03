@@ -304,18 +304,18 @@ func TestEvaluateSignalGroupRedundancy(t *testing.T) {
 		},
 		{
 			Role: "backup", NodeID: "vps-3", ChannelID: "srt-cam1", Carrier: "联通", NodeOnline: true,
-			Sample: model.ChannelSample{FaultCode: model.FaultHealthy, FaultSummary: "联通正常"},
+			Sample: model.ChannelSample{FaultCode: model.FaultHealthy, FaultSummary: "联通正常", SrcMbps: 12, DstMbps: 11},
 		},
 	})
 	if sev != model.SeverityDegradedProtected {
 		t.Fatalf("severity = %s, want DEGRADED_PROTECTED", sev)
 	}
-	if !strings.Contains(protector, "联通") || !strings.Contains(summary, "在线") {
+	if !strings.Contains(protector, "联通") || !strings.Contains(summary, "本机入站 12.0 / 出站 11.0") || strings.Contains(summary, "接管") {
 		t.Fatalf("unexpected protected summary=%q protector=%q", summary, protector)
 	}
 
-	// Both legs offline -> CRITICAL_OUTAGE
-	sev2, _, _ := EvaluateSignalGroup(grp, []model.LegLiveView{
+	// One unavailable API and one confirmed failed path leave group media state unknown.
+	legs := []model.LegLiveView{
 		{
 			Role: "primary", NodeID: "vps-1", ChannelID: "srt-cam1", Carrier: "电信", NodeOnline: false,
 			Sample: model.ChannelSample{FaultCode: model.FaultNodeUnreachable, FaultSummary: "VPS-1 失联"},
@@ -324,9 +324,30 @@ func TestEvaluateSignalGroupRedundancy(t *testing.T) {
 			Role: "backup", NodeID: "vps-3", ChannelID: "srt-cam1", Carrier: "联通", NodeOnline: true,
 			Sample: model.ChannelSample{FaultCode: model.FaultUpstreamOffline, FaultSummary: "联通中断"},
 		},
-	})
-	if sev2 != model.SeverityCriticalOutage {
-		t.Fatalf("severity2 = %s, want CRITICAL_OUTAGE", sev2)
+	}
+	sev2, summary2, protector2 := EvaluateSignalGroup(grp, legs)
+	if sev2 != model.SeverityTelemetryUnknown || protector2 != "" ||
+		!strings.Contains(summary2, "管理遥测不可达") || !strings.Contains(summary2, "入站无流") {
+		t.Fatalf("unknown peer plus known outage = (%s, %q, %q)", sev2, summary2, protector2)
+	}
+
+	legs[0].NodeOnline = true
+	legs[0].Sample.FaultCode = model.FaultCloudProcessDown
+	if got, _, _ := EvaluateSignalGroup(grp, legs); got != model.SeverityCriticalOutage {
+		t.Fatalf("two observed path outages = %s", got)
+	}
+	legs[0].Sample = model.ChannelSample{FaultCode: model.FaultHealthy, SrcMbps: 12, DstMbps: 11}
+	got, summary, protector := EvaluateSignalGroup(grp, legs)
+	if got != model.SeverityDegradedProtected || !strings.HasPrefix(protector, "主(") || strings.Contains(summary, "接管") {
+		t.Fatalf("healthy primary, failed backup = (%s, %q, %q)", got, summary, protector)
+	}
+
+	for _, code := range []model.FaultCode{model.FaultNoNativeStats, model.FaultStatsStale} {
+		legs[1].Sample.FaultCode = code
+		got, summary, protector := EvaluateSignalGroup(grp, legs)
+		if got != model.SeverityTelemetryUnknown || protector != "" || !strings.Contains(summary, "本机入站 12.0") {
+			t.Fatalf("healthy relay with %s on its backup = (%s, %q, %q)", code, got, summary, protector)
+		}
 	}
 }
 

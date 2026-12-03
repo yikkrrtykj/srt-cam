@@ -46,7 +46,7 @@ const COLOR_CRIMSON = "#EF4444";
 const REALTIME_SYNC_GROUP = "srt-cam-realtime-sync";
 
 function statsUnavailable(s: ChannelSample): boolean {
-  return s.fault_code === "NO_NATIVE_STATS" || s.fault_code === "STATS_STALE";
+  return s.fault_code === "NO_NATIVE_STATS" || s.fault_code === "STATS_STALE" || s.fault_code === "NODE_UNREACHABLE";
 }
 
 function intervalTS(s: ChannelSample, side: "ingest_ts" | "egress_ts") {
@@ -59,7 +59,7 @@ function protocolPackets(s: ChannelSample, side: "src" | "dst"): number {
 }
 
 function srcStatusText(leg: LegLiveView): { label: string; cls: string } {
-  if (!leg.node_online) return { label: "服务器离线", cls: "text-[#F87171]" };
+  if (!leg.node_online) return { label: "管理遥测不可达", cls: "text-[#FBBF24]" };
   const s = leg.sample;
   if (s.fault_code === "IDLE_EXPECTED_OFF") return { label: "待机", cls: "text-[#8B94A5]" };
   if (s.fault_code === "CLOUD_PROCESS_DOWN") return { label: "通道未启动", cls: "text-[#F87171]" };
@@ -71,7 +71,7 @@ function srcStatusText(leg: LegLiveView): { label: string; cls: string } {
 }
 
 function dstStatusText(leg: LegLiveView): { label: string; cls: string } {
-  if (!leg.node_online) return { label: "服务器离线", cls: "text-[#F87171]" };
+  if (!leg.node_online) return { label: "管理遥测不可达", cls: "text-[#FBBF24]" };
   const s = leg.sample;
   if (s.fault_code === "IDLE_EXPECTED_OFF") return { label: "待机", cls: "text-[#8B94A5]" };
   if (s.fault_code === "CLOUD_PROCESS_DOWN") return { label: "通道未启动", cls: "text-[#F87171]" };
@@ -200,7 +200,7 @@ function bondingModeLabel(mode?: string): string {
   if (!mode) return "";
   const m = mode.toLowerCase();
   if (m === "broadcast") return "双发合流";
-  if (m === "backup" || m === "mainbackup") return "主备无缝";
+  if (m === "backup" || m === "mainbackup") return "主备模式";
   if (m === "balancing") return "负载均衡";
   return mode;
 }

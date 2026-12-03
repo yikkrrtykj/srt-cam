@@ -15,13 +15,16 @@ interface Props {
 
 const SYNC_GROUP = "srt-cam-4layer-sync";
 
-function faultSeverityScore(code: string): number {
+function faultSeverityScore(code: string): number | null {
   switch (code) {
     case "HEALTHY":
     case "IDLE_EXPECTED_OFF":
     case "STREAM_STOPPED":
-    case "NO_NATIVE_STATS":
       return 0;
+    case "NO_NATIVE_STATS":
+    case "STATS_STALE":
+    case "NODE_UNREACHABLE":
+      return null;
     case "TUNNEL_LO_WARNING":
     case "UPSTREAM_DEGRADED":
     case "DOWNSTREAM_DEGRADED":
@@ -29,7 +32,6 @@ function faultSeverityScore(code: string): number {
     case "PATH_MEMBER_DEGRADED":
     case "APP_EGRESS_ERROR":
     case "TS_CONTINUITY_ERROR":
-    case "STATS_STALE":
       return 1;
     default:
       return 2;
@@ -546,7 +548,7 @@ export const SyncedTimeline = forwardRef<SyncedTimelineHandle, Props>(function S
       h: 148,
     },
     { ref: layer3Ref, name: "拉流段 · 中转服务器 → 收端", meta: "码率 / 往返时延 / 重传与弃包", h: 156 },
-    { ref: layer4Ref, name: "整路信号状态", meta: "正常 / 波动 / 中断 · 主备同轴对比", h: cleanView ? 124 : 156 },
+    { ref: layer4Ref, name: "整路信号状态", meta: "正常 / 波动 / 中断 · 遥测未知处留空", h: cleanView ? 124 : 156 },
   ];
 
   return (

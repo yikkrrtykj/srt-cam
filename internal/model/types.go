@@ -58,6 +58,7 @@ const (
 	SeverityDegradedProtected GroupSeverity = "DEGRADED_PROTECTED"
 	SeverityDegradedSingle    GroupSeverity = "DEGRADED_SINGLE"
 	SeverityCriticalOutage    GroupSeverity = "CRITICAL_OUTAGE"
+	SeverityTelemetryUnknown GroupSeverity = "TELEMETRY_UNKNOWN"
 )
 
 // BondingMemberStatus describes one physical member link inside a native libsrt SRT_GROUP session.
@@ -402,7 +403,7 @@ type LegLiveView struct {
 	InPort     int           `json:"in_port"`
 	OutPort    int           `json:"out_port"`
 	TargetAddr string        `json:"target_addr,omitempty"`
-	NodeOnline bool          `json:"node_online"`
+	NodeOnline bool          `json:"node_online"` // Control-plane API reachability.
 	Sample     ChannelSample `json:"sample"`
 	Host       HostSample    `json:"host"`
 }
@@ -419,6 +420,8 @@ type SignalGroupLiveView struct {
 	Notes          string         `json:"notes,omitempty"`
 	Severity       GroupSeverity  `json:"severity"`
 	Summary        string         `json:"summary"`
-	ProtectedBy    string         `json:"protected_by,omitempty"`
-	Legs           []LegLiveView  `json:"legs"`
+	ProtectedBy      string         `json:"protected_by,omitempty"` // Healthy relay observed during a degraded state.
+	ProductionSwitch string         `json:"production_switch"`
+	MediaContinuity   string         `json:"media_continuity"`
+	Legs              []LegLiveView  `json:"legs"`
 }
