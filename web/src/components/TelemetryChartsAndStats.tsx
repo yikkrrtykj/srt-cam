@@ -22,7 +22,7 @@ import {
 import { cn } from "@/lib/utils";
 import { copyToClipboard } from "@/lib/clipboard";
 import { MetricInfo, RelayDispositionCard } from "@/components/RelayDispositionCard";
-import { EngineLatencyCard, NetworkDiagnostics } from "@/components/WorkbenchDiagnostics";
+import { EngineLatencyCard, NetworkDiagnostics, srtDropCount } from "@/components/WorkbenchDiagnostics";
 
 interface Props {
   group: SignalGroupLiveView;
@@ -46,6 +46,7 @@ const COLOR_CYAN = "#38BDF8";
 const COLOR_TEAL = "#2DD4BF";
 const COLOR_AMBER = "#F59E0B";
 const COLOR_CRIMSON = "#EF4444";
+const COLOR_EGRESS_DROP = "#C08262";
 const REALTIME_SYNC_GROUP = "srt-cam-realtime-sync";
 
 function statsUnavailable(s: ChannelSample): boolean {
@@ -79,6 +80,7 @@ function dstStatusText(leg: LegLiveView): { label: string; cls: string } {
   if (s.fault_code === "IDLE_EXPECTED_OFF") return { label: "待机", cls: "text-[#8B94A5]" };
   if (s.fault_code === "CLOUD_PROCESS_DOWN") return { label: "通道未启动", cls: "text-[#F87171]" };
   if (statsUnavailable(s)) return { label: "媒体状态待确认", cls: "text-[#FBBF24]" };
+  if (s.dst_connected && s.dst_mbps < 0.1) return { label: "已连接 · 暂无发送", cls: "text-[#FBBF24]" };
   if (s.fault_code === "DOWNSTREAM_OFFLINE") return { label: "待拉流", cls: "text-[#FBBF24]" };
   if (s.dst_mbps < 0.1) return { label: "未连接", cls: "text-[#F87171]" };
   if (s.fault_code === "DOWNSTREAM_DEGRADED") return { label: "拉流波动", cls: "text-[#FBBF24]" };
@@ -499,7 +501,7 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
     }
     if (showRetrans) {
       rightSeries.push({
-        name: "重传带宽 (Mb/s)",
+        name: "估算重传带宽 (Mb/s)",
         type: "line",
         showSymbol: false,
         itemStyle: { color: COLOR_AMBER },
@@ -508,14 +510,16 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
       });
     }
     if (showDropped) {
-      rightSeries.push({
-        name: "未恢复弃包 (包)",
-        type: "bar",
-        yAxisIndex: 2,
-        barMaxWidth: 5,
-        itemStyle: { color: "rgba(239, 68, 68, 0.85)" },
-        data: toSeries(samples, gapThresholdSec, (s) => s.src_dropped + s.dst_dropped),
-      });
+      for (const ingress of [true, false]) {
+        rightSeries.push({
+          name: ingress ? "SRT 接收丢弃 (包)" : "SRT 发送丢弃 (包)",
+          type: "bar",
+          yAxisIndex: 2,
+          barMaxWidth: 5,
+          itemStyle: { color: ingress ? COLOR_CRIMSON : COLOR_EGRESS_DROP },
+          data: toSeries(samples, gapThresholdSec, (s) => srtDropCount(s, ingress)),
+        });
+      }
     }
 
     const axes = calcRateAndFpsAxes(samples);
@@ -786,8 +790,8 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
               <div className="flex flex-wrap items-center gap-1">
                 {legendBtn(showRate, COLOR_TEAL, "码率", () => setShowRate((v) => !v))}
                 {legendBtn(showFps, COLOR_WHITE, "帧率", () => setShowFps((v) => !v))}
-                {legendBtn(showRetrans, COLOR_AMBER, "重传", () => setShowRetrans((v) => !v))}
-                {legendBtn(showDropped, COLOR_CRIMSON, "弃包", () => setShowDropped((v) => !v))}
+                {legendBtn(showRetrans, COLOR_AMBER, "估算重传", () => setShowRetrans((v) => !v))}
+                {legendBtn(showDropped, COLOR_CRIMSON, "SRT 丢弃", () => setShowDropped((v) => !v))}
               </div>
             </div>
             <div ref={rightChartRef} className="w-full h-[142px]" />
@@ -985,8 +989,8 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
               <div className="flex flex-wrap items-center gap-1">
                 {legendBtn(showRate, COLOR_TEAL, "实时码率", () => setShowRate((v) => !v))}
                 {legendBtn(showFps, COLOR_WHITE, "实时帧率", () => setShowFps((v) => !v))}
-                {legendBtn(showRetrans, COLOR_AMBER, "重传带宽", () => setShowRetrans((v) => !v))}
-                {legendBtn(showDropped, COLOR_CRIMSON, "未恢复弃包", () => setShowDropped((v) => !v))}
+                {legendBtn(showRetrans, COLOR_AMBER, "估算重传带宽", () => setShowRetrans((v) => !v))}
+                {legendBtn(showDropped, COLOR_CRIMSON, "SRT 丢弃", () => setShowDropped((v) => !v))}
               </div>
             </div>
             <div className="relative w-full h-[210px]">

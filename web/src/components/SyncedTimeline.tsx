@@ -479,7 +479,7 @@ export const SyncedTimeline = forwardRef<SyncedTimelineHandle, Props>(function S
             if (pSample && Math.abs(pSample.ts - tsSec) <= gapThresholdSec) {
               const extras: string[] = [];
               if ((pSample.peak_src_dropped ?? 0) > 0 || (pSample.peak_dst_dropped ?? 0) > 0) {
-                extras.push(`单窗峰值弃包 入${pSample.peak_src_dropped ?? 0}/出${pSample.peak_dst_dropped ?? 0}`);
+                extras.push(`单窗峰值 SRT 丢弃 入${pSample.peak_src_dropped ?? 0}/出${pSample.peak_dst_dropped ?? 0}`);
               }
               if ((pSample.peak_ts_cc_errors ?? 0) > 0) {
                 extras.push(`TS CC 峰值 ${pSample.peak_ts_cc_errors}`);
@@ -541,14 +541,14 @@ export const SyncedTimeline = forwardRef<SyncedTimelineHandle, Props>(function S
   }, [data, showBackupOverlay, cleanView]);
 
   const layers = [
-    { ref: layer1Ref, name: "推流段 · 发端 → 中转服务器", meta: "码率 / 往返时延 / 重传与弃包", h: 156 },
+    { ref: layer1Ref, name: "推流段 · 发端 → 中转服务器", meta: "码率 / 往返时延 / 重传与 SRT 丢弃", h: 156 },
     {
       ref: layer2Ref,
       name: "帧率与码率联动",
       meta: "实时帧率 fps / 推流码率 Mb/s",
       h: 148,
     },
-    { ref: layer3Ref, name: "拉流段 · 中转服务器 → 收端", meta: "码率 / 往返时延 / 重传与弃包", h: 156 },
+    { ref: layer3Ref, name: "拉流段 · 中转服务器 → 收端", meta: "码率 / 往返时延 / 重传与 SRT 丢弃", h: 156 },
     { ref: layer4Ref, name: "整路信号状态", meta: "正常 / 波动 / 中断 · 遥测未知处留空", h: cleanView ? 124 : 156 },
   ];
 

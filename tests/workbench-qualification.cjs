@@ -26,6 +26,10 @@ function fixtureSample(leg, to, name, long) {
   const sample = {
     ...leg.sample, ts, engine_version: "srt-engine/4.0.2", instance_id: "fixture-a",
     src_mbps: 10, dst_mbps: 10, src_connected: true, dst_connected: true,
+    protocol_counters_version: 1, src_protocol_packets: 1000, dst_protocol_packets: 1000,
+    src_lost: 4, src_retrans: 5, src_dropped: 0, src_belated: 0,
+    dst_lost: 1, dst_retrans: 2, dst_dropped: 0,
+    ingest_stats: { status: "ok" }, egress_stats: { status: "ok" },
     stats_status: "ok", stats_stale: false, has_native_stats: true, app_conservation_known: true,
     fault_code: "HEALTHY", fault_summary: "", fault_layer: "none",
     app_conservation_ok: true, app_rx_ok_pkts: long ? 1000 : 100, app_sent_pkts: long ? 1000 : 100,
@@ -45,6 +49,7 @@ function fixtureSample(leg, to, name, long) {
     sample.fault_code = "DOWNSTREAM_OFFLINE";
     sample.dst_connected = false;
     sample.dst_mbps = 0;
+    sample.egress_stats.status = "unavailable";
   } else if (name === "connected-overflow") {
     Object.assign(sample, { app_sent_pkts: 89, app_queue_drops: 9, app_send_errs: 2, queue_peak: 512 });
     sample.queue_drop_classes.connected_pkts = 9;
@@ -175,6 +180,7 @@ async function run() {
       assert.equal(await card.getByTestId("relay-bar").count(), hasBar ? 1 : 0);
       assert.ok(await card.evaluate((node) => node.scrollWidth <= node.clientWidth + 1), "card overflow " + name);
       if (name === "owner-waiting") {
+        await textMatches(page.getByTestId("network-egress").getByTestId("srt-drop-value"), "N/A");
         await textMatches(card.getByTestId("relay-queue"), "当前队列（快照）· 0/512");
         await textMatches(card.getByTestId("relay-queue"), "队列峰值（启动以来）· 512");
         await textMatches(card.getByTestId("relay-received"), "143,075");
@@ -197,12 +203,15 @@ async function run() {
       if (name === "large") await textMatches(card.getByTestId("relay-unknown"), "<0.01%");
       if (name === "legacy") await textMatches(card.getByTestId("relay-unclassified"), "3");
       if (name === "bonding") {
-        await textMatches(page.getByTestId("network-ingress").locator("dl").first(), "N/A");
+        await textMatches(page.getByTestId("network-ingress").getByTestId("srt-drop-value"), "N/A");
         await page.getByText("高级统计 · UDP、原生 SRT、Bonding 与 TS", { exact: true }).click();
         await page.getByText(/物理路径合计 20\.00 Mb\/s/).first().waitFor();
       }
       if (name === "normal") {
         await textMatches(page.getByTestId("ingress-ts"), "暂无有效 TS 观测");
+        await textMatches(page.getByTestId("network-ingress").locator("dl").first(), "0.40%");
+        await textMatches(page.getByTestId("network-ingress").locator("dl").first(), "0.50%");
+        await textMatches(page.getByTestId("network-egress").locator("dl").first(), "0.10%");
         await page.getByText("高级统计 · UDP、原生 SRT、Bonding 与 TS", { exact: true }).click();
         await page.getByText("· 启动以来 1 / 0", { exact: true }).first().waitFor();
         await page.getByText("高级统计 · UDP、原生 SRT、Bonding 与 TS", { exact: true }).click();

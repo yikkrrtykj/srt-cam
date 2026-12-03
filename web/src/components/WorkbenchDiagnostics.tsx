@@ -50,6 +50,15 @@ function Continuity({ points, ingress }: { points: ChannelSample[]; ingress: boo
 
 type Status = { label: string; cls: string };
 
+export function srtDropCount(sample: ChannelSample, ingress: boolean): number | null {
+  if (!sample.has_native_stats && !sample.timeline_bucket?.native_samples) return null;
+  const group = ingress ? sample.ingest_bonding : sample.egress_bonding;
+  if (group?.enabled) return group.native_group.group_drop_pkts ?? null;
+  const leg = ingress ? sample.ingest_stats : sample.egress_stats;
+  const drops = ingress ? sample.src_dropped : sample.dst_dropped;
+  return leg?.status === "ok" || drops > 0 ? drops : null;
+}
+
 export function NetworkDiagnostics({ samples, live, scope, sourceStatus, destinationStatus }: {
   samples: ChannelSample[];
   live: LegLiveView;
@@ -72,14 +81,17 @@ export function NetworkDiagnostics({ samples, live, scope, sourceStatus, destina
           const status = ingress ? sourceStatus : destinationStatus;
           const lost = points.reduce((n, p) => n + (ingress ? p.src_lost : p.dst_lost), 0);
           const retransmitted = points.reduce((n, p) => n + (ingress ? p.src_retrans : p.dst_retrans), 0);
-          const dropped = points.reduce((n, p) => n + (ingress ? p.src_dropped : p.dst_dropped), 0);
+          const drops = points.map((p) => srtDropCount(p, ingress));
+          const dropped = drops.length && drops.every((n): n is number => n !== null) ? drops.reduce((a, b) => a + b, 0) : null;
           const late = points.reduce((n, p) => n + (p.src_belated ?? 0), 0);
-          const comparable = points.length > 0 && points.every((p) =>
-            p.protocol_counters_version === 1 &&
+          const singleObserved = points.length > 0 && points.every((p) =>
             (ingress ? p.ingest_stats?.status : p.egress_stats?.status) === "ok" &&
             !(ingress ? p.ingest_bonding : p.egress_bonding)?.enabled);
+          const comparable = singleObserved && points.length === (samples.length || 1) && points.every((p) =>
+            p.protocol_counters_version === 1 &&
+            (!p.timeline_bucket || p.timeline_bucket.native_samples === p.timeline_bucket.samples));
           const denominator = points.reduce((n, p) => n + (ingress ? (p.src_protocol_packets ?? 0) + p.src_lost : p.dst_protocol_packets ?? 0), 0);
-          const measured = (n: number) => points.length ? count(n) : "N/A";
+          const measured = (n: number) => singleObserved ? count(n) : "N/A";
           const percentage = (n: number) => comparable && denominator > 0 ? relayPercent(n, denominator) : "N/A";
           const rtt = ingress ? s.src_rtt_ms : s.dst_rtt_ms;
           const rate = ingress ? s.src_mbps : s.dst_mbps;
@@ -94,11 +106,11 @@ export function NetworkDiagnostics({ samples, live, scope, sourceStatus, destina
             <dl className="tabular mt-1 grid grid-cols-2 gap-x-2 gap-y-1 text-[11px] text-[#d2d8e1]">
               <div className="flex min-w-0 flex-wrap items-baseline justify-between gap-x-1"><dt>{ingress ? "检测丢包" : "出站检测丢包"}</dt><dd>{measured(lost)} <small className="text-[#a4afbf]">({percentage(lost)})</small></dd></div>
               <div className="flex min-w-0 flex-wrap items-baseline justify-between gap-x-1"><dt>{ingress ? "重传接收" : "重传发送"}</dt><dd>{measured(retransmitted)} <small className="text-[#a4afbf]">({percentage(retransmitted)})</small></dd></div>
-              <div className="flex min-w-0 flex-wrap items-baseline justify-between gap-x-1"><dt>{ingress ? "SRT 接收丢弃" : "SRT 发送丢弃"}</dt><dd className={dropped > 0 ? "text-[#f87171]" : ""}>{measured(dropped)}</dd></div>
+              <div className="flex min-w-0 flex-wrap items-baseline justify-between gap-x-1"><dt>{ingress ? "SRT 接收丢弃" : "SRT 发送丢弃"}</dt><dd data-testid="srt-drop-value" className={dropped != null && dropped > 0 ? "text-[#f87171]" : ""}>{dropped == null ? "N/A" : count(dropped)}</dd></div>
               {ingress && <div className="flex min-w-0 flex-wrap items-baseline justify-between gap-x-1"><dt>迟到包</dt><dd>{measured(late)}</dd></div>}
             </dl>
             <div className="mt-1 text-[10px] text-[#a4afbf]">{scope}{" "}
-              <MetricInfo label="检测丢包与重传">丢包、重传、丢弃是各自的协议事件。同层级、同区间的普通 SRT 计数可计算比例。重传次数表示重传事件。</MetricInfo>
+              <MetricInfo label="检测丢包与重传">丢包、重传、丢弃是各自的协议事件。普通 SRT 显示同区间的检测计数。Bonding 仅显示可用的组级丢弃，成员路径数据见高级统计。</MetricInfo>
             </div>
             <div className="mt-1 text-[11px] text-[#a4afbf]">
               {ingress ? <>SRT 接收延迟设置 {ms(fresh && s.src_tsbpd_ms > 0 ? s.src_tsbpd_ms : undefined)} · 当前接收缓存时长 {ms(fresh ? s.src_buf_ms : undefined)} · 建议延迟参考 {ms(fresh && rtt > 0 ? rtt * 4 : undefined)}{" "}
