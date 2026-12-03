@@ -153,6 +153,11 @@ fn run_case(rtt_ms: u64, loss_per_mille: u64) {
         assert_eq!(received, MESSAGES);
     } else {
         assert!(dropped > 0, "nonzero loss profile did not exercise any packet loss");
+        // The fixture deliberately allows residual loss, but must detect a collapsed relay.
+        assert!(
+            received >= MESSAGES * 9 / 10,
+            "{rtt_ms}ms RTT, {loss_per_mille}‰ loss: only {received}/{MESSAGES} delivered"
+        );
     }
     drop(sender);
     engine.stop();
