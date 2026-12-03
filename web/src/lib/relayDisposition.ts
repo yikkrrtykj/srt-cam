@@ -1,0 +1,88 @@
+import type { ChannelSample } from "@/types";
+
+type State = "verified" | "mismatch" | "incomplete" | "unavailable" | "unsupported";
+
+export const relayRows = [
+  { key: "sent", label: "提交发送成功", color: "#58846e", detail: "VPS 已将媒体消息交给本机 SRT 发送接口。远端实际收流由接收端确认。" },
+  { key: "failed", label: "发送接口失败", color: "#ea7777" },
+  { key: "connected", label: "通流期间队列满导致丢弃", color: "#d96066" },
+  { key: "waiting", label: "等待拉流期间队列满导致丢弃", color: "#ae9857" },
+  { key: "unknown", label: "连接状态未知期间丢弃", color: "#778496" },
+  { key: "unclassified", label: "队列满导致丢弃（未分类）", color: "#687386", detail: "旧数据记录了队列丢弃总量，丢弃发生时的连接状态未知。" },
+  { key: "flush", label: "连接时清除旧数据", color: "#bda55c" },
+  { key: "shutdown", label: "引擎停止时丢弃", color: "#9b836d" },
+  { key: "closing", label: "区间结束时积压", color: "#567a99", detail: "区间结束时仍在队列等待或正在提交发送的消息。" },
+] as const;
+
+type Key = typeof relayRows[number]["key"];
+type Values = Record<Key, number | null>;
+const validCount = (value: number | null): value is number =>
+  typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+
+export function summarizeRelay(samples: ChannelSample[], bytes = false) {
+  const known = samples.filter((s) => s.app_conservation_known === true && s.has_native_stats);
+  const first = samples[0];
+  const last = samples.at(-1);
+  const open = first?.relay_interval_bounds;
+  const close = last?.relay_interval_bounds;
+  const sum = (f: (s: ChannelSample) => number | undefined, countZero = true) => {
+    const values = (countZero ? known : samples.filter((s) => s.has_native_stats))
+      .map(f).filter((n): n is number => typeof n === "number");
+    return !values.length && (!countZero || !known.length) ? null : values.reduce((a, b) => a + b, 0);
+  };
+  const classes = known.filter((s) => s.queue_drop_classes != null);
+  const classified = (f: (s: NonNullable<ChannelSample["queue_drop_classes"]>) => number) =>
+    classes.length ? classes.reduce((a, s) => a + f(s.queue_drop_classes!), 0) : null;
+  const beginning = open ? (bytes ? open.open_bytes : open.open_pkts) : null;
+  const ending = close ? (bytes ? close.close_bytes : close.close_pkts) : null;
+  const received = sum((s) => bytes ? s.app_rx_ok_bytes : s.app_rx_ok_pkts);
+  const dropped = sum((s) => bytes ? s.app_queue_drop_bytes : s.app_queue_drops);
+  const waiting = classified((x) => bytes ? x.waiting_bytes : x.waiting_pkts);
+  const connected = classified((x) => bytes ? x.connected_bytes : x.connected_pkts);
+  const unknown = classified((x) => bytes ? x.unknown_bytes : x.unknown_pkts);
+  const totals: Values = {
+    sent: sum((s) => bytes ? s.app_sent_bytes : s.app_sent_pkts, known.length > 0),
+    failed: sum((s) => bytes ? s.app_send_err_bytes : s.app_send_errs),
+    connected, waiting, unknown,
+    unclassified: dropped == null ? null : dropped - (waiting ?? 0) - (connected ?? 0) - (unknown ?? 0),
+    flush: sum((s) => bytes ? s.app_reconnect_flush_bytes : s.app_reconnect_flush_pkts),
+    shutdown: sum((s) => bytes ? s.app_shutdown_drop_bytes : s.app_shutdown_drop_pkts),
+    closing: ending,
+  };
+  const assigned = Object.values(totals).reduce<number>((acc, value) => acc + (value ?? 0), 0);
+  const available = received != null && beginning != null ? received + beginning : null;
+  const contiguous = known.length === samples.length && samples.every((s, i) => {
+    const b = s.relay_interval_bounds;
+    const previous = samples[i - 1]?.relay_interval_bounds;
+    if (!b || !s.app_interval_accounting || !s.instance_id || s.instance_id !== first.instance_id ||
+        s.timeline_bucket?.instance_changed || b.to_ms <= b.from_ms) return false;
+    return i === 0 || (previous?.to_ms === b.from_ms &&
+      previous.close_pkts === b.open_pkts && previous.close_bytes === b.open_bytes);
+  });
+
+  let state: State = "unavailable";
+  if (known.length) {
+    const intervalMismatch = samples.some((s) => {
+      const check = s.app_interval_accounting;
+      return check != null && (check.pkt_imbalance !== 0 || check.byte_imbalance !== 0);
+    });
+    if (!contiguous || !validCount(available) || !validCount(beginning) || !validCount(ending)) {
+      state = "incomplete";
+    } else if (intervalMismatch || !validCount(assigned) ||
+        Object.values(totals).some((value) => value !== null && !validCount(value)) ||
+        assigned !== available) {
+      state = "mismatch";
+    } else {
+      state = "verified";
+    }
+  } else if (samples.some((s) => s.has_native_stats)) {
+    state = "unsupported";
+  }
+
+  return { state, totals, beginning, received, assigned, available, dropped, from: open?.from_ms, to: close?.to_ms };
+}
+
+export function relayPercent(value: number, total: number): string {
+  const percent = (value / total) * 100;
+  return percent > 0 && percent < 0.01 ? "<0.01%" : percent.toFixed(2) + "%";
+}

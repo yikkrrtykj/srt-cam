@@ -97,7 +97,36 @@ export interface EngineLatencySample {
   queue_peak: number;
 }
 
+export interface QueueDropClasses {
+  waiting_pkts: number;
+  waiting_bytes: number;
+  connected_pkts: number;
+  connected_bytes: number;
+  unknown_pkts: number;
+  unknown_bytes: number;
+}
+
+export interface RelayIntervalBounds {
+  from_ms: number;
+  to_ms: number;
+  open_pkts: number;
+  open_bytes: number;
+  close_pkts: number;
+  close_bytes: number;
+}
+
+export interface ConnectionCounts {
+  source_success: number;
+  source_reconnect: number;
+  destination_success: number;
+  destination_reconnect: number;
+}
+
 export interface ChannelSample {
+  queue_drop_classes?: QueueDropClasses;
+  relay_interval_bounds?: RelayIntervalBounds;
+  connection_changes?: ConnectionCounts;
+  connection_totals?: ConnectionCounts;
   ts: number;
   node_id: string;
   channel_id: string;

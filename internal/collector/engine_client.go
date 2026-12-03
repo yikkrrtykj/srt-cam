@@ -21,6 +21,7 @@ var errInvalidEngineStats = errors.New("invalid srt-engine stats")
 // EngineStats matches the JSON payload returned by native Rust srt-engine `GET /v1/stats`.
 // All cumulative totals are monotonic per process instance_id and GET /v1/stats is strictly read-only.
 type EngineStats struct {
+	observedAtMs            int64
 	ProtocolCountersVersion uint8              `json:"protocol_counters_version"`
 	EngineVersion           string             `json:"engine_version"`
 	SRTVersion              string             `json:"srt_version"`
@@ -52,6 +53,8 @@ type EngineLegStats struct {
 	IsBonding            bool    `json:"is_bonding"`
 	BondingMode          string  `json:"bonding_mode"`
 	ReconnectsTotal      uint64  `json:"reconnects_total"`
+	ConnectionsTotal     *uint64 `json:"connections_total"`
+	ReconnectionsTotal   *uint64 `json:"reconnections_total"`
 	Mbps                 float64 `json:"mbps"`
 	LogicalMbps          float64 `json:"logical_mbps"`
 	PathMbps             float64 `json:"path_mbps"`
@@ -128,36 +131,37 @@ type EngineBondingMember struct {
 }
 
 type EngineAppStats struct {
-	LegacySentOKPkts    uint64 `json:"sent_ok_pkts"`
-	LegacySentOKBytes   uint64 `json:"sent_ok_bytes"`
-	LegacySendErrPkts   uint64 `json:"send_err_pkts"`
-	RxOKPkts            uint64 `json:"rx_ok_pkts"`
-	RxOKBytes           uint64 `json:"rx_ok_bytes"`
-	TxOKPkts            uint64 `json:"tx_ok_pkts"`
-	TxOKBytes           uint64 `json:"tx_ok_bytes"`
-	TxFailedPkts        uint64 `json:"tx_failed_pkts"`
-	TxFailedBytes       uint64 `json:"tx_failed_bytes"`
-	QueueDropPkts       uint64 `json:"queue_drop_pkts"`
-	QueueDropBytes      uint64 `json:"queue_drop_bytes"`
-	ReconnectFlushPkts  uint64 `json:"reconnect_flush_pkts"`
-	ReconnectFlushBytes uint64 `json:"reconnect_flush_bytes"`
-	ShutdownDropPkts    uint64 `json:"shutdown_drop_pkts"`
-	ShutdownDropBytes   uint64 `json:"shutdown_drop_bytes"`
-	QueuePendingPkts    uint64 `json:"queue_pending_pkts"`
-	QueuePendingBytes   uint64 `json:"queue_pending_bytes"`
-	InflightPkts        uint64 `json:"inflight_pkts"`
-	InflightBytes       uint64 `json:"inflight_bytes"`
-	RxErrorsTotal       uint64 `json:"rx_errors_total"`
-	ConnectErrorsTotal  uint64 `json:"connect_errors_total"`
-	QueueDepth          int    `json:"queue_depth"`
-	QueueCap            int    `json:"queue_cap"`
-	QueuePeak           int    `json:"queue_peak"`
-	ConservationOK      bool   `json:"conservation_ok"`
-	PktImbalance        int64  `json:"pkt_imbalance"`
-	ByteImbalance       int64  `json:"byte_imbalance"`
-	LastError           string `json:"last_error"`
-	LastRxError         string `json:"last_rx_error"`
-	LastConnectError    string `json:"last_connect_error"`
+	LegacySentOKPkts    uint64                  `json:"sent_ok_pkts"`
+	LegacySentOKBytes   uint64                  `json:"sent_ok_bytes"`
+	LegacySendErrPkts   uint64                  `json:"send_err_pkts"`
+	RxOKPkts            uint64                  `json:"rx_ok_pkts"`
+	RxOKBytes           uint64                  `json:"rx_ok_bytes"`
+	TxOKPkts            uint64                  `json:"tx_ok_pkts"`
+	TxOKBytes           uint64                  `json:"tx_ok_bytes"`
+	TxFailedPkts        uint64                  `json:"tx_failed_pkts"`
+	TxFailedBytes       uint64                  `json:"tx_failed_bytes"`
+	QueueDropPkts       uint64                  `json:"queue_drop_pkts"`
+	QueueDropBytes      uint64                  `json:"queue_drop_bytes"`
+	QueueDropClasses    *model.QueueDropClasses `json:"queue_drop_classes"`
+	ReconnectFlushPkts  uint64                  `json:"reconnect_flush_pkts"`
+	ReconnectFlushBytes uint64                  `json:"reconnect_flush_bytes"`
+	ShutdownDropPkts    uint64                  `json:"shutdown_drop_pkts"`
+	ShutdownDropBytes   uint64                  `json:"shutdown_drop_bytes"`
+	QueuePendingPkts    uint64                  `json:"queue_pending_pkts"`
+	QueuePendingBytes   uint64                  `json:"queue_pending_bytes"`
+	InflightPkts        uint64                  `json:"inflight_pkts"`
+	InflightBytes       uint64                  `json:"inflight_bytes"`
+	RxErrorsTotal       uint64                  `json:"rx_errors_total"`
+	ConnectErrorsTotal  uint64                  `json:"connect_errors_total"`
+	QueueDepth          int                     `json:"queue_depth"`
+	QueueCap            int                     `json:"queue_cap"`
+	QueuePeak           int                     `json:"queue_peak"`
+	ConservationOK      bool                    `json:"conservation_ok"`
+	PktImbalance        int64                   `json:"pkt_imbalance"`
+	ByteImbalance       int64                   `json:"byte_imbalance"`
+	LastError           string                  `json:"last_error"`
+	LastRxError         string                  `json:"last_rx_error"`
+	LastConnectError    string                  `json:"last_connect_error"`
 }
 
 type EngineTsCcStats struct {
@@ -331,6 +335,7 @@ func (t *EngineDeltaTracker) Apply(channelID string, cur EngineStats, sample *mo
 		sample.StatsStatus = "unavailable" // The new engine sampler has not produced its first tick.
 		return
 	}
+	cur.observedAtMs = fetchedMs
 	t.prev[channelID] = cur
 	sample.HasNativeStats = true
 	legStats := func(leg EngineLegStats) *model.LegTelemetry {
@@ -426,6 +431,32 @@ func (t *EngineDeltaTracker) Apply(channelID string, cur EngineStats, sample *mo
 	sample.AppSendErrBytes = delta(cur.App.TxFailedBytes, prev.App.TxFailedBytes)
 	sample.AppQueueDrops = delta(cur.App.QueueDropPkts, prev.App.QueueDropPkts)
 	sample.AppQueueDropBytes = delta(cur.App.QueueDropBytes, prev.App.QueueDropBytes)
+	if cur.App.QueueDropClasses != nil && hasPrev {
+		previous := prev.App.QueueDropClasses
+		if restarted {
+			previous = &model.QueueDropClasses{}
+		}
+		sample.QueueDropClasses = classifiedQueueDelta(cur.App.QueueDropClasses, previous, sample.AppQueueDrops, sample.AppQueueDropBytes)
+	}
+	sample.ConnectionTotals = connectionCounts(cur)
+	previousConnections := connectionCounts(prev)
+	if sample.ConnectionTotals != nil && hasPrev && (restarted || previousConnections != nil) {
+		if restarted {
+			previousConnections = &model.ConnectionCounts{}
+		}
+		cur := sample.ConnectionTotals
+		if cur.SourceSuccess >= previousConnections.SourceSuccess &&
+			cur.DestinationSuccess >= previousConnections.DestinationSuccess &&
+			cur.SourceReconnect >= previousConnections.SourceReconnect &&
+			cur.DestinationReconnect >= previousConnections.DestinationReconnect {
+			sample.ConnectionChanges = &model.ConnectionCounts{
+				SourceSuccess:        cur.SourceSuccess - previousConnections.SourceSuccess,
+				SourceReconnect:      cur.SourceReconnect - previousConnections.SourceReconnect,
+				DestinationSuccess:   cur.DestinationSuccess - previousConnections.DestinationSuccess,
+				DestinationReconnect: cur.DestinationReconnect - previousConnections.DestinationReconnect,
+			}
+		}
+	}
 	sample.AppReconnectFlushPkts = delta(cur.App.ReconnectFlushPkts, prev.App.ReconnectFlushPkts)
 	sample.AppReconnectFlushBytes = delta(cur.App.ReconnectFlushBytes, prev.App.ReconnectFlushBytes)
 	sample.AppShutdownDropPkts = delta(cur.App.ShutdownDropPkts, prev.App.ShutdownDropPkts)
@@ -437,8 +468,18 @@ func (t *EngineDeltaTracker) Apply(channelID string, cur EngineStats, sample *mo
 	sample.AppRxErrors = delta(cur.App.RxErrorsTotal, prev.App.RxErrorsTotal)
 	sample.AppConnectErrors = delta(cur.App.ConnectErrorsTotal, prev.App.ConnectErrorsTotal)
 	if !restarted && cur.InstanceID != "" && cur.InstanceID == prev.InstanceID && cur.App.monotonicSince(prev.App) {
-		pkts := int64(cur.App.QueuePendingPkts+cur.App.InflightPkts) - int64(prev.App.QueuePendingPkts+prev.App.InflightPkts)
-		bytes := int64(cur.App.QueuePendingBytes+cur.App.InflightBytes) - int64(prev.App.QueuePendingBytes+prev.App.InflightBytes)
+		bounds := &model.RelayIntervalBounds{
+			FromMs: prev.observedAtMs, ToMs: cur.observedAtMs,
+			OpenPkts:   int64(prev.App.QueuePendingPkts + prev.App.InflightPkts),
+			OpenBytes:  int64(prev.App.QueuePendingBytes + prev.App.InflightBytes),
+			ClosePkts:  int64(cur.App.QueuePendingPkts + cur.App.InflightPkts),
+			CloseBytes: int64(cur.App.QueuePendingBytes + cur.App.InflightBytes),
+		}
+		if bounds.FromMs > 0 && bounds.ToMs > bounds.FromMs {
+			sample.RelayIntervalBounds = bounds
+		}
+		pkts := bounds.ClosePkts - bounds.OpenPkts
+		bytes := bounds.CloseBytes - bounds.OpenBytes
 		sample.AppIntervalAccounting = &model.AppIntervalAccounting{
 			PendingDeltaPkts:  pkts,
 			PendingDeltaBytes: bytes,
@@ -621,6 +662,46 @@ func (t *EngineDeltaTracker) Apply(channelID string, cur EngineStats, sample *mo
 		tsCC += sample.EgressTS.CCErrors
 	}
 	sample.PeakTSCCErrors = tsCC
+}
+
+func classifiedQueueDelta(cur, prev *model.QueueDropClasses, pkts, bytes int64) *model.QueueDropClasses {
+	if prev == nil {
+		return nil
+	}
+	d := &model.QueueDropClasses{
+		WaitingPkts:    cur.WaitingPkts - prev.WaitingPkts,
+		WaitingBytes:   cur.WaitingBytes - prev.WaitingBytes,
+		ConnectedPkts:  cur.ConnectedPkts - prev.ConnectedPkts,
+		ConnectedBytes: cur.ConnectedBytes - prev.ConnectedBytes,
+		UnknownPkts:    cur.UnknownPkts - prev.UnknownPkts,
+		UnknownBytes:   cur.UnknownBytes - prev.UnknownBytes,
+	}
+	if d.WaitingPkts < 0 || d.ConnectedPkts < 0 || d.UnknownPkts < 0 ||
+		d.WaitingBytes < 0 || d.ConnectedBytes < 0 || d.UnknownBytes < 0 ||
+		d.WaitingPkts+d.ConnectedPkts+d.UnknownPkts != pkts ||
+		d.WaitingBytes+d.ConnectedBytes+d.UnknownBytes != bytes {
+		return nil
+	}
+	return d
+}
+
+func connectionCounts(s EngineStats) *model.ConnectionCounts {
+	in, out := s.Ingest, s.Egress
+	if in.ConnectionsTotal == nil || in.ReconnectionsTotal == nil ||
+		out.ConnectionsTotal == nil || out.ReconnectionsTotal == nil {
+		return nil
+	}
+	if *in.ConnectionsTotal != in.ReconnectsTotal || *out.ConnectionsTotal != out.ReconnectsTotal ||
+		*in.ReconnectionsTotal != in.ReconnectsTotal-min(in.ReconnectsTotal, 1) ||
+		*out.ReconnectionsTotal != out.ReconnectsTotal-min(out.ReconnectsTotal, 1) {
+		return nil
+	}
+	return &model.ConnectionCounts{
+		SourceSuccess:        int64(*in.ConnectionsTotal),
+		SourceReconnect:      int64(*in.ReconnectionsTotal),
+		DestinationSuccess:   int64(*out.ConnectionsTotal),
+		DestinationReconnect: int64(*out.ReconnectionsTotal),
+	}
 }
 
 func (a EngineAppStats) monotonicSince(b EngineAppStats) bool {

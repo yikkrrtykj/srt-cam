@@ -139,10 +139,14 @@ func DiagnoseChannel(
 	// 3. Separate fault classes — never conflate app-layer, SRT group/protocol, TS continuity, or Bonding member path faults!
 
 	// 3a. Application-layer media delivery / queue / rx errors (normal reconnect live-edge flush is NOT an error)
-	if sample.AppSendErrs > 0 || sample.AppQueueDrops > 0 || sample.AppRxErrors > 0 || sample.AppConnectErrors > 0 {
+	queueDrops := sample.AppQueueDrops
+	if sample.QueueDropClasses != nil {
+		queueDrops -= sample.QueueDropClasses.WaitingPkts
+	}
+	if sample.AppSendErrs > 0 || queueDrops > 0 || sample.AppRxErrors > 0 || sample.AppConnectErrors > 0 {
 		return model.FaultAppEgressError, "app",
-			fmt.Sprintf("%s应用层转发异常 · 发包失败 %d / 队列溢出 %d / 连接错 %d / 接收错 %d",
-				tag, sample.AppSendErrs, sample.AppQueueDrops, sample.AppConnectErrors, sample.AppRxErrors)
+			fmt.Sprintf("%sVPS 转发异常 · 发送接口失败 %d / 通流或状态未知时丢弃 %d / 连接失败 %d / 接收接口错误 %d",
+				tag, sample.AppSendErrs, queueDrops, sample.AppConnectErrors, sample.AppRxErrors)
 	}
 
 	// 3b. SRT protocol / group-level degradation (under Bonding, SrcDropped/DstDropped are native group-level drops)

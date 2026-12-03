@@ -11,7 +11,7 @@ use crate::fps::{FpsReader, TsFpsMeter};
 use crate::http_api::{HttpApiDeps, HttpApiServer};
 use crate::latency::LatencyTracker;
 use crate::preview::PreviewHub;
-use crate::ring::RingQueue;
+use crate::ring::{ReceiverState, RingQueue};
 use crate::srt::{
     connect_live_caller, create_live_listener, ensure_srt_started, recv_msg_raw, send_msg_raw,
     srt_version_string, state_raw, SocketOpts, SrtEpoll, SrtSocket,
@@ -494,6 +494,7 @@ fn run_egress_session(
 
     // Flush stale queued backlog when egress connects so decoder starts at live edge,
     // recording exact flushed pkts/bytes into reconnect_flush_* for full conservation.
+    ring.set_receiver_state(ReceiverState::Unknown);
     let (flushed_pkts, flushed_bytes) = ring.flush_for_reconnect();
     ring.clear_egress_errors();
     egress_ts.reset_session();
@@ -518,6 +519,7 @@ fn run_egress_session(
         telemetry.on_egress_connected(raw_fd, peer_ip, encrypted, is_group, bonding_mode, buf_inspect);
         *slot = Some(sock);
     }
+    ring.set_receiver_state(ReceiverState::Connected);
 
     while !shutdown.load(Ordering::Relaxed) {
         let st = state_raw(raw_fd);
@@ -561,6 +563,7 @@ fn run_egress_session(
         }
     }
 
+    ring.set_receiver_state(ReceiverState::Waiting);
     let finished_sock = {
         let mut slot = active_egress.write().unwrap();
         slot.take()

@@ -19,6 +19,10 @@ import (
 type v4ExtBlob struct {
 	AppIntervalAccounting   *model.AppIntervalAccounting `json:"app_interval_accounting,omitempty"`
 	AppConservationKnown    bool                         `json:"app_conservation_known,omitempty"`
+	QueueDropClasses        *model.QueueDropClasses      `json:"queue_drop_classes,omitempty"`
+	RelayIntervalBounds     *model.RelayIntervalBounds   `json:"relay_interval_bounds,omitempty"`
+	ConnectionChanges       *model.ConnectionCounts      `json:"connection_changes,omitempty"`
+	ConnectionTotals        *model.ConnectionCounts      `json:"connection_totals,omitempty"`
 	ProtocolCountersVersion int                          `json:"protocol_counters_version,omitempty"`
 	SrcProtocolPackets      int64                        `json:"src_protocol_packets,omitempty"`
 	DstProtocolPackets      int64                        `json:"dst_protocol_packets,omitempty"`
@@ -50,6 +54,10 @@ func encodeV4Ext(c model.ChannelSample) string {
 	b := v4ExtBlob{
 		AppIntervalAccounting:   c.AppIntervalAccounting,
 		AppConservationKnown:    c.AppConservationKnown,
+		QueueDropClasses:        c.QueueDropClasses,
+		RelayIntervalBounds:     c.RelayIntervalBounds,
+		ConnectionChanges:       c.ConnectionChanges,
+		ConnectionTotals:        c.ConnectionTotals,
 		ProtocolCountersVersion: c.ProtocolCountersVersion,
 		SrcProtocolPackets:      c.SrcProtocolPackets,
 		DstProtocolPackets:      c.DstProtocolPackets,
@@ -91,6 +99,10 @@ func decodeV4Ext(raw string, c *model.ChannelSample) {
 	if err := json.Unmarshal([]byte(raw), &b); err != nil {
 		return
 	}
+	c.QueueDropClasses = b.QueueDropClasses
+	c.RelayIntervalBounds = b.RelayIntervalBounds
+	c.ConnectionChanges = b.ConnectionChanges
+	c.ConnectionTotals = b.ConnectionTotals
 	c.ProtocolCountersVersion = b.ProtocolCountersVersion
 	c.SrcProtocolPackets = b.SrcProtocolPackets
 	c.DstProtocolPackets = b.DstProtocolPackets
@@ -478,16 +490,17 @@ WITH samples AS (
 	WHERE node_id = ? AND channel_id = ? AND ts >= ? AND ts <= ?
 ), ranked AS (
 	SELECT sample_row, bucket_ts,
+		FIRST_VALUE(sample_row) OVER (PARTITION BY bucket_ts ORDER BY ts, sample_row) AS first_row,
 		FIRST_VALUE(sample_row) OVER (PARTITION BY bucket_ts ORDER BY ts DESC, sample_row DESC) AS latest_row,
 		FIRST_VALUE(sample_row) OVER (PARTITION BY bucket_ts ORDER BY fault_rank DESC, ts DESC, sample_row DESC) AS fault_row
 	FROM samples
 ), bucket_samples AS (
-	SELECT r.latest_row, r.fault_row, r.bucket_ts, s.*,
+	SELECT r.first_row, r.latest_row, r.fault_row, r.bucket_ts, s.*,
 		CASE WHEN json_valid(s.v4_ext_json) THEN s.v4_ext_json ELSE '{}' END AS ext
 	FROM ranked AS r
 	JOIN channel_samples AS s ON s.rowid = r.sample_row
 ), aggregate AS MATERIALIZED (
-	SELECT bucket_ts, MIN(latest_row) AS latest_row, MIN(fault_row) AS fault_row, COUNT(*) AS sample_count,
+	SELECT bucket_ts, MIN(first_row) AS first_row, MIN(latest_row) AS latest_row, MIN(fault_row) AS fault_row, COUNT(*) AS sample_count,
 		SUM(has_native_stats) AS native_count,
 		COUNT(DISTINCT NULLIF(instance_id, '')) > 1 AS changed_instance,
 		COALESCE(AVG(CASE WHEN has_native_stats <> 0 THEN src_mbps END), 0) AS src_rate,
@@ -530,6 +543,20 @@ WITH samples AS (
 		SUM(COALESCE(json_extract(ext, '$.egress_ts.null_packets'), 0)) AS egress_null_packets,
 		SUM(COALESCE(json_extract(ext, '$.egress_ts.non_ts_payloads'), 0)) AS egress_non_ts_payloads,
 		SUM(COALESCE(json_extract(ext, '$.egress_ts.partial_ts_bytes'), 0)) AS egress_partial_ts_bytes,
+		COUNT(json_extract(ext, '$.queue_drop_classes')) AS queue_drop_classes_samples,
+		SUM(COALESCE(json_extract(ext, '$.queue_drop_classes.waiting_pkts'), 0)) AS queue_drop_classes_waiting_pkts,
+		SUM(COALESCE(json_extract(ext, '$.queue_drop_classes.waiting_bytes'), 0)) AS queue_drop_classes_waiting_bytes,
+		SUM(COALESCE(json_extract(ext, '$.queue_drop_classes.connected_pkts'), 0)) AS queue_drop_classes_connected_pkts,
+		SUM(COALESCE(json_extract(ext, '$.queue_drop_classes.connected_bytes'), 0)) AS queue_drop_classes_connected_bytes,
+		SUM(COALESCE(json_extract(ext, '$.queue_drop_classes.unknown_pkts'), 0)) AS queue_drop_classes_unknown_pkts,
+		SUM(COALESCE(json_extract(ext, '$.queue_drop_classes.unknown_bytes'), 0)) AS queue_drop_classes_unknown_bytes,
+		COUNT(json_extract(ext, '$.connection_changes')) AS connection_changes_samples,
+		SUM(COALESCE(json_extract(ext, '$.connection_changes.source_success'), 0)) AS connection_changes_source_success,
+		SUM(COALESCE(json_extract(ext, '$.connection_changes.source_reconnect'), 0)) AS connection_changes_source_reconnect,
+		SUM(COALESCE(json_extract(ext, '$.connection_changes.destination_success'), 0)) AS connection_changes_destination_success,
+		SUM(COALESCE(json_extract(ext, '$.connection_changes.destination_reconnect'), 0)) AS connection_changes_destination_reconnect,
+		COUNT(json_extract(ext, '$.relay_interval_bounds')) AS bounded_samples,
+		SUM(json_extract(ext, '$.relay_interval_bounds.to_ms') - json_extract(ext, '$.relay_interval_bounds.from_ms')) AS bounded_duration,
 		COUNT(json_extract(ext, '$.app_interval_accounting')) AS interval_samples,
 		SUM(json_extract(ext, '$.app_interval_accounting.pending_delta_pkts')) AS interval_pending_delta_pkts,
 		SUM(json_extract(ext, '$.app_interval_accounting.pending_delta_bytes')) AS interval_pending_delta_bytes,
@@ -551,6 +578,17 @@ SELECT a.bucket_ts, l.node_id, l.channel_id, l.mode, l.process_state, l.restart_
 	json_set(CASE WHEN json_valid(l.v4_ext_json) THEN l.v4_ext_json ELSE '{}' END, '$.app_shutdown_drop_pkts', a.shutdown_pkts, '$.app_shutdown_drop_bytes', a.shutdown_bytes,
 		'$.src_protocol_packets', a.src_protocol_packets, '$.dst_protocol_packets', a.dst_protocol_packets,
 		'$.protocol_counters_version', a.protocol_counters_version,
+		'$.queue_drop_classes', json(CASE WHEN a.queue_drop_classes_samples > 0 THEN json_object('waiting_pkts', a.queue_drop_classes_waiting_pkts, 'waiting_bytes', a.queue_drop_classes_waiting_bytes, 'connected_pkts', a.queue_drop_classes_connected_pkts, 'connected_bytes', a.queue_drop_classes_connected_bytes, 'unknown_pkts', a.queue_drop_classes_unknown_pkts, 'unknown_bytes', a.queue_drop_classes_unknown_bytes) END),
+		'$.connection_changes', json(CASE WHEN a.connection_changes_samples = a.sample_count THEN json_object('source_success', a.connection_changes_source_success, 'source_reconnect', a.connection_changes_source_reconnect, 'destination_success', a.connection_changes_destination_success, 'destination_reconnect', a.connection_changes_destination_reconnect) END),
+		'$.relay_interval_bounds', json(CASE WHEN a.bounded_samples = a.sample_count AND NOT a.changed_instance
+			AND a.bounded_duration = json_extract(l.v4_ext_json, '$.relay_interval_bounds.to_ms') - json_extract(o.v4_ext_json, '$.relay_interval_bounds.from_ms')
+			THEN json_object(
+				'from_ms', json_extract(o.v4_ext_json, '$.relay_interval_bounds.from_ms'),
+				'to_ms', json_extract(l.v4_ext_json, '$.relay_interval_bounds.to_ms'),
+				'open_pkts', json_extract(o.v4_ext_json, '$.relay_interval_bounds.open_pkts'),
+				'open_bytes', json_extract(o.v4_ext_json, '$.relay_interval_bounds.open_bytes'),
+				'close_pkts', json_extract(l.v4_ext_json, '$.relay_interval_bounds.close_pkts'),
+				'close_bytes', json_extract(l.v4_ext_json, '$.relay_interval_bounds.close_bytes')) END),
 		'$.app_interval_accounting', json(CASE WHEN a.interval_samples = a.sample_count AND NOT a.changed_instance
 			THEN json_object('pending_delta_pkts', a.interval_pending_delta_pkts, 'pending_delta_bytes', a.interval_pending_delta_bytes, 'pkt_imbalance', a.interval_pkt_imbalance, 'byte_imbalance', a.interval_byte_imbalance) END)),
 	a.sample_count, a.native_count, l.ts, f.ts, a.changed_instance,
@@ -578,6 +616,7 @@ SELECT a.bucket_ts, l.node_id, l.channel_id, l.mode, l.process_state, l.restart_
 		'partial_ts_bytes', a.egress_partial_ts_bytes) END
 FROM aggregate AS a
 JOIN channel_samples AS l ON l.rowid = a.latest_row
+JOIN channel_samples AS o ON o.rowid = a.first_row
 JOIN channel_samples AS f ON f.rowid = a.fault_row
 ORDER BY a.bucket_ts ASC`, bucket, bucket, nodeID, channelID, fromTS, toTS)
 	}

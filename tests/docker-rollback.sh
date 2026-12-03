@@ -176,7 +176,7 @@ start_camd "$new_camd"
 check_engines "$old_engine_id" srt-engine/4.0.0
 send_media new-control-old-engine
 SRT_CAM_ENGINE_IMAGE="$new_engine" docker compose -p "$project" -f "$compose" up -d --no-build --pull never
-check_engines "$new_engine_id" srt-engine/4.0.1
+check_engines "$new_engine_id" srt-engine/4.0.2
 send_media upgraded
 
 docker rm -f srt-camd
@@ -197,7 +197,7 @@ send_media rolled-back
 
 start_camd "$new_camd"
 SRT_CAM_ENGINE_IMAGE="$new_engine" docker compose -p "$project" -f "$compose" up -d --no-build --pull never
-check_engines "$new_engine_id" srt-engine/4.0.1
+check_engines "$new_engine_id" srt-engine/4.0.2
 send_media upgraded-again
 check_telemetry_isolation
 docker rm -f srt-camd

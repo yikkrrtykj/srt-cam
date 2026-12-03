@@ -7,7 +7,7 @@
 # - Control plane (srt-camd) runs separately via systemd so restarting it never drops live media.
 
 x-srt-engine-base: &srt-engine-base
-  image: ${SRT_CAM_ENGINE_IMAGE:-local-srt-engine:v4.0.1}
+  image: ${SRT_CAM_ENGINE_IMAGE:-local-srt-engine:v4.0.2}
   pull_policy: never
   network_mode: "host"
   restart: unless-stopped
