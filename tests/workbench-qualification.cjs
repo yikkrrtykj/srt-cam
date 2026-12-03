@@ -82,6 +82,17 @@ function fixtureSample(leg, to, name, long) {
   } else if (name === "restart") {
     delete sample.relay_interval_bounds;
     sample.instance_id = "fixture-restarted";
+  } else if (name === "bonding") {
+    sample.ingest_path_mbps = 20;
+    sample.protocol_counters_version = 1;
+    sample.src_protocol_packets = 100;
+    sample.src_lost = 2;
+    sample.ingest_stats = { status: "ok" };
+    sample.ingest_bonding = {
+      enabled: true, direction: "ingest", mode: "broadcast", valid: true,
+      native_group: { supported: false }, path_total_mbps: 20, path_total_dropped: 2,
+      members: [],
+    };
   } else if (name === "mismatch") {
     sample.app_interval_accounting.pkt_imbalance = 1;
     sample.app_sent_pkts--;
@@ -132,6 +143,7 @@ async function run() {
       ["legacy", "区间数据不完整", false], ["unsupported", "当前引擎版本不支持", false],
       ["stale", "暂无有效数据", false], ["restart", "区间数据不完整", false],
       ["mismatch", "收发数据存在差异", false], ["large", "校验通过", true],
+      ["bonding", "校验通过", true],
     ];
     for (const [name, verdict, hasBar] of cases) {
       const narrow = name === "large";
@@ -173,6 +185,8 @@ async function run() {
         await card.getByText("高级详情", { exact: true }).click();
         await card.getByRole("button", { name: "显示字节数" }).click();
         await textMatches(card.getByTestId("relay-formula"), "144,760 = 138,180 + 6,580");
+        await page.getByText("高级统计 · UDP、原生 SRT、Bonding 与 TS", { exact: true }).click();
+        await page.getByText("· 启动以来 2 / 1", { exact: true }).waitFor();
       }
       if (name === "connected-overflow") {
         await textMatches(card.getByTestId("relay-connected"), "9");
@@ -180,8 +194,16 @@ async function run() {
       }
       if (name === "large") await textMatches(card.getByTestId("relay-unknown"), "<0.01%");
       if (name === "legacy") await textMatches(card.getByTestId("relay-unclassified"), "3");
+      if (name === "bonding") {
+        await textMatches(page.getByTestId("network-ingress").locator("dl").first(), "N/A");
+        await page.getByText("高级统计 · UDP、原生 SRT、Bonding 与 TS", { exact: true }).click();
+        await page.getByText(/物理路径合计 20\.00 Mb\/s/).first().waitFor();
+      }
       if (name === "normal") {
         await textMatches(page.getByTestId("ingress-ts"), "暂无有效 TS 观测");
+        await page.getByText("高级统计 · UDP、原生 SRT、Bonding 与 TS", { exact: true }).click();
+        await page.getByText("· 启动以来 1 / 0", { exact: true }).first().waitFor();
+        await page.getByText("高级统计 · UDP、原生 SRT、Bonding 与 TS", { exact: true }).click();
         await card.scrollIntoViewIfNeeded();
         await page.screenshot({ path: join(output, "01-v402-desktop.png") });
         await page.getByRole("button", { name: "1小时", exact: true }).click();

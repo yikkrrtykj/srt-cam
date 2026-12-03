@@ -29,6 +29,8 @@ jobs:
         run: |
           npm ci
           npm run build
+      - name: Test relay disposition arithmetic
+        run: node --experimental-strip-types --test tests/workbench-disposition.mjs
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod

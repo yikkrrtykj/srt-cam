@@ -20,17 +20,17 @@ const validCount = (value: number | null): value is number =>
   typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 
 export function summarizeRelay(samples: ChannelSample[], bytes = false) {
-  const known = samples.filter((s) => s.app_conservation_known === true && s.has_native_stats);
+  const observed = samples.filter((s) => s.has_native_stats || (s.timeline_bucket?.native_samples ?? 0) > 0);
+  const known = observed.filter((s) => s.app_conservation_known === true);
   const first = samples[0];
   const last = samples.at(-1);
   const open = first?.relay_interval_bounds;
   const close = last?.relay_interval_bounds;
-  const sum = (f: (s: ChannelSample) => number | undefined, countZero = true) => {
-    const values = (countZero ? known : samples.filter((s) => s.has_native_stats))
-      .map(f).filter((n): n is number => typeof n === "number");
-    return !values.length && (!countZero || !known.length) ? null : values.reduce((a, b) => a + b, 0);
+  const sum = (f: (s: ChannelSample) => number | undefined) => {
+    const values = observed.map(f).filter((n): n is number => typeof n === "number");
+    return !values.length && !known.length ? null : values.reduce((a, b) => a + b, 0);
   };
-  const classes = known.filter((s) => s.queue_drop_classes != null);
+  const classes = observed.filter((s) => s.queue_drop_classes != null);
   const classified = (f: (s: NonNullable<ChannelSample["queue_drop_classes"]>) => number) =>
     classes.length ? classes.reduce((a, s) => a + f(s.queue_drop_classes!), 0) : null;
   const beginning = open ? (bytes ? open.open_bytes : open.open_pkts) : null;
@@ -41,7 +41,7 @@ export function summarizeRelay(samples: ChannelSample[], bytes = false) {
   const connected = classified((x) => bytes ? x.connected_bytes : x.connected_pkts);
   const unknown = classified((x) => bytes ? x.unknown_bytes : x.unknown_pkts);
   const totals: Values = {
-    sent: sum((s) => bytes ? s.app_sent_bytes : s.app_sent_pkts, known.length > 0),
+    sent: sum((s) => bytes ? s.app_sent_bytes : s.app_sent_pkts),
     failed: sum((s) => bytes ? s.app_send_err_bytes : s.app_send_errs),
     connected, waiting, unknown,
     unclassified: dropped == null ? null : dropped - (waiting ?? 0) - (connected ?? 0) - (unknown ?? 0),
@@ -55,13 +55,15 @@ export function summarizeRelay(samples: ChannelSample[], bytes = false) {
     const b = s.relay_interval_bounds;
     const previous = samples[i - 1]?.relay_interval_bounds;
     if (!b || !s.app_interval_accounting || !s.instance_id || s.instance_id !== first.instance_id ||
-        s.timeline_bucket?.instance_changed || b.to_ms <= b.from_ms) return false;
+        (s.timeline_bucket && (s.timeline_bucket.instance_changed ||
+          s.timeline_bucket.native_samples !== s.timeline_bucket.samples)) ||
+        b.to_ms <= b.from_ms) return false;
     return i === 0 || (previous?.to_ms === b.from_ms &&
       previous.close_pkts === b.open_pkts && previous.close_bytes === b.open_bytes);
   });
 
   let state: State = "unavailable";
-  if (known.length) {
+  if (known.length || observed.some((s) => s.relay_interval_bounds || s.queue_drop_classes)) {
     const intervalMismatch = samples.some((s) => {
       const check = s.app_interval_accounting;
       return s.relay_interval_bounds?.any_mismatch === true ||
@@ -76,7 +78,7 @@ export function summarizeRelay(samples: ChannelSample[], bytes = false) {
     } else {
       state = "verified";
     }
-  } else if (samples.some((s) => s.has_native_stats)) {
+  } else if (observed.length) {
     state = "unsupported";
   }
 

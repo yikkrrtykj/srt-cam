@@ -486,12 +486,15 @@ fn disconnected_receiver_overflow_reconnect_flush_and_strict_conservation() {
 
 #[test]
 fn connected_egress_burst_classifies_real_queue_overflow() {
-    let mut engine = EngineHandle::start(test_engine_config(1)).expect("start engine");
+    let mut cfg = test_engine_config(8);
+    cfg.sndbuf_bytes = 65_536;
+    let mut engine = EngineHandle::start(cfg).expect("start engine");
     let sender = connect_live_caller(
         &[engine.ingest_addr()], BondingMode::None, &test_client_opts(),
     ).expect("connect sender");
+    let receive_opts = SocketOpts { rcvbuf_bytes: 65_536, ..test_client_opts() };
     let receiver = connect_live_caller(
-        &[engine.egress_listen_addr().unwrap()], BondingMode::None, &test_client_opts(),
+        &[engine.egress_listen_addr().unwrap()], BondingMode::None, &receive_opts,
     ).expect("connect receiver");
     let api = engine.api_addr();
     assert!(wait_until(Duration::from_secs(3), || {
@@ -501,7 +504,7 @@ fn connected_egress_burst_classifies_real_queue_overflow() {
 
     // Keep the live receive socket connected but leave it unread during the burst.
     let packet = make_mpegts_video_datagram(0, &[0, 3, 1, 2]);
-    for _ in 0..4 {
+    for _ in 0..6 {
         for _ in 0..256 {
             sender.send_msg(&packet).expect("send burst");
         }

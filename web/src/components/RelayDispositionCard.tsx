@@ -87,7 +87,7 @@ export function RelayDispositionCard({ samples, live, label }: {
         <span data-testid="relay-verdict" className={state === "mismatch" ? "text-[#f87171]" : state === "verified" ? "text-[#83ad94]" : "text-[#9da8b9]"}>
           区间 · {labels[state]}
         </span>
-        {from != null && to != null && <span className="ml-2 tabular text-[#9da8b9]">边界 {formatTime(from / 1000)}–{formatTime(to / 1000)}</span>}
+        {from != null && to != null && <span className="ml-2 tabular text-[#9da8b9]">实际采样边界 {formatTime(from / 1000)}–{formatTime(to / 1000)}</span>}
       </div>
       <details className="mt-2 text-[11px] text-[#aeb8c7]">
         <summary className="cursor-pointer">高级详情</summary>
@@ -105,6 +105,8 @@ export function RelayDispositionCard({ samples, live, label }: {
           <span>在途字节 · {fresh && s.app_conservation_known ? formatBytes(s.app_inflight_bytes ?? 0) : "N/A"}</span>
           <span>引擎实例 ID · {s.instance_id || "N/A"}</span>
           <span>进程累计 · {processCheck}</span>
+          {fresh && s.app_conservation_known && !s.app_conservation_ok &&
+            <span>差异 · {s.app_pkt_imbalance ?? "N/A"} 消息 / {s.app_byte_imbalance ?? "N/A"} 字节</span>}
         </div>
       </details>
     </section>
