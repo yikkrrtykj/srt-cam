@@ -89,6 +89,10 @@ export function RelayDispositionCard({ samples, live, label }: {
         </span>
         {from != null && to != null && <span className="ml-2 tabular text-[#9da8b9]">实际采样边界 {formatTime(from / 1000)}–{formatTime(to / 1000)}</span>}
       </div>
+      <div className="mt-2 flex flex-wrap gap-x-3 gap-y-1 text-[11px] text-[#aeb8c7]" data-testid="relay-queue">
+        <span>当前队列（快照）· {fresh && s.queue_cap != null ? (s.queue_depth ?? 0) + "/" + s.queue_cap : "N/A"}</span>
+        <span>队列峰值（启动以来）· {fresh && s.queue_cap != null ? s.queue_peak ?? 0 : "N/A"}</span>
+      </div>
       <details className="mt-2 text-[11px] text-[#aeb8c7]">
         <summary className="cursor-pointer">高级详情</summary>
         <div className="mt-1 flex flex-wrap items-baseline gap-x-2">
@@ -98,8 +102,6 @@ export function RelayDispositionCard({ samples, live, label }: {
           {bytes && received != null && <span>收到流量 {formatBytes(received)}</span>}
         </div>
         <div className="mt-1 flex flex-wrap gap-x-3">
-          <span>当前队列 · {fresh ? (s.queue_depth ?? 0) + "/" + (s.queue_cap ?? "N/A") : "N/A"}</span>
-          <span>队列峰值（启动以来）· {fresh ? s.queue_peak ?? "N/A" : "N/A"}</span>
           <span>在途消息 · {fresh && s.app_conservation_known ? s.app_inflight_pkts ?? 0 : "N/A"}</span>
           <span>队列等待字节 · {fresh && s.app_conservation_known ? formatBytes(s.app_queue_pending_bytes ?? 0) : "N/A"}</span>
           <span>在途字节 · {fresh && s.app_conservation_known ? formatBytes(s.app_inflight_bytes ?? 0) : "N/A"}</span>

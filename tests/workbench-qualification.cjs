@@ -175,6 +175,8 @@ async function run() {
       assert.equal(await card.getByTestId("relay-bar").count(), hasBar ? 1 : 0);
       assert.ok(await card.evaluate((node) => node.scrollWidth <= node.clientWidth + 1), "card overflow " + name);
       if (name === "owner-waiting") {
+        await textMatches(card.getByTestId("relay-queue"), "当前队列（快照）· 0/512");
+        await textMatches(card.getByTestId("relay-queue"), "队列峰值（启动以来）· 512");
         await textMatches(card.getByTestId("relay-received"), "143,075");
         await textMatches(card.getByTestId("relay-sent"), "97.11%");
         await textMatches(card.getByTestId("relay-waiting"), "3,625");
