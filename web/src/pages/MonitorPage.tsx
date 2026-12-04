@@ -26,6 +26,7 @@ import {
   resolveNodeHost,
 } from "@/api";
 import { RouteThumbnail } from "@/components/RouteThumbnail";
+import { StreamOverview } from "@/components/BroadcastStatistics";
 import { TelemetryChartsAndStats } from "@/components/TelemetryChartsAndStats";
 import { DiagnosisPanel } from "@/components/DiagnosisPanel";
 import { ChannelLogsPanel } from "@/components/ChannelLogsPanel";
@@ -40,7 +41,7 @@ import { cn } from "@/lib/utils";
 import { copyToClipboard } from "@/lib/clipboard";
 
 type ViewMode = "workbench" | "multiviewer";
-type SubTab = "realtime" | "diagnosis" | "logs";
+type SubTab = "realtime" | "diagnosis" | "technical" | "logs";
 type FilterMode = "all" | "alerts" | "venue_to_hub" | "hub_to_venue";
 
 interface Props {
@@ -335,9 +336,6 @@ export function MonitorPage({
       ? activeGroup.legs[legIdx < activeGroup.legs.length ? legIdx : 0]
       : undefined;
   const activeStatus = activeGroup ? groupStatusMeta(activeGroup) : null;
-  const activeFps = formatVideoFps(activeLeg);
-  const activeAudio = formatAudioSummary(activeLeg);
-  const activeLoss = channelLossSummary(activeLeg);
   const hostAddr = activeLeg ? resolveNodeHost(overview.nodes, activeLeg.node_id) : "";
   const pushUrl = activeLeg ? `srt://${hostAddr}:${activeLeg.in_port}` : "";
   const pullUrl = activeLeg ? `srt://${hostAddr}:${activeLeg.out_port}` : "";
@@ -518,14 +516,14 @@ export function MonitorPage({
         /* ================================================================
            WORKBENCH: MASTER-DETAIL DIAGNOSTICS & LIVE TELEMETRY
            ================================================================ */
-        <div className="flex-1 flex min-h-0 overflow-hidden">
+        <div className="flex min-h-0 flex-1 flex-col overflow-hidden md:flex-row">
           {/* Left Signal List Sidebar */}
-          <aside className="w-[268px] shrink-0 border-r border-[#1E222B] bg-[#0D0F12] flex flex-col min-h-0">
+          <aside className="flex min-h-0 w-full shrink-0 flex-col border-b border-[#1E222B] bg-[#0D0F12] md:w-52 md:border-r md:border-b-0 xl:w-[238px]">
             <div className="flex items-center justify-between px-3 py-2 text-[11px] text-[#6B7485] border-b border-[#191D25]">
               <span>信号列表 ({filtered.length})</span>
               <span className="hidden sm:inline">↑↓ 切换</span>
             </div>
-            <div className="flex-1 overflow-y-auto p-2 space-y-1">
+            <div className="flex max-h-28 min-w-0 flex-1 gap-1 overflow-auto p-2 md:block md:max-h-none md:space-y-1">
               {filtered.length === 0 ? (
                 <div className="py-8 text-center text-[12px] text-[#6B7485]">无匹配信号</div>
               ) : (
@@ -542,7 +540,7 @@ export function MonitorPage({
                       type="button"
                       onClick={() => onSelectGroupId(g.id)}
                       className={cn(
-                        "w-full flex items-center gap-2.5 rounded-md border p-2 text-left transition-colors cursor-pointer",
+                        "flex min-w-44 items-center gap-2 rounded-md border p-2 text-left transition-colors cursor-pointer md:w-full md:min-w-0",
                         selected
                           ? "border-[#323846] bg-[#181B22]"
                           : "border-transparent bg-transparent hover:bg-[#14171D]"
@@ -581,12 +579,12 @@ export function MonitorPage({
           </aside>
 
           {/* Right Focus Workspace */}
-          <div className="flex-1 min-w-0 overflow-y-auto p-4 lg:p-5 space-y-4 bg-[#0A0B0D]">
+          <div className="flex-1 min-w-0 overflow-y-auto p-2 lg:p-3 space-y-2 bg-[#0A0B0D]">
             {activeGroup && activeLeg && activeStatus && (
               <>
                 {/* Signal Focus Header Card */}
                 <div className="rounded-lg border border-[#232730] bg-[#111316] overflow-hidden">
-                  <div className="p-4 flex flex-col lg:flex-row lg:items-center gap-4">
+                  <div className="p-3 flex flex-col lg:flex-row lg:items-center gap-3">
                     {/* 16:9 Preview Monitor */}
                     <RouteThumbnail leg={activeLeg} label={activeGroup.name} variant="hero" />
 
@@ -597,9 +595,6 @@ export function MonitorPage({
                           <h1 className="text-[16px] font-semibold tracking-tight text-[#F1F3F6]">
                             {activeGroup.name}
                           </h1>
-                          <StatusBadge tone={activeStatus.tone} showDot>
-                            {activeStatus.label}
-                          </StatusBadge>
                           {activeGroup.legs.length > 1 && (
                             <span className="text-[11px] text-[#98A1B0]">制作端切换与最终画面连续性未知</span>
                           )}
@@ -673,50 +668,7 @@ export function MonitorPage({
                         </div>
                       </div>
 
-                      {/* 6 Clean Hardware KPI Readouts */}
-                      <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-6 gap-3">
-                        <KpiCell
-                          label="入站码率"
-                          value={activeLeg.sample.src_mbps.toFixed(1)}
-                          unit="Mb/s"
-                        />
-                        <KpiCell
-                          label="出站码率"
-                          value={activeLeg.sample.dst_mbps.toFixed(1)}
-                          unit="Mb/s"
-                        />
-                        <KpiCell
-                          label="视频"
-                          value={activeFps.text}
-                          sub={activeFps.metaText}
-                        />
-                        <KpiCell
-                          label="音频"
-                          value={activeAudio.text}
-                          sub={activeAudio.metaText}
-                          tone={activeAudio.tone === "warn" ? "warn" : "neutral"}
-                        />
-                        <KpiCell
-                          label="丢包率"
-                          value={activeLoss.text}
-                          tone={
-                            activeLoss.tone === "crit"
-                              ? "crit"
-                              : activeLoss.tone === "warn"
-                              ? "warn"
-                              : "neutral"
-                          }
-                        />
-                        <KpiCell
-                          label="往返时延"
-                          value={
-                            activeLeg.sample.src_rtt_ms > 0
-                              ? activeLeg.sample.src_rtt_ms.toFixed(0)
-                              : "-"
-                          }
-                          unit={activeLeg.sample.src_rtt_ms > 0 ? "ms" : ""}
-                        />
-                      </div>
+                      <StreamOverview group={activeGroup} leg={activeLeg} />
 
                       {/* Copyable Push & Pull SRT Addresses */}
                       <div className="flex flex-wrap items-center gap-2">
@@ -740,11 +692,12 @@ export function MonitorPage({
 
                   {/* Sub-Navigation Bar: Realtime | Diagnosis | Logs + Leg Switcher + Reset */}
                   <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#1E222B] bg-[#13161B] px-4">
-                    <div className="flex items-center gap-6" role="tablist">
+                    <div className="flex flex-wrap items-center gap-x-4" role="tablist">
                       {(
                         [
                           { id: "realtime", label: "实时监看" },
                           { id: "diagnosis", label: "历史趋势" },
+                          { id: "technical", label: "Diagnostics" },
                           { id: "logs", label: "通信记录" },
                         ] as const
                       ).map((t) => (
@@ -810,12 +763,11 @@ export function MonitorPage({
                 </div>
 
                 {/* Inline Workspace Body — ZERO Page Jumps */}
-                {subTab === "realtime" && (
+                {(subTab === "realtime" || subTab === "technical") && (
                   <TelemetryChartsAndStats
                     group={activeGroup}
-                    nodes={overview.nodes}
                     legIdx={legIdx}
-                    layout="wide"
+                    technical={subTab === "technical"}
                   />
                 )}
                 {subTab === "diagnosis" && (
@@ -1160,46 +1112,6 @@ function FilterPill({
     >
       {children}
     </button>
-  );
-}
-
-function KpiCell({
-  label,
-  value,
-  unit,
-  sub,
-  tone = "neutral",
-}: {
-  label: string;
-  value: string;
-  unit?: string;
-  sub?: string;
-  tone?: "neutral" | "warn" | "crit";
-}) {
-  return (
-    <div className="min-w-0">
-      <div className="text-[11px] text-[#757E8F]">{label}</div>
-      <div className="mt-0.5 flex items-baseline gap-1">
-        <span
-          className={cn(
-            "tabular text-[18px] font-semibold tracking-tight leading-none",
-            tone === "crit"
-              ? "text-[#F87171]"
-              : tone === "warn"
-              ? "text-[#FBBF24]"
-              : "text-[#F1F3F6]"
-          )}
-        >
-          {value}
-        </span>
-        {unit && <span className="text-[11.5px] text-[#7C8596]">{unit}</span>}
-      </div>
-      {sub && (
-        <div className="tabular mt-1 truncate text-[10.5px] text-[#7C8596] leading-tight">
-          {sub}
-        </div>
-      )}
-    </div>
   );
 }
 

@@ -102,6 +102,33 @@ function fixtureSample(leg, to, name, long) {
     sample.app_interval_accounting.pkt_imbalance = 1;
     sample.app_sent_pkts--;
   }
+  if (process.env.SRT_V404_FIXTURES) {
+    if (["idle", "source-listening", "connected-idle"].includes(name)) {
+      Object.assign(sample, { src_lost: 0, src_retrans: 0, dst_lost: 0, dst_retrans: 0,
+        src_mbps: 0, dst_mbps: 0, src_protocol_packets: 0, dst_protocol_packets: 0,
+        app_rx_ok_pkts: 0, app_sent_pkts: 0, src_connected: name === "connected-idle", dst_connected: name === "connected-idle",
+        fault_code: name === "idle" ? "IDLE_EXPECTED_OFF" : name === "source-listening" ? "UPSTREAM_OFFLINE" : "HEALTHY" });
+      if (name === "source-listening") sample.connection_totals.source_success = 0;
+    }
+    if (name === "send-failure") { sample.app_send_errs = 3; sample.app_sent_pkts -= 3; }
+    if (name === "input-drop" || name === "multiple") sample.src_dropped = 4;
+    if (name === "output-drop" || name === "multiple") sample.dst_dropped = 9;
+    if (name === "input-rtt") Object.assign(sample, {src_rtt_ms: 180, fault_code: "UPSTREAM_DEGRADED", fault_summary: "Input RTT changed with input bitrate."});
+    if (name === "output-buffer") Object.assign(sample, {dst_buf_ms: 400, fault_code: "DOWNSTREAM_DEGRADED", fault_summary: "Output send buffer is growing."});
+    if (name === "source-interrupt") Object.assign(sample, {src_connected: false, src_mbps: 0, fault_code: "UPSTREAM_OFFLINE"});
+    if (name === "receiver-disconnect") Object.assign(sample, {dst_connected: false, dst_mbps: 0, fault_code: "DOWNSTREAM_OFFLINE"});
+    const ts = cc => ({has_ts_lock: true, ts_packets: 900, cc_errors: cc, sync_errors: 0, tei_errors: 0, active_pids: 4});
+    if (name === "input-ts") { sample.ingest_ts = ts(3); sample.egress_ts = ts(3); }
+    if (name === "output-ts") { sample.ingest_ts = ts(0); sample.egress_ts = ts(3); }
+    if (name === "bonding") {
+      const member = (token, lost) => ({token, status: "connected", mbps: 10, rtt_ms: 80, rtt_valid: true, valid: true, lost, dropped: 0});
+      const groupStats = {...sample.ingest_bonding, group_state: "degraded", direction: "ingest",
+        native_group: {supported: true, valid: true, unique_mbps: 10, unique_pkts: 1000, unique_bytes: 1316000, group_drop_pkts: 0},
+        members: [member(1, 0), member(2, 60)]};
+      sample.ingest_bonding = groupStats;
+      sample.egress_bonding = {...groupStats, direction: "egress", group_state: "connected"};
+    }
+  }
   const size = 1316;
   sample.app_rx_ok_bytes = sample.app_rx_ok_pkts * size;
   sample.app_sent_bytes = sample.app_sent_pkts * size;
@@ -161,11 +188,11 @@ function historyPoint(sample, name) {
 
 async function routeFixture(page, ov, group, leg, name) {
   const to = Math.floor(Date.now() / 1000);
-  const active = { ...group, legs: [{ ...leg, sample: fixtureSample(leg, to, name, false) }] };
+  const active = { ...group, ...(process.env.SRT_V404_FIXTURES ? { enabled: true, expected_active: name !== "idle" } : {}), legs: [{ ...leg, sample: fixtureSample(leg, to, name, false) }] };
   const live = { ...ov, groups: [active] };
   await page.route("**/api/v1/overview", (route) => route.fulfill({ json: live }));
   await page.route("**/api/v1/stream", (route) => route.fulfill({
-    contentType: "text/event-stream", body: "event: overview\ndata: " + JSON.stringify(live) + "\n\n",
+    contentType: "text/event-stream", body: "retry: 60000\nevent: overview\ndata: " + JSON.stringify(live) + "\n\n",
   }));
   await page.route("**/api/v1/timeline/**", (route) => {
     const params = new URL(route.request().url()).searchParams;
@@ -320,14 +347,16 @@ async function run() {
   }
 }
 
-run().catch((error) => {
-  console.error(error);
-  process.exitCode = 1;
-}).finally(async () => {
+async function stop() {
   await Promise.all(processes.map(async (child) => {
     if (child.exitCode === null && child.signalCode === null) {
       child.kill();
       await once(child, "exit");
     }
   }));
-});
+}
+module.exports = {start, stop, workbench, routeFixture, textMatches};
+if (require.main === module) run().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+}).finally(stop);

@@ -98,3 +98,9 @@
     display: none !important;
   }
 }
+
+.workbench-table { width: 100%; table-layout: fixed; font-size: 12px; line-height: 1.3; font-variant-numeric: tabular-nums; }
+.workbench-table :is(th, td) { padding: 4px 8px; overflow-wrap: anywhere; border-bottom: 1px solid #222731; }
+.workbench-table th { text-align: left; font-weight: 500; color: #bac4d1; }
+.workbench-table td, .workbench-table th:not(:first-child) { text-align: right; }
+.workbench-table th:first-child { width: 42%; }

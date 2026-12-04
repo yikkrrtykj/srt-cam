@@ -42,4 +42,3 @@ SRT 百分比仅用于同一引擎实例、同一普通 SRT 契约且全部样�
 | Socket Buffer Requested / Effective | `src_buf_req_bytes` / `src_buf_eff_bytes`、`dst_buf_req_bytes` / `dst_buf_eff_bytes`；`buf_capped` | 无同义项 | 字节 · Current | 操作系统套接字容量，与 SRT 缓冲时间不同。 |
 
 SRT-CAM 仅观测本机接收、内部转发和发送。远端接收、解码、Corrupted Frames、SDI 输出以及制作端实际切换需要现场确认。
-

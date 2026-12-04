@@ -209,6 +209,7 @@ export interface ChannelSample {
   dst_nak_count: number;
   dst_bytes?: number;
   dst_buf_ms?: number;
+  dst_tsbpd_ms?: number;
   dst_link_bw_mbps?: number;
   dst_max_bw_mbps?: number;
   dst_reconnects?: number;

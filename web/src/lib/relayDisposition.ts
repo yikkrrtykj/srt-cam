@@ -70,9 +70,11 @@ export function summarizeRelay(samples: ChannelSample[], bytes = false) {
       return s.relay_interval_bounds?.any_mismatch === true ||
         (check != null && (check.pkt_imbalance !== 0 || check.byte_imbalance !== 0));
     });
-    if (!contiguous || !validCount(available) || !validCount(beginning) || !validCount(ending)) {
+    if (intervalMismatch) {
+      state = "mismatch";
+    } else if (!contiguous || !validCount(available) || !validCount(beginning) || !validCount(ending)) {
       state = "incomplete";
-    } else if (intervalMismatch || !validCount(assigned) ||
+    } else if (!validCount(assigned) ||
         Object.values(totals).some((value) => value !== null && !validCount(value)) ||
         assigned !== available) {
       state = "mismatch";

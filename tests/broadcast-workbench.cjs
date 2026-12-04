@@ -1,0 +1,184 @@
+const assert = require("node:assert/strict");
+const { mkdir, writeFile } = require("node:fs/promises");
+const { join } = require("node:path");
+const { chromium } = require(process.env.PLAYWRIGHT_PACKAGE);
+const { start, stop, workbench, routeFixture, textMatches } = require("./workbench-qualification.cjs");
+
+const out = process.env.WORKBENCH_EVIDENCE;
+const cases = [
+  "normal", "idle", "source-listening", "connected-idle", "owner-waiting", "connected-overflow", "send-failure",
+  "input-recovery", "input-drop", "output-drop", "input-rtt", "output-buffer", "input-ts", "output-ts", "source-interrupt",
+  "receiver-disconnect", "opening-and-ending", "history-group", "bonding", "multiple", "history-partial-clean",
+  "history-partial-error", "history-mixed", "legacy", "unsupported", "restart", "mismatch", "large", "stale", "no-decoder",
+];
+
+async function run() {
+  await mkdir(out, { recursive: true });
+  const candidate = await start(process.env.SRT_CAMD, 18892);
+  const before = await start(process.env.SRT_V402_CAMD, 18895);
+  const v403 = await start(process.env.SRT_V403_CAMD, 18896);
+  const ov = await fetch(candidate + "/api/v1/overview").then((r) => r.json());
+  const group = ov.groups.find((g) => g.legs.length);
+  assert.ok(group, "demo must include an available route");
+  const leg = group.legs[0];
+  const browser = await chromium.launch({ channel: "chrome", headless: true });
+  const perf = [];
+  try {
+    for (const [label, origin] of [["v402", before], ["v403", v403], ["v404", candidate]]) {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const page = await browser.newPage({ viewport: { width: 1920, height: 1080 } });
+        const calls = { api: 0, timeline: 0, sse: 0 };
+        page.on("request", r => {
+          if (r.url().includes("/api/v1/")) calls.api++;
+          if (r.url().includes("/api/v1/timeline/")) calls.timeline++;
+          if (r.url().includes("/api/v1/stream")) calls.sse++;
+        });
+        await routeFixture(page, ov, group, leg, "normal");
+        const started = performance.now();
+        await workbench(page, origin);
+        const card = page.getByTestId("relay-disposition");
+        await textMatches(card.getByTestId("relay-received"), "100");
+        const renderMs = performance.now() - started;
+        if (attempt === 0 && label !== "v403") {
+          await page.screenshot({ path: join(out, label + "-same-fixture-1920.png"), fullPage: true });
+        }
+        const load = await page.evaluate(() => {
+          const nav = performance.getEntriesByType("navigation")[0];
+          return { domContentLoadedMs: nav.domContentLoadedEventEnd, loadMs: nav.loadEventEnd,
+            paint: Object.fromEntries(performance.getEntriesByType("paint").map(p => [p.name, p.startTime])) };
+        });
+        assert.equal(calls.sse, 1, label + " SSE subscriptions");
+        assert.equal(calls.timeline, 1, label + " initial timeline queries");
+        perf.push({ label, attempt, renderMs, ...calls, ...load });
+        await page.close();
+      }
+    }
+
+    for (const [width, height] of [[1920,1080],[2560,1440],[1280,720],[390,860]]) {
+      const page = await browser.newPage({ viewport: { width, height } });
+      await routeFixture(page, ov, group, leg, "normal");
+      await workbench(page, candidate);
+      await textMatches(page.getByTestId("relay-received"), "100");
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1), "page overflow at width " + width);
+      await page.screenshot({ path: join(out, "normal-" + width + ".png"), fullPage: true });
+      await page.close();
+    }
+
+    for (const name of cases) {
+      const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+      const errors = [];
+      let timelines = 0;
+      let subscriptions = 0;
+      page.on("pageerror", e => errors.push(e.message));
+      page.on("request", r => {
+        if (r.url().includes("/api/v1/timeline/")) timelines++;
+        if (r.url().includes("/api/v1/stream")) subscriptions++;
+      });
+      await routeFixture(page, ov, group, leg, name);
+      await workbench(page, candidate);
+      const card = page.getByTestId("relay-disposition");
+      const findings = page.getByTestId("fault-diagnostics");
+      const input = page.getByTestId("network-ingress");
+      const output = page.getByTestId("network-egress");
+      await page.waitForResponse(r => r.url().includes("/api/v1/timeline/"), { timeout: 200 }).catch(() => {});
+      await card.waitFor();
+      const verifyNow = async (locator, value) => textMatches(locator, value);
+      const verified = !["idle", "source-listening", "connected-idle", "restart", "stale", "mismatch", "legacy", "unsupported",
+        "history-partial-clean", "history-partial-error"].includes(name);
+      if (verified) await card.getByTestId("relay-bar").waitFor();
+      else assert.equal(await card.getByTestId("relay-bar").count(), 0, name);
+      assert.equal(await page.getByTestId("broadcast-statistics").locator("details, summary").count(), 0);
+      assert.ok(await card.evaluate(node => node.scrollWidth <= node.clientWidth + 1), name + " relay overflow");
+      if (name === "normal") {
+        await verifyNow(input, "0.40%");
+        await verifyNow(input, "0.50%");
+        await verifyNow(output, "0.10%");
+        await verifyNow(page.getByTestId("ingress-ts"), /^N\/A$/);
+        await verifyNow(page.getByTestId("partial-data"), "Partial Data");
+        await page.getByRole("button", { name: "1小时", exact: true }).click();
+        await verifyNow(card.getByTestId("relay-received"), "1,000");
+        assert.equal(timelines, 2);
+        await page.screenshot({ path: join(out, "history-1h.png"), fullPage: true });
+      }
+      if (name === "owner-waiting") {
+        await verifyNow(output.getByTestId("srt-drop-value"), "N/A");
+        await verifyNow(card, "0 / 512");
+        await verifyNow(card, "512 / 512");
+        await verifyNow(card.getByTestId("relay-received"), "143,075");
+        await verifyNow(card.getByTestId("relay-sent"), "97.11%");
+        await verifyNow(card.getByTestId("relay-waiting"), "3,625");
+      }
+      if (name === "connected-overflow") {
+        await verifyNow(card.getByTestId("relay-connected"), "9");
+        await verifyNow(card.getByTestId("relay-failed"), "2");
+        await verifyNow(findings, "Relay Queue Pressure");
+      }
+      if (name === "opening-and-ending" || name === "owner-waiting" || name === "normal") {
+        const requests = timelines;
+        await page.getByRole("tab", { name: "Diagnostics" }).click();
+        const tech = page.getByTestId("technical-diagnostics");
+        await tech.waitFor();
+        assert.equal(await tech.locator("details, summary").count(), 0);
+        assert.equal(timelines, requests, "Diagnostics shares the selected-range request");
+        assert.equal(subscriptions, 1);
+        if (name === "opening-and-ending") {
+          await verifyNow(tech, "10 + 100 → 105 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 5");
+          await verifyNow(tech, "13,160 + 131,600 → 138,180 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 6,580");
+          await verifyNow(tech, "2 / 1");
+          await page.screenshot({ path: join(out, "diagnostics.png"), fullPage: true });
+        }
+        if (name === "owner-waiting") await verifyNow(tech, "0 + 143,075 → 138,938 + 0 + 0 + 3,625 + 0 + 0 + 512 + 0 + 0");
+        if (name === "normal") await verifyNow(tech, "1 / 0");
+        await page.getByRole("tab", { name: "实时监看" }).click();
+        assert.equal(timelines, requests, "Returning to the workbench reuses range and data");
+      }
+      if (name === "large") await verifyNow(card.getByTestId("relay-unknown"), "<0.01%");
+      if (name === "legacy") await verifyNow(card.getByTestId("relay-unclassified"), "3");
+      if (name === "mismatch") await verifyNow(card, "Accounting Mismatch");
+      if (name === "history-group") {
+        for (const label of ["1小时", "24小时"]) {
+          await page.getByRole("button", { name: label, exact: true }).click();
+          await verifyNow(input, /Historical Group Drops\s*25/);
+          await verifyNow(output, /Historical Group Drops\s*25/);
+        }
+      }
+      if (name === "history-mixed") {
+        await verifyNow(input, /Lost Packets\s*13\s*N\/A/);
+        await verifyNow(input.getByTestId("srt-drop-value"), /1\s*N\/A/);
+        await verifyNow(input, /Historical Group Drops\s*7/);
+      }
+      if (name.startsWith("history-partial-")) {
+        await verifyNow(input, /Lost Packets\s*4\s*N\/A/);
+        await verifyNow(input.getByTestId("srt-drop-value"), /2\s*N\/A/);
+        await verifyNow(output, /Historical Group Drops\s*6/);
+        await verifyNow(page.getByTestId("ingress-ts"), name.endsWith("error") ? /^3$/ : /^0$/);
+        await verifyNow(findings, name.endsWith("error") ? "Media Integrity Error" : "已观测数据未见异常，部分时段缺少统计");
+      }
+      if (name === "bonding") {
+        await verifyNow(input.getByTestId("srt-drop-value"), "N/A");
+        await verifyNow(page.getByTestId("bonding-statistics"), "Path 1");
+        await verifyNow(findings, "Bonding Path Degradation");
+      }
+      const expected = { "send-failure": "Relay Send Failure", "input-recovery": "Loss / Retransmission Observed",
+        "input-drop": "Input Network Degradation", "output-drop": "Output Network Degradation",
+        "input-rtt": "Input Network Degradation", "output-buffer": "Output Network Degradation",
+        "input-ts": "Media Integrity Error", "output-ts": "Media Integrity Error", "receiver-disconnect": "Destination Disconnected",
+        "source-interrupt": "Source Stream Interruption", "stale": "Insufficient Telemetry", "connected-idle": "No media at the observed points" };
+      if (expected[name]) await verifyNow(findings, expected[name]);
+      if (name === "multiple") {
+        await verifyNow(findings, "Input Network Degradation");
+        await verifyNow(findings, "Output Network Degradation");
+      }
+      if (name === "input-recovery" || name === "idle" || name === "source-listening") assert.equal(await findings.locator(".text-red-400").count(), 0);
+      if (name === "no-decoder") await page.getByText("Remote playback must be verified at the decoder.").waitFor();
+      await page.screenshot({ path: join(out, "fixture-" + name + ".png"), fullPage: true });
+      assert.deepEqual(errors, [], name);
+      await page.close();
+      console.log("Broadcast browser fixture passed:", name);
+    }
+    await writeFile(join(out, "browser-performance.json"), JSON.stringify(perf, null, 2));
+  } finally {
+    await browser.close();
+  }
+}
+run().catch(err => { console.error(err); process.exitCode = 1; }).finally(stop);
