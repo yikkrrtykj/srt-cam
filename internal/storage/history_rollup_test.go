@@ -93,7 +93,7 @@ func TestHistoryRollupParityAndInvalidation(t *testing.T) {
 
 	late := timelineSample(start+4, key.channel)
 	late.SrcPackets = 699
-	if err := s.InsertSamples(ctx, model.HostSample{Timestamp: start+3602, NodeID: key.node}, []model.ChannelSample{late}); err != nil {
+	if err := s.InsertSamples(ctx, model.HostSample{Timestamp: start + 3602, NodeID: key.node}, []model.ChannelSample{late}); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.db.QueryRow("SELECT count(*) FROM history_rollup_v1 WHERE bucket_ts = ?", late.Timestamp).Scan(&covered); err != nil || covered != 0 {

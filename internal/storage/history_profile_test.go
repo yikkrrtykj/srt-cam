@@ -145,7 +145,7 @@ func TestHistoryQueryPlan(t *testing.T) {
 		{"legacy", channelBucketsSQL, []any{95, 95, "node", "bench", from, to}},
 		{"sql", historyBucketsSQL, []any{95, 95, "node", "bench", from, to}},
 	} {
-		rows, err := s.db.Query("EXPLAIN QUERY PLAN " + q.sql, q.args...)
+		rows, err := s.db.Query("EXPLAIN QUERY PLAN "+q.sql, q.args...)
 		if err != nil {
 			t.Fatal(err)
 		}
