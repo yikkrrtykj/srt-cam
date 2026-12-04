@@ -39,39 +39,73 @@ func BenchmarkHistoryQualification(b *testing.B) {
 	}
 	for _, window := range []int64{300, 3600, span} {
 		for _, strategy := range []string{"legacy", "sql", "go-stream"} {
-		b.Run(fmt.Sprintf("%s/%ds", strategy, window), func(b *testing.B) {
-			b.ReportAllocs()
-			for i := 0; i < b.N; i++ {
-				var packets int64
-				if strategy == "go-stream" {
-					var err error
-					packets, err = measureGoStream(ctx, store, start, start+window-1)
-					if err != nil {
-						b.Fatal(err)
+			b.Run(fmt.Sprintf("%s/%ds", strategy, window), func(b *testing.B) {
+				b.ReportAllocs()
+				for i := 0; i < b.N; i++ {
+					var packets int64
+					if strategy == "go-stream" {
+						var err error
+						packets, err = measureGoStream(ctx, store, start, start+window-1)
+						if err != nil {
+							b.Fatal(err)
+						}
+					} else {
+						query := channelBucketsSQL
+						if strategy == "sql" {
+							query = historyBucketsSQL
+						}
+						rows, err := store.queryChannelTimeline(ctx, "node", "bench", start, start+window-1, 900, query)
+						if err != nil {
+							b.Fatal(err)
+						}
+						for _, r := range rows {
+							packets += r.SrcPackets
+						}
 					}
-				} else {
-					query := channelBucketsSQL
-					if strategy == "sql" {
-						query = historyBucketsSQL
+					b.StopTimer()
+					if packets != window/2*100 {
+						b.Fatalf("%ds packet total=%d", window, packets)
 					}
-					rows, err := store.queryChannelTimeline(ctx, "node", "bench", start, start+window-1, 900, query)
-					if err != nil {
-						b.Fatal(err)
-					}
-					for _, r := range rows {
-						packets += r.SrcPackets
-					}
+					b.StartTimer()
 				}
-				b.StopTimer()
-				if packets != window/2*100 {
-					b.Fatalf("%ds packet total=%d", window, packets)
-				}
-				b.StartTimer()
-			}
-		})
+			})
+		}
 	}
 }
 
+// This prototype measures indexed row transfer, JSON decode and bucket
+// accumulation for a subset of the contract, so it is a lower bound for Go.
+func measureGoStream(ctx context.Context, store *Store, from, to int64) (int64, error) {
+	rows, err := store.db.QueryContext(ctx, "SELECT ts, src_packets, v4_ext_json FROM channel_samples WHERE node_id = 'node' AND channel_id = 'bench' AND ts BETWEEN ? AND ? ORDER BY ts, rowid", from, to)
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+	width := max(int64(1), (to-from)/900)
+	var packets, groupDrops int64
+	var epoch, bucketPackets int64
+	for rows.Next() {
+		var ts, n int64
+		var ext string
+		if err := rows.Scan(&ts, &n, &ext); err != nil {
+			return 0, err
+		}
+		if next := ts / width; next != epoch {
+			packets += bucketPackets
+			epoch, bucketPackets = next, 0
+		}
+		bucketPackets += n
+		var sample model.ChannelSample
+		decodeV4Ext(ext, &sample)
+		if group := sample.EgressBonding; group != nil && group.NativeGroup.GroupDropPkts != nil {
+			groupDrops += *group.NativeGroup.GroupDropPkts
+		}
+	}
+	if groupDrops <= 0 {
+		return 0, fmt.Errorf("fixture contained no group evidence")
+	}
+	return packets + bucketPackets, rows.Err()
+}
 
 func TestHistoryQueryPlan(t *testing.T) {
 	if os.Getenv("SRT_HISTORY_QUALIFY") == "" {
