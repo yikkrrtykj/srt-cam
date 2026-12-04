@@ -3,6 +3,7 @@
 set -euo pipefail
 
 base_commit=${1:?Provide the exact V4.0.0 commit to qualify against}
+compat_commit=${2:?Provide the exact V4.0.1 commit for mixed-version qualification}
 root=$(git rev-parse --show-toplevel)
 scratch=$(mktemp -d)
 project="srt-cam-qualification"
@@ -23,6 +24,7 @@ cleanup() {
     docker compose -p "$project" -f "$compose" down >/dev/null 2>&1 || true
   fi
   git -C "$root" worktree remove --force "$scratch/base" >/dev/null 2>&1 || true
+  git -C "$root" worktree remove --force "$scratch/compat" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
 
@@ -34,6 +36,7 @@ for name in srt-camd srt-cam{1..10}; do
 done
 qualified_docker=1
 git -C "$root" worktree add --detach "$scratch/base" "$base_commit"
+git -C "$root" worktree add --detach "$scratch/compat" "$compat_commit"
 mkdir "$state" "$config"
 cp "$root/deploy/event-sheet.example.json" "$config/event-sheet.json"
 
@@ -41,10 +44,12 @@ old_camd=srt-camd:qualification-v4.0.0
 candidate=$(git -C "$root" rev-parse --short=12 HEAD)
 new_camd="srt-camd:qualification-$candidate"
 new_engine="local-srt-engine:qualification-$candidate"
+compat_engine=local-srt-engine:qualification-v4.0.1
 docker compose -p "$project" -f "$old_compose" build srt-cam1
 docker build -f "$scratch/base/deploy/Dockerfile.camd" -t "$old_camd" "$scratch/base"
 docker build -f "$root/deploy/Dockerfile.camd" -t "$new_camd" "$root"
 SRT_CAM_ENGINE_IMAGE="$new_engine" docker compose -p "$project" -f "$compose" build srt-cam1
+docker build -f "$scratch/compat/deploy/Dockerfile.engine" -t "$compat_engine" "$scratch/compat"
 old_engine_id=$(docker image inspect --format '{{.Id}}' local-srt-engine:v4)
 new_engine_id=$(docker image inspect --format '{{.Id}}' "$new_engine")
 [[ "$old_engine_id" != "$new_engine_id" ]]
@@ -175,9 +180,15 @@ old_count=$(sqlite3 "$scratch/backup/telemetry.db" 'SELECT COUNT(*) FROM channel
 start_camd "$new_camd"
 check_engines "$old_engine_id" srt-engine/4.0.0
 send_media new-control-old-engine
+wait_for_channel '.engine_version == "srt-engine/4.0.0" and .stats_status == "ok" and .connection_totals == null and .queue_drop_classes == null'
+SRT_CAM_ENGINE_IMAGE="$compat_engine" docker compose -p "$project" -f "$compose" up -d --no-build --pull never
+check_engines "$(docker image inspect --format '{{.Id}}' "$compat_engine")" srt-engine/4.0.1
+send_media new-control-v401-engine
+wait_for_channel '.engine_version == "srt-engine/4.0.1" and .stats_status == "ok" and .app_conservation_known and .connection_totals == null and .queue_drop_classes == null'
 SRT_CAM_ENGINE_IMAGE="$new_engine" docker compose -p "$project" -f "$compose" up -d --no-build --pull never
-check_engines "$new_engine_id" srt-engine/4.0.1
+check_engines "$new_engine_id" srt-engine/4.0.2
 send_media upgraded
+wait_for_channel '.engine_version == "srt-engine/4.0.2" and .stats_status == "ok" and .connection_totals != null and .queue_drop_classes != null'
 
 docker rm -f srt-camd
 mv "$state" "$scratch/after-upgrade"
@@ -197,7 +208,7 @@ send_media rolled-back
 
 start_camd "$new_camd"
 SRT_CAM_ENGINE_IMAGE="$new_engine" docker compose -p "$project" -f "$compose" up -d --no-build --pull never
-check_engines "$new_engine_id" srt-engine/4.0.1
+check_engines "$new_engine_id" srt-engine/4.0.2
 send_media upgraded-again
 check_telemetry_isolation
 docker rm -f srt-camd

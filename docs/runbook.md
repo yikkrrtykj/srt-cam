@@ -27,7 +27,7 @@
   - `ingest_bonding.native_group.group_drop_pkts_total` 记录本机组接收弃包。成员断链和成员弃包表示物理冗余能力下降。确认组级统计有效后再读取其结果。出站画面需由远端接收端确认。
 
 ### 中转节点、应用层守恒与内部耗时（`socket_buf` / `app` / `latency` / 宿主机 UDP）
-- **应用层收发守恒核验**：确认 `app.conservation_ok == true`（`pkt_imbalance == 0` 且 `byte_imbalance == 0`），满足：
+- **VPS 中转去向与收发数据校验**：确认 `app.conservation_ok == true`（`pkt_imbalance == 0` 且 `byte_imbalance == 0`），满足：
   `rx_ok = tx_ok + tx_failed + queue_drop + reconnect_flush + shutdown_drop + queue_pending + inflight`。
 - **`app.tx_failed_pkts` 或 `app.queue_drop_pkts` 增长**：查看 `app.last_error` 与 `app.queue_depth / app.queue_cap`（峰值 `queue_peak`），分别核对本机 SRT 发送失败和有界队列溢出。结合连接状态、发送错误与队列增长判断原因。
 - **`app.reconnect_flush_pkts` 增长**：表示新拉流端接入时清空队列中过旧的历史积压包以追齐直播边缘，属于**正常保护行为**，不代表发送错误。
@@ -140,3 +140,12 @@ SRT_BENCH_CHANNELS=10 SRT_BENCH_MBPS=20 SRT_BENCH_SECONDS=1800 \
 ```
 
 分别用 10 Mb/s 与 20 Mb/s，每个负载运行三次，中间一轮设置 `SRT_BENCH_ORDER=candidate-first`。用 `SRT_BENCH_PREVIEW=1` 开启原始 HTTP TS 预览读取。该负载覆盖字节读取，FFmpeg 解码性能需要独立测试。用 `SRT_BENCH_STATS_MS` 调整客户端采样间隔。逐包比对有效载荷和顺序，并保留 CPU、RSS、统计 API 大小与耗时、应用层计数及延迟样本。CI 的短跑只验证脚本和计数口径。
+
+### V4.0.2 工作台取证
+
+- 先检查「推流端 → VPS」和「VPS → 拉流端」。待拉流时，核对接收侧连接，并在「VPS 中转去向」查看「等待拉流时队列丢弃」。另有「已连接时队列丢弃」、「连接状态未知时丢弃」、「连接时清除旧数据」和未分类的旧数据。「本机发送提交成功」表示 VPS 已交给本机 SRT 发送接口。远端实际收流和画面需在接收端确认。
+- 历史区间出现缺测时，保留已观测的 SRT 和 TS 数据，优先显示已发现的错误。Bonding 的组级丢弃按入站和出站分别累计，物理线路统计留在高级详情。只有普通 SRT 的可比统计覆盖整个汇总窗口时才展示百分比。「VPS 中转去向」显示实际采样边界，所选范围只覆盖一部分时明确标注。
+- 比例条以区间收到的媒体消息加上区间开始积压为分母。区间结束仍在队列或发送接口内的数据仍有独立去向。缺失首尾观测、实例变化或区间采样断开时，保留已知数据并标为区间数据不完整。
+- 当前队列来自当前快照。队列峰值标明为启动以来。VPS 内部的 P50/P95/P99 和窗口最大值来自引擎滚动样本，启动以来最大值单独显示。
+- 采样、获取和存储时间可在高级统计中查看。数据年龄表示采样到获取的时间差。旧引擎的旧连接字段仍表示成功连接数，无法获取的实际重连保持 N/A。
+- 计数校验检查本机应用层消息和字节去向。外部接收和制作端连续性以真实收端证据为准。

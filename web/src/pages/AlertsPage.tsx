@@ -353,7 +353,7 @@ export function AlertsPage({ overview, onRefreshOverview }: Props) {
               </div>
               <div>
                 <span className="inline-block h-2 w-2 rounded-full bg-[#F59E0B] mr-1.5 align-middle" />
-                <strong className="text-[#F1F3F6]">黄灯（波动）</strong>：出现任意<strong className="text-[#E6E9EF]">未恢复弃包（真丢画面）</strong>、4×时延超过设定缓冲，或超过下方任意预警线。
+                <strong className="text-[#F1F3F6]">黄灯（波动）</strong>：出现任意<strong className="text-[#E6E9EF]">SRT 丢弃（真丢画面）</strong>、4×时延超过设定缓冲，或超过下方任意预警线。
               </div>
               <div>
                 <span className="inline-block h-2 w-2 rounded-full bg-[#22C55E] mr-1.5 align-middle" />

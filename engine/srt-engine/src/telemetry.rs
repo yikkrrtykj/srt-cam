@@ -50,7 +50,12 @@ pub struct LegStatsSnapshot {
     pub encrypted: bool,
     pub is_bonding: bool,
     pub bonding_mode: String,
+    /// Legacy field counts every successful session, including the first.
     pub reconnects_total: u64,
+    #[serde(default)]
+    pub connections_total: u64,
+    #[serde(default)]
+    pub reconnections_total: u64,
     /// Logical media bitrate in Mb/s (deduplicated under Bonding; NEVER sum of duplicate broadcast links).
     pub mbps: f64,
     /// Application-layer logical payload bitrate measured on media messages (Mb/s).
@@ -417,6 +422,8 @@ impl LegAccumulator {
         self.snap.is_bonding = is_bonding;
         self.snap.bonding_mode = bonding_mode.clone();
         self.snap.reconnects_total += 1;
+        self.snap.connections_total = self.snap.reconnects_total;
+        self.snap.reconnections_total = self.snap.connections_total.saturating_sub(1);
         self.snap.sampled_at_ms = 0;
         self.snap.stats_valid = false;
         self.snap.remote_rcv_drop_pkts = None;

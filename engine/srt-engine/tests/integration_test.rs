@@ -418,6 +418,13 @@ fn disconnected_receiver_overflow_reconnect_flush_and_strict_conservation() {
     assert_eq!(s_disc.app.tx_ok_pkts, 0);
     assert_eq!(s_disc.app.queue_drop_pkts, 64);
     assert_eq!(s_disc.app.queue_drop_bytes, 64 * 1316);
+    assert_eq!(s_disc.app.queue_drop_classes.waiting_pkts, 64);
+    assert_eq!(s_disc.app.queue_drop_classes.waiting_bytes, 64 * 1316);
+    assert_eq!(s_disc.app.queue_drop_classes.connected_pkts, 0);
+    assert_eq!(s_disc.app.queue_drop_classes.unknown_pkts, 0);
+    assert_eq!(s_disc.ingest.connections_total, 1);
+    assert_eq!(s_disc.ingest.reconnections_total, 0);
+    assert_eq!(s_disc.egress.connections_total, 0);
     assert_eq!(s_disc.app.queue_pending_pkts, 16);
     assert_eq!(s_disc.app.queue_pending_bytes, 16 * 1316);
     assert_eq!(s_disc.app.reconnect_flush_pkts, 0);
@@ -461,7 +468,61 @@ fn disconnected_receiver_overflow_reconnect_flush_and_strict_conservation() {
     assert_eq!(s_after.app.reconnect_flush_bytes, 16 * 1316);
     assert_eq!(s_after.app.queue_pending_pkts, 0);
     assert_eq!(s_after.app.inflight_pkts, 0);
+    assert_eq!(s_after.egress.connections_total, 1);
+    assert_eq!(s_after.egress.reconnections_total, 0);
+    assert!(wait_until(Duration::from_secs(3), || !fetch_stats(api_addr).egress.connected));
+    let reconnected = connect_live_caller(&[egress_addr], BondingMode::None, &test_client_opts())
+        .expect("reconnect receiver");
+    assert!(wait_until(Duration::from_secs(2), || {
+        let stats = fetch_stats(api_addr);
+        stats.egress.connected && stats.egress.connections_total == 2
+    }));
+    assert_eq!(fetch_stats(api_addr).egress.reconnections_total, 1);
+    drop(reconnected);
 
+    drop(sender);
+    engine.stop();
+}
+
+#[test]
+fn connected_egress_burst_classifies_real_queue_overflow() {
+    let mut cfg = test_engine_config(8);
+    cfg.sndbuf_bytes = 65_536;
+    let mut engine = EngineHandle::start(cfg).expect("start engine");
+    let sender = connect_live_caller(
+        &[engine.ingest_addr()], BondingMode::None, &test_client_opts(),
+    ).expect("connect sender");
+    let receive_opts = SocketOpts { rcvbuf_bytes: 65_536, ..test_client_opts() };
+    let receiver = connect_live_caller(
+        &[engine.egress_listen_addr().unwrap()], BondingMode::None, &receive_opts,
+    ).expect("connect receiver");
+    let api = engine.api_addr();
+    assert!(wait_until(Duration::from_secs(3), || {
+        let s = fetch_stats(api);
+        s.ingest.connected && s.egress.connected
+    }));
+
+    // Keep the live receive socket connected but leave it unread during the burst.
+    let packet = make_mpegts_video_datagram(0, &[0, 3, 1, 2]);
+    for _ in 0..6 {
+        for _ in 0..256 {
+            sender.send_msg(&packet).expect("send burst");
+        }
+        if wait_until(Duration::from_millis(400), || {
+            fetch_stats(api).app.queue_drop_classes.connected_pkts > 0
+        }) {
+            break;
+        }
+    }
+    let stats = fetch_stats(api);
+    let classes = stats.app.queue_drop_classes;
+    assert!(stats.egress.connected && classes.connected_pkts > 0, "observed app counters: {:?}", stats.app);
+    assert_eq!(classes.waiting_pkts, 0);
+    assert_eq!(classes.unknown_pkts, 0);
+    assert_eq!(classes.connected_pkts, stats.app.queue_drop_pkts);
+    assert_eq!(classes.connected_bytes, stats.app.queue_drop_bytes);
+    assert!(stats.app.conservation_ok);
+    drop(receiver);
     drop(sender);
     engine.stop();
 }

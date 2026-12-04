@@ -425,3 +425,50 @@ func TestApplicationIntervalAccountingRequiresKnownPendingBoundary(t *testing.T)
 		t.Fatal("cross-instance interval must have unknown opening boundary")
 	}
 }
+
+func TestV402TelemetryClassesConnectionsAndBounds(t *testing.T) {
+	tracker := NewEngineDeltaTracker()
+	now := int64(1730000001000)
+	tracker.nowMs = func() int64 { return now }
+	legs := EngineLegStats{
+		ReconnectsTotal: 1, ConnectionsTotal: u64Ptr(1), ReconnectionsTotal: u64Ptr(0),
+	}
+	stats := EngineStats{
+		InstanceID: "instance-one", SampledAtMs: now, SampleSeq: 1, UptimeSec: 1, Ingest: legs, Egress: legs,
+		App: EngineAppStats{RxOKPkts: 2, RxOKBytes: 2048, QueuePendingPkts: 2, QueuePendingBytes: 2048, QueueDropClasses: &model.QueueDropClasses{}},
+	}
+	var first model.ChannelSample
+	tracker.Apply("cam", stats, &first)
+	if first.ConnectionTotals == nil || first.ConnectionTotals.SourceReconnect != 0 || first.ConnectionChanges != nil || first.RelayIntervalBounds != nil {
+		t.Fatalf("first successful session or opening boundary is wrong: %+v", first)
+	}
+
+	now += 2000
+	stats.SampledAtMs, stats.SampleSeq, stats.UptimeSec = now, 2, 3
+	stats.Egress.ReconnectsTotal = 2
+	stats.Egress.ConnectionsTotal, stats.Egress.ReconnectionsTotal = u64Ptr(2), u64Ptr(1)
+	stats.App.RxOKPkts, stats.App.RxOKBytes = 5, 5120
+	stats.App.TxOKPkts, stats.App.TxOKBytes = 4, 4096
+	stats.App.QueuePendingPkts, stats.App.QueuePendingBytes = 0, 0
+	stats.App.QueueDropPkts, stats.App.QueueDropBytes = 1, 1024
+	stats.App.QueueDropClasses = &model.QueueDropClasses{WaitingPkts: 1, WaitingBytes: 1024}
+	var next model.ChannelSample
+	tracker.Apply("cam", stats, &next)
+	if next.QueueDropClasses == nil || next.QueueDropClasses.WaitingPkts != 1 || next.QueueDropClasses.WaitingBytes != 1024 ||
+		next.ConnectionChanges == nil || next.ConnectionChanges.DestinationSuccess != 1 || next.ConnectionChanges.DestinationReconnect != 1 ||
+		next.RelayIntervalBounds == nil || next.RelayIntervalBounds.OpenPkts != 2 || next.RelayIntervalBounds.ClosePkts != 0 ||
+		next.AppIntervalAccounting == nil || next.AppIntervalAccounting.PktImbalance != 0 || next.AppIntervalAccounting.ByteImbalance != 0 {
+		t.Fatalf("unexpected telemetry change: %+v", next)
+	}
+
+	now += 2000
+	stats.InstanceID, stats.SampledAtMs, stats.SampleSeq, stats.UptimeSec = "replacement", now, 1, 1
+	stats.App.QueueDropClasses = nil
+	stats.Egress.ConnectionsTotal, stats.Egress.ReconnectionsTotal = nil, nil
+	var mixed model.ChannelSample
+	tracker.Apply("cam", stats, &mixed)
+	if mixed.AppQueueDrops != 1 || mixed.QueueDropClasses != nil || mixed.ConnectionTotals != nil ||
+		mixed.ConnectionChanges != nil || mixed.RelayIntervalBounds != nil {
+		t.Fatalf("legacy process or restart fabricated telemetry: %+v", mixed)
+	}
+}

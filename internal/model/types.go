@@ -30,23 +30,23 @@ const (
 type FaultCode string
 
 const (
-	FaultHealthy                FaultCode = "HEALTHY"
-	FaultIdleExpectedOff        FaultCode = "IDLE_EXPECTED_OFF"
-	FaultStreamStopped          FaultCode = "STREAM_STOPPED"
-	FaultCloudProcessDown       FaultCode = "CLOUD_PROCESS_DOWN"
-	FaultCloudProcessRestarted  FaultCode = "CLOUD_PROCESS_RESTARTED"
-	FaultCloudUDPBufDrop        FaultCode = "CLOUD_UDP_BUF_DROP"
-	FaultUpstreamOffline        FaultCode = "UPSTREAM_OFFLINE"
-	FaultDownstreamOffline      FaultCode = "DOWNSTREAM_OFFLINE"
-	FaultUpstreamDegraded       FaultCode = "UPSTREAM_DEGRADED"
-	FaultDownstreamDegraded     FaultCode = "DOWNSTREAM_DEGRADED"
-	FaultPathMemberDegraded     FaultCode = "PATH_MEMBER_DEGRADED"
-	FaultAppEgressError         FaultCode = "APP_EGRESS_ERROR"
-	FaultTSContinuityError      FaultCode = "TS_CONTINUITY_ERROR"
-	FaultStatsStale             FaultCode = "STATS_STALE"
-	FaultTunnelLOWarning        FaultCode = "TUNNEL_LO_WARNING"
-	FaultNoNativeStats          FaultCode = "NO_NATIVE_STATS"
-	FaultNodeUnreachable        FaultCode = "NODE_UNREACHABLE"
+	FaultHealthy               FaultCode = "HEALTHY"
+	FaultIdleExpectedOff       FaultCode = "IDLE_EXPECTED_OFF"
+	FaultStreamStopped         FaultCode = "STREAM_STOPPED"
+	FaultCloudProcessDown      FaultCode = "CLOUD_PROCESS_DOWN"
+	FaultCloudProcessRestarted FaultCode = "CLOUD_PROCESS_RESTARTED"
+	FaultCloudUDPBufDrop       FaultCode = "CLOUD_UDP_BUF_DROP"
+	FaultUpstreamOffline       FaultCode = "UPSTREAM_OFFLINE"
+	FaultDownstreamOffline     FaultCode = "DOWNSTREAM_OFFLINE"
+	FaultUpstreamDegraded      FaultCode = "UPSTREAM_DEGRADED"
+	FaultDownstreamDegraded    FaultCode = "DOWNSTREAM_DEGRADED"
+	FaultPathMemberDegraded    FaultCode = "PATH_MEMBER_DEGRADED"
+	FaultAppEgressError        FaultCode = "APP_EGRESS_ERROR"
+	FaultTSContinuityError     FaultCode = "TS_CONTINUITY_ERROR"
+	FaultStatsStale            FaultCode = "STATS_STALE"
+	FaultTunnelLOWarning       FaultCode = "TUNNEL_LO_WARNING"
+	FaultNoNativeStats         FaultCode = "NO_NATIVE_STATS"
+	FaultNodeUnreachable       FaultCode = "NODE_UNREACHABLE"
 )
 
 // GroupSeverity classifies the combined health of a logical signal group (primary + backup).
@@ -59,7 +59,7 @@ const (
 	SeverityDegradedProtected GroupSeverity = "DEGRADED_PROTECTED"
 	SeverityDegradedSingle    GroupSeverity = "DEGRADED_SINGLE"
 	SeverityCriticalOutage    GroupSeverity = "CRITICAL_OUTAGE"
-	SeverityTelemetryUnknown GroupSeverity = "TELEMETRY_UNKNOWN"
+	SeverityTelemetryUnknown  GroupSeverity = "TELEMETRY_UNKNOWN"
 )
 
 // BondingMemberStatus describes one physical member link inside a native libsrt SRT_GROUP session.
@@ -163,6 +163,34 @@ type LegTelemetry struct {
 	SampledAtMs int64  `json:"sampled_at_ms,omitempty"`
 }
 
+// QueueDropClasses contains the classified portion of the queue-eviction deltas.
+type QueueDropClasses struct {
+	WaitingPkts    int64 `json:"waiting_pkts"`
+	WaitingBytes   int64 `json:"waiting_bytes"`
+	ConnectedPkts  int64 `json:"connected_pkts"`
+	ConnectedBytes int64 `json:"connected_bytes"`
+	UnknownPkts    int64 `json:"unknown_pkts"`
+	UnknownBytes   int64 `json:"unknown_bytes"`
+}
+
+// RelayIntervalBounds identifies the actual opening and closing observations.
+type RelayIntervalBounds struct {
+	AnyMismatch bool  `json:"any_mismatch,omitempty"`
+	FromMs      int64 `json:"from_ms"`
+	ToMs        int64 `json:"to_ms"`
+	OpenPkts    int64 `json:"open_pkts"`
+	OpenBytes   int64 `json:"open_bytes"`
+	ClosePkts   int64 `json:"close_pkts"`
+	CloseBytes  int64 `json:"close_bytes"`
+}
+
+type ConnectionCounts struct {
+	SourceSuccess        int64 `json:"source_success"`
+	SourceReconnect      int64 `json:"source_reconnect"`
+	DestinationSuccess   int64 `json:"destination_success"`
+	DestinationReconnect int64 `json:"destination_reconnect"`
+}
+
 // AppIntervalAccounting measures the signed changes in queued and in-flight data
 // and the residual of the interval conservation equation.
 type AppIntervalAccounting struct {
@@ -186,22 +214,44 @@ type TSIntervalCounters struct {
 	PartialTSBytes      int64 `json:"partial_ts_bytes"`
 }
 
+// TimelineLegEvidence holds observed deltas and coverage for one direction.
+// Group drops stay independent of the ordinary SRT counters and the latest group snapshot.
+type TimelineLegEvidence struct {
+	SingleSamples     int    `json:"single_samples"`
+	ComparableSamples int    `json:"comparable_samples"`
+	GroupSamples      int    `json:"group_samples"`
+	GroupDropSamples  int    `json:"group_drop_samples"`
+	GroupDropPkts     *int64 `json:"group_drop_pkts,omitempty"`
+	SingleLost        *int64 `json:"single_lost,omitempty"`
+	SingleRetrans     *int64 `json:"single_retrans,omitempty"`
+	SingleDropped     *int64 `json:"single_dropped,omitempty"`
+	SingleBelated     *int64 `json:"single_belated,omitempty"`
+	TSObservedSamples int    `json:"ts_observed_samples"`
+}
+
 // TimelineBucket describes an aggregate with state copied from its latest
 // observation and fault metadata selected independently by severity.
 type TimelineBucket struct {
-	IngestTS        *TSIntervalCounters `json:"ingest_ts,omitempty"`
-	EgressTS        *TSIntervalCounters `json:"egress_ts,omitempty"`
-	Samples         int                 `json:"samples"`
-	NativeSamples   int                 `json:"native_samples"`
-	LatestTS        int64               `json:"latest_ts"`
-	FaultTS         int64               `json:"fault_ts"`
-	InstanceChanged bool                `json:"instance_changed,omitempty"`
+	IngestEvidence         TimelineLegEvidence `json:"ingest_evidence"`
+	EgressEvidence         TimelineLegEvidence `json:"egress_evidence"`
+	IngestTS               *TSIntervalCounters `json:"ingest_ts,omitempty"`
+	EgressTS               *TSIntervalCounters `json:"egress_ts,omitempty"`
+	Samples                int                 `json:"samples"`
+	NativeSamples          int                 `json:"native_samples"`
+	AppConservationSamples int                 `json:"app_conservation_samples,omitempty"`
+	LatestTS               int64               `json:"latest_ts"`
+	FaultTS                int64               `json:"fault_ts"`
+	InstanceChanged        bool                `json:"instance_changed,omitempty"`
 }
 
 // ChannelSample is a single point-in-time telemetry snapshot for one physical channel leg.
 // It powers Layer 1 (upstream), Layer 2 (process/host), Layer 3 (downstream), and Layer 4 (diagnosis).
 type ChannelSample struct {
 	AppIntervalAccounting   *AppIntervalAccounting `json:"app_interval_accounting,omitempty"`
+	QueueDropClasses        *QueueDropClasses      `json:"queue_drop_classes,omitempty"`
+	RelayIntervalBounds     *RelayIntervalBounds   `json:"relay_interval_bounds,omitempty"`
+	ConnectionChanges       *ConnectionCounts      `json:"connection_changes,omitempty"`
+	ConnectionTotals        *ConnectionCounts      `json:"connection_totals,omitempty"`
 	ProtocolCountersVersion int                    `json:"protocol_counters_version,omitempty"`
 	SrcProtocolPackets      int64                  `json:"src_protocol_packets,omitempty"`
 	DstProtocolPackets      int64                  `json:"dst_protocol_packets,omitempty"`

@@ -19,6 +19,10 @@ import (
 type v4ExtBlob struct {
 	AppIntervalAccounting   *model.AppIntervalAccounting `json:"app_interval_accounting,omitempty"`
 	AppConservationKnown    bool                         `json:"app_conservation_known,omitempty"`
+	QueueDropClasses        *model.QueueDropClasses      `json:"queue_drop_classes,omitempty"`
+	RelayIntervalBounds     *model.RelayIntervalBounds   `json:"relay_interval_bounds,omitempty"`
+	ConnectionChanges       *model.ConnectionCounts      `json:"connection_changes,omitempty"`
+	ConnectionTotals        *model.ConnectionCounts      `json:"connection_totals,omitempty"`
 	ProtocolCountersVersion int                          `json:"protocol_counters_version,omitempty"`
 	SrcProtocolPackets      int64                        `json:"src_protocol_packets,omitempty"`
 	DstProtocolPackets      int64                        `json:"dst_protocol_packets,omitempty"`
@@ -50,6 +54,10 @@ func encodeV4Ext(c model.ChannelSample) string {
 	b := v4ExtBlob{
 		AppIntervalAccounting:   c.AppIntervalAccounting,
 		AppConservationKnown:    c.AppConservationKnown,
+		QueueDropClasses:        c.QueueDropClasses,
+		RelayIntervalBounds:     c.RelayIntervalBounds,
+		ConnectionChanges:       c.ConnectionChanges,
+		ConnectionTotals:        c.ConnectionTotals,
 		ProtocolCountersVersion: c.ProtocolCountersVersion,
 		SrcProtocolPackets:      c.SrcProtocolPackets,
 		DstProtocolPackets:      c.DstProtocolPackets,
@@ -91,6 +99,10 @@ func decodeV4Ext(raw string, c *model.ChannelSample) {
 	if err := json.Unmarshal([]byte(raw), &b); err != nil {
 		return
 	}
+	c.QueueDropClasses = b.QueueDropClasses
+	c.RelayIntervalBounds = b.RelayIntervalBounds
+	c.ConnectionChanges = b.ConnectionChanges
+	c.ConnectionTotals = b.ConnectionTotals
 	c.ProtocolCountersVersion = b.ProtocolCountersVersion
 	c.SrcProtocolPackets = b.SrcProtocolPackets
 	c.DstProtocolPackets = b.DstProtocolPackets
@@ -478,17 +490,47 @@ WITH samples AS (
 	WHERE node_id = ? AND channel_id = ? AND ts >= ? AND ts <= ?
 ), ranked AS (
 	SELECT sample_row, bucket_ts,
+		FIRST_VALUE(sample_row) OVER (PARTITION BY bucket_ts ORDER BY ts, sample_row) AS first_row,
 		FIRST_VALUE(sample_row) OVER (PARTITION BY bucket_ts ORDER BY ts DESC, sample_row DESC) AS latest_row,
 		FIRST_VALUE(sample_row) OVER (PARTITION BY bucket_ts ORDER BY fault_rank DESC, ts DESC, sample_row DESC) AS fault_row
 	FROM samples
 ), bucket_samples AS (
-	SELECT r.latest_row, r.fault_row, r.bucket_ts, s.*,
+	SELECT r.first_row, r.latest_row, r.fault_row, r.bucket_ts, s.rowid AS sample_row, s.*,
 		CASE WHEN json_valid(s.v4_ext_json) THEN s.v4_ext_json ELSE '{}' END AS ext
 	FROM ranked AS r
 	JOIN channel_samples AS s ON s.rowid = r.sample_row
+), bounded_samples AS (
+	SELECT *,
+		has_native_stats <> 0 AND COALESCE(json_extract(ext, '$.stats_status'), 'ok') = 'ok'
+			AND COALESCE(json_extract(ext, '$.stats_stale'), 0) = 0 AS native_valid,
+		COALESCE(json_extract(ext, '$.protocol_counters_version'), 0) AS contract_version,
+		COALESCE(json_extract(ext, '$.ingest_bonding.enabled'), 0) AS ingest_group,
+		json_extract(ext, '$.ingest_stats.status') AS ingest_status,
+		CASE WHEN json_extract(ext, '$.ingest_bonding.valid') = 1
+			AND json_extract(ext, '$.ingest_bonding.native_group.valid') = 1
+			AND json_extract(ext, '$.ingest_bonding.native_group.supported') = 1
+			THEN json_extract(ext, '$.ingest_bonding.native_group.group_drop_pkts') END AS ingest_group_drops,
+		COALESCE(json_extract(ext, '$.egress_bonding.enabled'), 0) AS egress_group,
+		json_extract(ext, '$.egress_stats.status') AS egress_status,
+		CASE WHEN json_extract(ext, '$.egress_bonding.valid') = 1
+			AND json_extract(ext, '$.egress_bonding.native_group.valid') = 1
+			AND json_extract(ext, '$.egress_bonding.native_group.supported') = 1
+			THEN json_extract(ext, '$.egress_bonding.native_group.group_drop_pkts') END AS egress_group_drops,
+		LAG(json_extract(ext, '$.relay_interval_bounds')) OVER (PARTITION BY bucket_ts ORDER BY ts, sample_row) AS previous_bounds
+	FROM bucket_samples
+), observed_samples AS (
+	SELECT *,
+		CASE WHEN native_valid AND ingest_group = 0 AND (ingest_status = 'ok'
+			OR (contract_version = 0 AND COALESCE(ingest_status, 'unsupported') = 'unsupported' AND src_packets > 0))
+			THEN 1 ELSE 0 END AS ingest_single,
+		CASE WHEN native_valid AND egress_group = 0 AND (egress_status = 'ok'
+			OR (contract_version = 0 AND COALESCE(egress_status, 'unsupported') = 'unsupported' AND dst_packets > 0))
+			THEN 1 ELSE 0 END AS egress_single
+	FROM bounded_samples
 ), aggregate AS MATERIALIZED (
-	SELECT bucket_ts, MIN(latest_row) AS latest_row, MIN(fault_row) AS fault_row, COUNT(*) AS sample_count,
-		SUM(has_native_stats) AS native_count,
+	SELECT bucket_ts, MIN(first_row) AS first_row, MIN(latest_row) AS latest_row, MIN(fault_row) AS fault_row, COUNT(*) AS sample_count,
+		SUM(native_valid) AS native_count,
+		SUM(CASE WHEN native_valid AND json_extract(ext, '$.app_conservation_known') = 1 THEN 1 ELSE 0 END) AS app_conservation_samples,
 		COUNT(DISTINCT NULLIF(instance_id, '')) > 1 AS changed_instance,
 		COALESCE(AVG(CASE WHEN has_native_stats <> 0 THEN src_mbps END), 0) AS src_rate,
 		COALESCE(AVG(CASE WHEN has_native_stats <> 0 THEN dst_mbps END), 0) AS dst_rate,
@@ -507,37 +549,87 @@ WITH samples AS (
 		SUM(app_rx_errors) AS app_rx_errors, SUM(app_connect_errors) AS app_connect_errors,
 		SUM(COALESCE(json_extract(ext, '$.app_shutdown_drop_pkts'), 0)) AS shutdown_pkts,
 		SUM(COALESCE(json_extract(ext, '$.app_shutdown_drop_bytes'), 0)) AS shutdown_bytes,
-		SUM(CASE WHEN json_extract(ext, '$.protocol_counters_version') = 1 THEN COALESCE(json_extract(ext, '$.src_protocol_packets'), 0) ELSE src_packets END) AS src_protocol_packets,
-		SUM(CASE WHEN json_extract(ext, '$.protocol_counters_version') = 1 THEN COALESCE(json_extract(ext, '$.dst_protocol_packets'), 0) ELSE dst_packets END) AS dst_protocol_packets,
-		MAX(COALESCE(json_extract(ext, '$.protocol_counters_version'), 0)) AS protocol_counters_version,
-		COUNT(json_extract(ext, '$.ingest_ts')) AS ingest_ts_samples,
-		SUM(COALESCE(json_extract(ext, '$.ingest_ts.ts_packets'), 0)) AS ingest_ts_packets,
-		SUM(COALESCE(json_extract(ext, '$.ingest_ts.sync_errors'), 0)) AS ingest_sync_errors,
-		SUM(COALESCE(json_extract(ext, '$.ingest_ts.tei_errors'), 0)) AS ingest_tei_errors,
-		SUM(COALESCE(json_extract(ext, '$.ingest_ts.duplicate_packets'), 0)) AS ingest_duplicate_packets,
-		SUM(COALESCE(json_extract(ext, '$.ingest_ts.discontinuity_events'), 0)) AS ingest_discontinuity_events,
-		SUM(COALESCE(json_extract(ext, '$.ingest_ts.adaptation_only_pkts'), 0)) AS ingest_adaptation_only_pkts,
-		SUM(COALESCE(json_extract(ext, '$.ingest_ts.null_packets'), 0)) AS ingest_null_packets,
-		SUM(COALESCE(json_extract(ext, '$.ingest_ts.non_ts_payloads'), 0)) AS ingest_non_ts_payloads,
-		SUM(COALESCE(json_extract(ext, '$.ingest_ts.partial_ts_bytes'), 0)) AS ingest_partial_ts_bytes,
-		COUNT(json_extract(ext, '$.egress_ts')) AS egress_ts_samples,
-		SUM(COALESCE(json_extract(ext, '$.egress_ts.ts_packets'), 0)) AS egress_ts_packets,
-		SUM(COALESCE(json_extract(ext, '$.egress_ts.sync_errors'), 0)) AS egress_sync_errors,
-		SUM(COALESCE(json_extract(ext, '$.egress_ts.tei_errors'), 0)) AS egress_tei_errors,
-		SUM(COALESCE(json_extract(ext, '$.egress_ts.duplicate_packets'), 0)) AS egress_duplicate_packets,
-		SUM(COALESCE(json_extract(ext, '$.egress_ts.discontinuity_events'), 0)) AS egress_discontinuity_events,
-		SUM(COALESCE(json_extract(ext, '$.egress_ts.adaptation_only_pkts'), 0)) AS egress_adaptation_only_pkts,
-		SUM(COALESCE(json_extract(ext, '$.egress_ts.null_packets'), 0)) AS egress_null_packets,
-		SUM(COALESCE(json_extract(ext, '$.egress_ts.non_ts_payloads'), 0)) AS egress_non_ts_payloads,
-		SUM(COALESCE(json_extract(ext, '$.egress_ts.partial_ts_bytes'), 0)) AS egress_partial_ts_bytes,
+		SUM(CASE WHEN native_valid AND contract_version = 1 THEN COALESCE(json_extract(ext, '$.src_protocol_packets'), 0) ELSE 0 END) AS src_protocol_packets,
+		SUM(CASE WHEN native_valid AND contract_version = 1 THEN COALESCE(json_extract(ext, '$.dst_protocol_packets'), 0) ELSE 0 END) AS dst_protocol_packets,
+		CASE WHEN MIN(contract_version) = MAX(contract_version) THEN MIN(contract_version) ELSE 0 END AS protocol_counters_version,
+		SUM(ingest_single) AS ingest_single_samples,
+		SUM(CASE WHEN ingest_single = 1 AND ingest_status = 'ok' AND contract_version = 1 THEN 1 ELSE 0 END) AS ingest_comparable_samples,
+		SUM(CASE WHEN native_valid AND ingest_group = 1 THEN 1 ELSE 0 END) AS ingest_group_samples,
+		COUNT(CASE WHEN native_valid AND contract_version = 1 AND ingest_group = 1 AND ingest_group_drops >= 0 THEN 1 END) AS ingest_group_drop_samples,
+		SUM(CASE WHEN native_valid AND contract_version = 1 AND ingest_group = 1 AND ingest_group_drops >= 0 THEN ingest_group_drops END) AS ingest_group_drop_pkts,
+		SUM(CASE WHEN ingest_single = 1 OR (native_valid AND ingest_group = 0 AND src_lost > 0)
+			THEN src_lost END) AS ingest_single_lost,
+		SUM(CASE WHEN ingest_single = 1 OR (native_valid AND ingest_group = 0 AND src_retrans > 0)
+			THEN src_retrans END) AS ingest_single_retrans,
+		SUM(CASE WHEN ingest_single = 1 OR (native_valid AND ingest_group = 0 AND src_dropped > 0)
+			THEN src_dropped END) AS ingest_single_dropped,
+		SUM(CASE WHEN ingest_single = 1 OR (native_valid AND ingest_group = 0 AND src_belated > 0)
+			THEN src_belated END) AS ingest_single_belated,
+		SUM(CASE WHEN native_valid AND json_extract(ext, '$.ingest_ts.has_ts_lock') = 1
+			AND json_extract(ext, '$.ingest_ts.ts_packets') > 0 THEN 1 ELSE 0 END) AS ingest_ts_observed,
+		SUM(egress_single) AS egress_single_samples,
+		SUM(CASE WHEN egress_single = 1 AND egress_status = 'ok' AND contract_version = 1 THEN 1 ELSE 0 END) AS egress_comparable_samples,
+		SUM(CASE WHEN native_valid AND egress_group = 1 THEN 1 ELSE 0 END) AS egress_group_samples,
+		COUNT(CASE WHEN native_valid AND contract_version = 1 AND egress_group = 1 AND egress_group_drops >= 0 THEN 1 END) AS egress_group_drop_samples,
+		SUM(CASE WHEN native_valid AND contract_version = 1 AND egress_group = 1 AND egress_group_drops >= 0 THEN egress_group_drops END) AS egress_group_drop_pkts,
+		SUM(CASE WHEN egress_single = 1 OR (native_valid AND egress_group = 0 AND dst_lost > 0)
+			THEN dst_lost END) AS egress_single_lost,
+		SUM(CASE WHEN egress_single = 1 OR (native_valid AND egress_group = 0 AND dst_retrans > 0)
+			THEN dst_retrans END) AS egress_single_retrans,
+		SUM(CASE WHEN egress_single = 1 OR (native_valid AND egress_group = 0 AND dst_dropped > 0)
+			THEN dst_dropped END) AS egress_single_dropped,
+		SUM(CASE WHEN native_valid AND json_extract(ext, '$.egress_ts.has_ts_lock') = 1
+			AND json_extract(ext, '$.egress_ts.ts_packets') > 0 THEN 1 ELSE 0 END) AS egress_ts_observed,
+		COUNT(CASE WHEN native_valid THEN json_extract(ext, '$.ingest_ts') END) AS ingest_ts_samples,
+		SUM(CASE WHEN native_valid THEN COALESCE(json_extract(ext, '$.ingest_ts.ts_packets'), 0) ELSE 0 END) AS ingest_ts_packets,
+		SUM(CASE WHEN native_valid THEN COALESCE(json_extract(ext, '$.ingest_ts.sync_errors'), 0) ELSE 0 END) AS ingest_sync_errors,
+		SUM(CASE WHEN native_valid THEN COALESCE(json_extract(ext, '$.ingest_ts.tei_errors'), 0) ELSE 0 END) AS ingest_tei_errors,
+		SUM(CASE WHEN native_valid THEN COALESCE(json_extract(ext, '$.ingest_ts.duplicate_packets'), 0) ELSE 0 END) AS ingest_duplicate_packets,
+		SUM(CASE WHEN native_valid THEN COALESCE(json_extract(ext, '$.ingest_ts.discontinuity_events'), 0) ELSE 0 END) AS ingest_discontinuity_events,
+		SUM(CASE WHEN native_valid THEN COALESCE(json_extract(ext, '$.ingest_ts.adaptation_only_pkts'), 0) ELSE 0 END) AS ingest_adaptation_only_pkts,
+		SUM(CASE WHEN native_valid THEN COALESCE(json_extract(ext, '$.ingest_ts.null_packets'), 0) ELSE 0 END) AS ingest_null_packets,
+		SUM(CASE WHEN native_valid THEN COALESCE(json_extract(ext, '$.ingest_ts.non_ts_payloads'), 0) ELSE 0 END) AS ingest_non_ts_payloads,
+		SUM(CASE WHEN native_valid THEN COALESCE(json_extract(ext, '$.ingest_ts.partial_ts_bytes'), 0) ELSE 0 END) AS ingest_partial_ts_bytes,
+		COUNT(CASE WHEN native_valid THEN json_extract(ext, '$.egress_ts') END) AS egress_ts_samples,
+		SUM(CASE WHEN native_valid THEN COALESCE(json_extract(ext, '$.egress_ts.ts_packets'), 0) ELSE 0 END) AS egress_ts_packets,
+		SUM(CASE WHEN native_valid THEN COALESCE(json_extract(ext, '$.egress_ts.sync_errors'), 0) ELSE 0 END) AS egress_sync_errors,
+		SUM(CASE WHEN native_valid THEN COALESCE(json_extract(ext, '$.egress_ts.tei_errors'), 0) ELSE 0 END) AS egress_tei_errors,
+		SUM(CASE WHEN native_valid THEN COALESCE(json_extract(ext, '$.egress_ts.duplicate_packets'), 0) ELSE 0 END) AS egress_duplicate_packets,
+		SUM(CASE WHEN native_valid THEN COALESCE(json_extract(ext, '$.egress_ts.discontinuity_events'), 0) ELSE 0 END) AS egress_discontinuity_events,
+		SUM(CASE WHEN native_valid THEN COALESCE(json_extract(ext, '$.egress_ts.adaptation_only_pkts'), 0) ELSE 0 END) AS egress_adaptation_only_pkts,
+		SUM(CASE WHEN native_valid THEN COALESCE(json_extract(ext, '$.egress_ts.null_packets'), 0) ELSE 0 END) AS egress_null_packets,
+		SUM(CASE WHEN native_valid THEN COALESCE(json_extract(ext, '$.egress_ts.non_ts_payloads'), 0) ELSE 0 END) AS egress_non_ts_payloads,
+		SUM(CASE WHEN native_valid THEN COALESCE(json_extract(ext, '$.egress_ts.partial_ts_bytes'), 0) ELSE 0 END) AS egress_partial_ts_bytes,
+		COUNT(json_extract(ext, '$.queue_drop_classes')) AS queue_drop_classes_samples,
+		SUM(COALESCE(json_extract(ext, '$.queue_drop_classes.waiting_pkts'), 0)) AS queue_drop_classes_waiting_pkts,
+		SUM(COALESCE(json_extract(ext, '$.queue_drop_classes.waiting_bytes'), 0)) AS queue_drop_classes_waiting_bytes,
+		SUM(COALESCE(json_extract(ext, '$.queue_drop_classes.connected_pkts'), 0)) AS queue_drop_classes_connected_pkts,
+		SUM(COALESCE(json_extract(ext, '$.queue_drop_classes.connected_bytes'), 0)) AS queue_drop_classes_connected_bytes,
+		SUM(COALESCE(json_extract(ext, '$.queue_drop_classes.unknown_pkts'), 0)) AS queue_drop_classes_unknown_pkts,
+		SUM(COALESCE(json_extract(ext, '$.queue_drop_classes.unknown_bytes'), 0)) AS queue_drop_classes_unknown_bytes,
+		COUNT(json_extract(ext, '$.connection_changes')) AS connection_changes_samples,
+		SUM(COALESCE(json_extract(ext, '$.connection_changes.source_success'), 0)) AS connection_changes_source_success,
+		SUM(COALESCE(json_extract(ext, '$.connection_changes.source_reconnect'), 0)) AS connection_changes_source_reconnect,
+		SUM(COALESCE(json_extract(ext, '$.connection_changes.destination_success'), 0)) AS connection_changes_destination_success,
+		SUM(COALESCE(json_extract(ext, '$.connection_changes.destination_reconnect'), 0)) AS connection_changes_destination_reconnect,
+		COUNT(json_extract(ext, '$.relay_interval_bounds')) AS bounded_samples,
+		SUM(CASE WHEN previous_bounds IS NOT NULL AND
+			(json_extract(previous_bounds, '$.to_ms') IS NOT json_extract(ext, '$.relay_interval_bounds.from_ms')
+			OR json_extract(previous_bounds, '$.close_pkts') IS NOT json_extract(ext, '$.relay_interval_bounds.open_pkts')
+			OR json_extract(previous_bounds, '$.close_bytes') IS NOT json_extract(ext, '$.relay_interval_bounds.open_bytes'))
+			THEN 1 ELSE 0 END) AS broken_boundaries,
+		MAX(CASE WHEN COALESCE(json_extract(ext, '$.app_interval_accounting.pkt_imbalance'), 0) <> 0
+			OR COALESCE(json_extract(ext, '$.app_interval_accounting.byte_imbalance'), 0) <> 0
+			OR json_extract(ext, '$.relay_interval_bounds.any_mismatch') = 1 THEN 1 ELSE 0 END) AS any_mismatch,
 		COUNT(json_extract(ext, '$.app_interval_accounting')) AS interval_samples,
 		SUM(json_extract(ext, '$.app_interval_accounting.pending_delta_pkts')) AS interval_pending_delta_pkts,
 		SUM(json_extract(ext, '$.app_interval_accounting.pending_delta_bytes')) AS interval_pending_delta_bytes,
 		SUM(json_extract(ext, '$.app_interval_accounting.pkt_imbalance')) AS interval_pkt_imbalance,
 		SUM(json_extract(ext, '$.app_interval_accounting.byte_imbalance')) AS interval_byte_imbalance,
-		MAX(queue_peak) AS queue_peak, SUM(ingest_ts_cc_errors) AS ingest_cc, SUM(egress_ts_cc_errors) AS egress_cc,
-		MAX(ingest_ts_cc_errors + egress_ts_cc_errors) AS peak_cc
-	FROM bucket_samples GROUP BY bucket_ts
+		MAX(queue_peak) AS queue_peak, SUM(CASE WHEN native_valid THEN ingest_ts_cc_errors ELSE 0 END) AS ingest_cc,
+		SUM(CASE WHEN native_valid THEN egress_ts_cc_errors ELSE 0 END) AS egress_cc,
+		MAX(CASE WHEN native_valid THEN ingest_ts_cc_errors + egress_ts_cc_errors ELSE 0 END) AS peak_cc
+	FROM observed_samples GROUP BY bucket_ts
 )
 SELECT a.bucket_ts, l.node_id, l.channel_id, l.mode, l.process_state, l.restart_count, l.uptime_sec,
 	l.src_connected, a.src_rate, a.src_rtt, a.src_packets, a.src_lost, a.src_retrans, a.src_dropped, a.src_belated, a.src_bytes, l.src_buf_ms, l.src_tsbpd_ms, l.src_link_bw_mbps, l.src_max_bw_mbps, a.src_reconnects, l.src_peer_ip,
@@ -551,9 +643,31 @@ SELECT a.bucket_ts, l.node_id, l.channel_id, l.mode, l.process_state, l.restart_
 	json_set(CASE WHEN json_valid(l.v4_ext_json) THEN l.v4_ext_json ELSE '{}' END, '$.app_shutdown_drop_pkts', a.shutdown_pkts, '$.app_shutdown_drop_bytes', a.shutdown_bytes,
 		'$.src_protocol_packets', a.src_protocol_packets, '$.dst_protocol_packets', a.dst_protocol_packets,
 		'$.protocol_counters_version', a.protocol_counters_version,
+		'$.queue_drop_classes', json(CASE WHEN a.queue_drop_classes_samples > 0 THEN json_object('waiting_pkts', a.queue_drop_classes_waiting_pkts, 'waiting_bytes', a.queue_drop_classes_waiting_bytes, 'connected_pkts', a.queue_drop_classes_connected_pkts, 'connected_bytes', a.queue_drop_classes_connected_bytes, 'unknown_pkts', a.queue_drop_classes_unknown_pkts, 'unknown_bytes', a.queue_drop_classes_unknown_bytes) END),
+		'$.connection_changes', json(CASE WHEN a.connection_changes_samples = a.sample_count THEN json_object('source_success', a.connection_changes_source_success, 'source_reconnect', a.connection_changes_source_reconnect, 'destination_success', a.connection_changes_destination_success, 'destination_reconnect', a.connection_changes_destination_reconnect) END),
+		'$.relay_interval_bounds', json(CASE WHEN a.bounded_samples = a.sample_count AND NOT a.changed_instance
+			AND a.broken_boundaries = 0
+			THEN json_object(
+				'any_mismatch', json(CASE WHEN a.any_mismatch = 1 THEN 'true' ELSE 'false' END),
+				'from_ms', json_extract(o.v4_ext_json, '$.relay_interval_bounds.from_ms'),
+				'to_ms', json_extract(l.v4_ext_json, '$.relay_interval_bounds.to_ms'),
+				'open_pkts', json_extract(o.v4_ext_json, '$.relay_interval_bounds.open_pkts'),
+				'open_bytes', json_extract(o.v4_ext_json, '$.relay_interval_bounds.open_bytes'),
+				'close_pkts', json_extract(l.v4_ext_json, '$.relay_interval_bounds.close_pkts'),
+				'close_bytes', json_extract(l.v4_ext_json, '$.relay_interval_bounds.close_bytes')) END),
 		'$.app_interval_accounting', json(CASE WHEN a.interval_samples = a.sample_count AND NOT a.changed_instance
 			THEN json_object('pending_delta_pkts', a.interval_pending_delta_pkts, 'pending_delta_bytes', a.interval_pending_delta_bytes, 'pkt_imbalance', a.interval_pkt_imbalance, 'byte_imbalance', a.interval_byte_imbalance) END)),
-	a.sample_count, a.native_count, l.ts, f.ts, a.changed_instance,
+	a.sample_count, a.native_count, a.app_conservation_samples, l.ts, f.ts, a.changed_instance,
+	json_object('single_samples', a.ingest_single_samples, 'comparable_samples', a.ingest_comparable_samples,
+		'group_samples', a.ingest_group_samples, 'group_drop_samples', a.ingest_group_drop_samples,
+		'group_drop_pkts', a.ingest_group_drop_pkts,
+		'single_lost', a.ingest_single_lost, 'single_retrans', a.ingest_single_retrans, 'single_dropped', a.ingest_single_dropped, 'single_belated', a.ingest_single_belated,
+		'ts_observed_samples', a.ingest_ts_observed),
+	json_object('single_samples', a.egress_single_samples, 'comparable_samples', a.egress_comparable_samples,
+		'group_samples', a.egress_group_samples, 'group_drop_samples', a.egress_group_drop_samples,
+		'group_drop_pkts', a.egress_group_drop_pkts,
+		'single_lost', a.egress_single_lost, 'single_retrans', a.egress_single_retrans, 'single_dropped', a.egress_single_dropped,
+		'ts_observed_samples', a.egress_ts_observed),
 	CASE WHEN a.ingest_ts_samples > 0 OR a.ingest_cc > 0 THEN json_object(
 		'ts_packets', a.ingest_ts_packets,
 		'cc_errors', a.ingest_cc,
@@ -578,6 +692,7 @@ SELECT a.bucket_ts, l.node_id, l.channel_id, l.mode, l.process_state, l.restart_
 		'partial_ts_bytes', a.egress_partial_ts_bytes) END
 FROM aggregate AS a
 JOIN channel_samples AS l ON l.rowid = a.latest_row
+JOIN channel_samples AS o ON o.rowid = a.first_row
 JOIN channel_samples AS f ON f.rowid = a.fault_row
 ORDER BY a.bucket_ts ASC`, bucket, bucket, nodeID, channelID, fromTS, toTS)
 	}
@@ -593,6 +708,7 @@ ORDER BY a.bucket_ts ASC`, bucket, bucket, nodeID, channelID, fromTS, toTS)
 		var srcConn, dstConn, hasStats, enc, bufCap, consOK int
 		var inCC, outCC int64
 		var inHistoryTS, outHistoryTS sql.NullString
+		var ingestEvidence, egressEvidence string
 		columns := []any{
 			&c.Timestamp, &c.NodeID, &c.ChannelID, &modeStr, &c.ProcessState, &c.RestartCount, &c.UptimeSec,
 			&srcConn, &c.SrcMbps, &c.SrcRTTMs, &c.SrcPackets, &c.SrcLost, &c.SrcRetrans, &c.SrcDropped, &c.SrcBelated, &c.SrcBytes, &c.SrcBufMs, &c.SrcTSBPDMs, &c.SrcLinkBWMbps, &c.SrcMaxBWMbps, &c.SrcReconnects, &c.SrcPeerIP,
@@ -606,7 +722,7 @@ ORDER BY a.bucket_ts ASC`, bucket, bucket, nodeID, channelID, fromTS, toTS)
 		}
 		if bucket > 1 {
 			h := &model.TimelineBucket{}
-			columns = append(columns, &h.Samples, &h.NativeSamples, &h.LatestTS, &h.FaultTS, &h.InstanceChanged, &inHistoryTS, &outHistoryTS)
+			columns = append(columns, &h.Samples, &h.NativeSamples, &h.AppConservationSamples, &h.LatestTS, &h.FaultTS, &h.InstanceChanged, &ingestEvidence, &egressEvidence, &inHistoryTS, &outHistoryTS)
 			c.TimelineBucket = h
 		}
 		err := rows.Scan(columns...)
@@ -624,6 +740,12 @@ ORDER BY a.bucket_ts ASC`, bucket, bucket, nodeID, channelID, fromTS, toTS)
 		c.AppConservationOK = consOK != 0
 		decodeV4Ext(extJSON, &c)
 		if c.TimelineBucket != nil {
+			if err := json.Unmarshal([]byte(ingestEvidence), &c.TimelineBucket.IngestEvidence); err != nil {
+				return nil, fmt.Errorf("decode ingest history evidence: %w", err)
+			}
+			if err := json.Unmarshal([]byte(egressEvidence), &c.TimelineBucket.EgressEvidence); err != nil {
+				return nil, fmt.Errorf("decode egress history evidence: %w", err)
+			}
 			if inHistoryTS.Valid {
 				if err := json.Unmarshal([]byte(inHistoryTS.String), &c.TimelineBucket.IngestTS); err != nil {
 					return nil, fmt.Errorf("decode ingest TS history: %w", err)

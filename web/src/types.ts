@@ -97,7 +97,50 @@ export interface EngineLatencySample {
   queue_peak: number;
 }
 
+export interface QueueDropClasses {
+  waiting_pkts: number;
+  waiting_bytes: number;
+  connected_pkts: number;
+  connected_bytes: number;
+  unknown_pkts: number;
+  unknown_bytes: number;
+}
+
+export interface RelayIntervalBounds {
+  any_mismatch?: boolean;
+  from_ms: number;
+  to_ms: number;
+  open_pkts: number;
+  open_bytes: number;
+  close_pkts: number;
+  close_bytes: number;
+}
+
+export interface ConnectionCounts {
+  source_success: number;
+  source_reconnect: number;
+  destination_success: number;
+  destination_reconnect: number;
+}
+
+export interface TimelineLegEvidence {
+  single_samples: number;
+  comparable_samples: number;
+  group_samples: number;
+  group_drop_samples: number;
+  group_drop_pkts?: number | null;
+  single_lost?: number | null;
+  single_retrans?: number | null;
+  single_dropped?: number | null;
+  single_belated?: number | null;
+  ts_observed_samples: number;
+}
+
 export interface ChannelSample {
+  queue_drop_classes?: QueueDropClasses;
+  relay_interval_bounds?: RelayIntervalBounds;
+  connection_changes?: ConnectionCounts;
+  connection_totals?: ConnectionCounts;
   ts: number;
   node_id: string;
   channel_id: string;
@@ -121,6 +164,9 @@ export interface ChannelSample {
   timeline_bucket?: {
     samples: number;
     native_samples: number;
+    app_conservation_samples?: number;
+    ingest_evidence?: TimelineLegEvidence;
+    egress_evidence?: TimelineLegEvidence;
     latest_ts: number;
     fault_ts: number;
     instance_changed?: boolean;

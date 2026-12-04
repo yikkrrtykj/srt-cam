@@ -3,19 +3,24 @@ on:
   push:
     branches:
       - feat/v4.0.1-telemetry-hardening
+      - feat/v4.0.2-operational-ux
     paths:
       - .github/workflows/sustained-load.yml
       - engine/srt-engine/tests/qualification_load.rs
+      - engine/srt-engine/src/**
+      - engine/Cargo.*
       - tests/compare-load.sh
 jobs:
   profiles:
     runs-on: ubuntu-latest
     outputs:
       matrix: ${{ steps.select.outputs.matrix }}
+      repeats: ${{ steps.select.outputs.repeats }}
     steps:
       - id: select
         env:
           PREVIEW_ONLY: ${{ contains(github.event.head_commit.message, 'load-preview-only') }}
+          V402: ${{ github.ref_name == 'feat/v4.0.2-operational-ux' }}
         run: |
           profiles='[
             {"name":"one-10","channels":1,"mbps":10,"seconds":60,"stats_ms":2000,"preview":0},
@@ -24,10 +29,15 @@ jobs:
             {"name":"ten-10-preview","channels":10,"mbps":10,"seconds":1800,"stats_ms":2000,"preview":1},
             {"name":"ten-10-stats-500ms","channels":10,"mbps":10,"seconds":1800,"stats_ms":500,"preview":0}
           ]'
-          if [[ "$PREVIEW_ONLY" == true ]]; then
+          repeats='[1,2,3]'
+          if [[ "$V402" == true ]]; then
+            profiles='[{"name":"ten-20-stats-500ms","channels":10,"mbps":20,"seconds":600,"stats_ms":500,"preview":0}]'
+            repeats='[1]'
+          elif [[ "$PREVIEW_ONLY" == true ]]; then
             profiles=$(jq '[.[] | select(.preview == 1)]' <<< "$profiles")
           fi
           printf 'matrix=%s\n' "$(jq -c . <<< "$profiles")" >> "$GITHUB_OUTPUT"
+          printf 'repeats=%s\n' "$repeats" >> "$GITHUB_OUTPUT"
   paired-load:
     needs: profiles
     runs-on: ubuntu-latest
@@ -35,7 +45,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        rep: [1, 2, 3]
+        rep: ${{ fromJSON(needs.profiles.outputs.repeats) }}
         profile: ${{ fromJSON(needs.profiles.outputs.matrix) }}
     name: ${{ matrix.profile.name }} / repeat ${{ matrix.rep }}
     env:
@@ -45,6 +55,7 @@ jobs:
       SRT_BENCH_STATS_MS: ${{ matrix.profile.stats_ms }}
       SRT_BENCH_PREVIEW: ${{ matrix.profile.preview }}
       SRT_BENCH_ORDER: ${{ matrix.rep == 2 && 'candidate-first' || 'base-first' }}
+      SRT_BENCH_BASE: ${{ github.ref_name == 'feat/v4.0.2-operational-ux' && 'afc1d6b97b894927f5e985aaf6edf01049e0ef6c' || '8b9a4abb10330f4995fe2b0667f3b606d6bf5f78' }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -62,7 +73,7 @@ jobs:
           sudo ldconfig
       - name: Build exact baseline and candidate
         run: |
-          base=8b9a4abb10330f4995fe2b0667f3b606d6bf5f78
+          base="$SRT_BENCH_BASE"
           git fetch --depth=1 origin "$base"
           git worktree add --detach "$RUNNER_TEMP/srt-v400" "$base"
           cargo build --release --bin srt-engine --manifest-path "$RUNNER_TEMP/srt-v400/engine/Cargo.toml"

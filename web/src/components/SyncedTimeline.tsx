@@ -2,6 +2,7 @@ import { useEffect, useImperativeHandle, useRef, forwardRef } from "react";
 import * as echarts from "echarts";
 import type { ChannelSample, GroupTimelineResponse, LegTimeline } from "@/types";
 import { formatTime } from "@/api";
+import { srtDropCount, srtRetransCount } from "@/lib/historicalTelemetry";
 
 export interface SyncedTimelineHandle {
   exportReportPNG: (headerLines: string[]) => void;
@@ -253,20 +254,20 @@ export const SyncedTimeline = forwardRef<SyncedTimelineHandle, Props>(function S
           data: toTimeSeries(primaryLeg.samples, gapThresholdSec, (s) => Number(s.src_rtt_ms.toFixed(1))),
         },
         {
-          name: `${legLabel(primaryLeg)} 重传救回`,
+          name: `${legLabel(primaryLeg)} 重传接收`,
           type: "bar",
           yAxisIndex: 1,
           barMaxWidth: 5,
           itemStyle: { color: "rgba(245, 158, 11, 0.65)" },
-          data: toTimeSeries(primaryLeg.samples, gapThresholdSec, (s) => s.src_retrans),
+          data: toTimeSeries(primaryLeg.samples, gapThresholdSec, (s) => srtRetransCount(s, true)),
         },
         {
-          name: `${legLabel(primaryLeg)} 未恢复弃包`,
+          name: `${legLabel(primaryLeg)} SRT 接收丢弃`,
           type: "bar",
           yAxisIndex: 1,
           barMaxWidth: 5,
           itemStyle: { color: "#EF4444" },
-          data: toTimeSeries(primaryLeg.samples, gapThresholdSec, (s) => s.src_dropped),
+          data: toTimeSeries(primaryLeg.samples, gapThresholdSec, (s) => srtDropCount(s, true)),
         }
       );
     }
@@ -395,20 +396,20 @@ export const SyncedTimeline = forwardRef<SyncedTimelineHandle, Props>(function S
           data: toTimeSeries(primaryLeg.samples, gapThresholdSec, (s) => Number(s.dst_rtt_ms.toFixed(1))),
         },
         {
-          name: `${legLabel(primaryLeg)} 重传救回`,
+          name: `${legLabel(primaryLeg)} 重传发送`,
           type: "bar",
           yAxisIndex: 1,
           barMaxWidth: 5,
           itemStyle: { color: "rgba(245, 158, 11, 0.55)" },
-          data: toTimeSeries(primaryLeg.samples, gapThresholdSec, (s) => s.dst_retrans),
+          data: toTimeSeries(primaryLeg.samples, gapThresholdSec, (s) => srtRetransCount(s, false)),
         },
         {
-          name: `${legLabel(primaryLeg)} 未恢复弃包`,
+          name: `${legLabel(primaryLeg)} SRT 发送丢弃`,
           type: "bar",
           yAxisIndex: 1,
           barMaxWidth: 5,
           itemStyle: { color: "#EF4444" },
-          data: toTimeSeries(primaryLeg.samples, gapThresholdSec, (s) => s.dst_dropped),
+          data: toTimeSeries(primaryLeg.samples, gapThresholdSec, (s) => srtDropCount(s, false)),
         }
       );
     }
@@ -479,7 +480,9 @@ export const SyncedTimeline = forwardRef<SyncedTimelineHandle, Props>(function S
             if (pSample && Math.abs(pSample.ts - tsSec) <= gapThresholdSec) {
               const extras: string[] = [];
               if ((pSample.peak_src_dropped ?? 0) > 0 || (pSample.peak_dst_dropped ?? 0) > 0) {
-                extras.push(`单窗峰值弃包 入${pSample.peak_src_dropped ?? 0}/出${pSample.peak_dst_dropped ?? 0}`);
+                const inPeak = pSample.peak_src_dropped ?? (srtDropCount(pSample, true) != null ? 0 : "N/A");
+                const outPeak = pSample.peak_dst_dropped ?? (srtDropCount(pSample, false) != null ? 0 : "N/A");
+                extras.push(`单窗峰值 SRT 丢弃 入${inPeak}/出${outPeak}`);
               }
               if ((pSample.peak_ts_cc_errors ?? 0) > 0) {
                 extras.push(`TS CC 峰值 ${pSample.peak_ts_cc_errors}`);
@@ -541,14 +544,14 @@ export const SyncedTimeline = forwardRef<SyncedTimelineHandle, Props>(function S
   }, [data, showBackupOverlay, cleanView]);
 
   const layers = [
-    { ref: layer1Ref, name: "推流段 · 发端 → 中转服务器", meta: "码率 / 往返时延 / 重传与弃包", h: 156 },
+    { ref: layer1Ref, name: "推流段 · 发端 → 中转服务器", meta: "码率 / 往返时延 / 重传与 SRT 丢弃", h: 156 },
     {
       ref: layer2Ref,
       name: "帧率与码率联动",
       meta: "实时帧率 fps / 推流码率 Mb/s",
       h: 148,
     },
-    { ref: layer3Ref, name: "拉流段 · 中转服务器 → 收端", meta: "码率 / 往返时延 / 重传与弃包", h: 156 },
+    { ref: layer3Ref, name: "拉流段 · 中转服务器 → 收端", meta: "码率 / 往返时延 / 重传与 SRT 丢弃", h: 156 },
     { ref: layer4Ref, name: "整路信号状态", meta: "正常 / 波动 / 中断 · 遥测未知处留空", h: cleanView ? 124 : 156 },
   ];
 

@@ -4,6 +4,22 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct QueueDropClasses {
+    pub waiting_pkts: u64,
+    pub waiting_bytes: u64,
+    pub connected_pkts: u64,
+    pub connected_bytes: u64,
+    pub unknown_pkts: u64,
+    pub unknown_bytes: u64,
+}
+
+pub(crate) enum ReceiverState {
+    Waiting,
+    Connected,
+    Unknown,
+}
+
 /// Consistent point-in-time snapshot of application-layer media message accounting.
 ///
 /// Unit: application-layer SRT media messages (distinct from SRT protocol packets and 188-byte TS packets).
@@ -22,6 +38,8 @@ pub struct AppAccountingSnapshot {
     pub tx_failed_bytes: u64,
     pub queue_drop_pkts: u64,
     pub queue_drop_bytes: u64,
+    #[serde(default)]
+    pub queue_drop_classes: QueueDropClasses,
     pub reconnect_flush_pkts: u64,
     pub reconnect_flush_bytes: u64,
     pub shutdown_drop_pkts: u64,
@@ -55,6 +73,8 @@ struct QueuedItem {
 struct QueueState {
     buf: VecDeque<QueuedItem>,
     closed: bool,
+    receiver_state: ReceiverState,
+    queue_drop_classes: QueueDropClasses,
 
     rx_ok_pkts: u64,
     rx_ok_bytes: u64,
@@ -171,6 +191,8 @@ impl RingQueue {
             inner: Mutex::new(QueueState {
                 buf: VecDeque::with_capacity(cap),
                 closed: false,
+                receiver_state: ReceiverState::Waiting,
+                queue_drop_classes: QueueDropClasses::default(),
                 rx_ok_pkts: 0,
                 rx_ok_bytes: 0,
                 tx_ok_pkts: 0,
@@ -218,6 +240,20 @@ impl RingQueue {
                 g.queue_pending_bytes -= old_len;
                 g.queue_drop_pkts += 1;
                 g.queue_drop_bytes += old_len;
+                match g.receiver_state {
+                    ReceiverState::Waiting => {
+                        g.queue_drop_classes.waiting_pkts += 1;
+                        g.queue_drop_classes.waiting_bytes += old_len;
+                    }
+                    ReceiverState::Connected => {
+                        g.queue_drop_classes.connected_pkts += 1;
+                        g.queue_drop_classes.connected_bytes += old_len;
+                    }
+                    ReceiverState::Unknown => {
+                        g.queue_drop_classes.unknown_pkts += 1;
+                        g.queue_drop_classes.unknown_bytes += old_len;
+                    }
+                }
                 evicted = true;
             }
         }
@@ -233,6 +269,11 @@ impl RingQueue {
         }
         self.not_empty.notify_one();
         evicted
+    }
+
+    /// Record the relay's observed session state under the same mutex as eviction.
+    pub(crate) fn set_receiver_state(&self, state: ReceiverState) {
+        self.inner.lock().unwrap().receiver_state = state;
     }
 
     /// Pop the oldest queued packet into inflight state, waiting up to `timeout`.
@@ -341,6 +382,7 @@ impl RingQueue {
             tx_failed_bytes: g.tx_failed_bytes,
             queue_drop_pkts: g.queue_drop_pkts,
             queue_drop_bytes: g.queue_drop_bytes,
+            queue_drop_classes: g.queue_drop_classes,
             reconnect_flush_pkts: g.reconnect_flush_pkts,
             reconnect_flush_bytes: g.reconnect_flush_bytes,
             shutdown_drop_pkts: g.shutdown_drop_pkts,
@@ -369,6 +411,28 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::thread;
+
+    #[test]
+    fn overflow_uses_receiver_state_at_eviction() {
+        let queue = RingQueue::new(1);
+        queue.enqueue_rx(Arc::from([0; 10]), 0, 0);
+        queue.enqueue_rx(Arc::from([0; 20]), 0, 0);
+        queue.set_receiver_state(ReceiverState::Unknown);
+        queue.enqueue_rx(Arc::from([0; 30]), 0, 0);
+        queue.set_receiver_state(ReceiverState::Connected);
+        queue.enqueue_rx(Arc::from([0; 40]), 0, 0);
+        queue.set_receiver_state(ReceiverState::Waiting);
+        queue.enqueue_rx(Arc::from([0; 50]), 0, 0);
+        let snapshot = queue.accounting_snapshot();
+        assert_eq!(snapshot.queue_drop_pkts, 4);
+        assert_eq!(snapshot.queue_drop_bytes, 100);
+        assert_eq!(snapshot.queue_drop_classes, QueueDropClasses {
+            waiting_pkts: 2, waiting_bytes: 50,
+            connected_pkts: 1, connected_bytes: 30,
+            unknown_pkts: 1, unknown_bytes: 20,
+        });
+        assert!(snapshot.conservation_ok);
+    }
 
     #[test]
     fn ring_conservation_holds_across_overflow_flush_send_fail_and_shutdown() {
