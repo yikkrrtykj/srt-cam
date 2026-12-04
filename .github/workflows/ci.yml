@@ -30,7 +30,7 @@ jobs:
           npm ci
           npm run build
       - name: Test relay disposition arithmetic
-        run: node --experimental-strip-types --test tests/workbench-disposition.mjs
+        run: node --experimental-strip-types --test tests/workbench-disposition.mjs tests/broadcast-telemetry.mjs
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
@@ -64,9 +64,21 @@ jobs:
             npm run build --prefix web
             CGO_ENABLED=0 go build -o /tmp/srt-camd-reviewed ./cmd/srt-camd
           )
+          build_before() {
+            local tag="$1" rev="$2" baseline="$RUNNER_TEMP/srt-$1"
+            git fetch --depth=1 origin "$rev"
+            git worktree add --detach "$baseline" "$rev"
+            ln -s "$PWD/web/node_modules" "$baseline/web/node_modules"
+            (cd "$baseline" && npm run build --prefix web && CGO_ENABLED=0 go build -o "/tmp/srt-camd-$tag" ./cmd/srt-camd)
+          }
+          build_before v402 8dbcdf0bf402202510420beb75623ccf21d2df63
+          build_before v403 ed087fb26fdd2b020e6c73ac0cb612e079608fd2
           PLAYWRIGHT_PACKAGE="$RUNNER_TEMP/srt-browser/node_modules/playwright" \
-            SRT_CAMD=/tmp/srt-camd SRT_BASE_CAMD=/tmp/srt-camd-base SRT_BEFORE_CAMD=/tmp/srt-camd-reviewed \
-            WORKBENCH_EVIDENCE="$RUNNER_TEMP/workbench-evidence" node tests/workbench-qualification.cjs
+            SRT_CAMD=/tmp/srt-camd-v402 SRT_BASE_CAMD=/tmp/srt-camd-base SRT_BEFORE_CAMD=/tmp/srt-camd-reviewed \
+            WORKBENCH_EVIDENCE="$RUNNER_TEMP/workbench-evidence/v402-regression" node tests/workbench-qualification.cjs
+          PLAYWRIGHT_PACKAGE="$RUNNER_TEMP/srt-browser/node_modules/playwright" SRT_V404_FIXTURES=1 \
+            SRT_CAMD=/tmp/srt-camd SRT_V402_CAMD=/tmp/srt-camd-v402 SRT_V403_CAMD=/tmp/srt-camd-v403 \
+            WORKBENCH_EVIDENCE="$RUNNER_TEMP/workbench-evidence/v404" node tests/broadcast-workbench.cjs
       - name: Compare one-hour and 24-hour SQLite queries on this runner
         if: github.event_name == 'push'
         shell: bash
@@ -160,8 +172,13 @@ jobs:
         env:
           HISTORY_BRANCH: ${{ github.head_ref || github.ref_name }}
         run: |
-          if [[ "$HISTORY_BRANCH" == perf/v4.0.3-history-query ]]; then
+          if [[ "$HISTORY_BRANCH" == perf/v4.0.3-history-query || "$HISTORY_BRANCH" == feat/v4.0.4-broadcast-statistics ]]; then
             export SRT_HISTORY_RESOURCE_DIR="$RUNNER_TEMP/history-resource"
+          fi
+          if [[ "$HISTORY_BRANCH" == feat/v4.0.4-broadcast-statistics ]]; then
+            npm install --prefix "$RUNNER_TEMP/srt-history-browser" --no-audit --no-fund playwright@1.56.1
+            export PLAYWRIGHT_PACKAGE="$RUNNER_TEMP/srt-history-browser/node_modules/playwright"
+            export SRT_COMPARE_CONTROL_PLANE=ed087fb26fdd2b020e6c73ac0cb612e079608fd2
           fi
           bash tests/docker-rollback.sh 8b9a4abb10330f4995fe2b0667f3b606d6bf5f78 afc1d6b97b894927f5e985aaf6edf01049e0ef6c
       - name: Preserve history resource and live-media evidence

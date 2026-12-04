@@ -53,7 +53,7 @@ export function summarizeProtocol(points: ChannelSample[], ingress: boolean) {
   const singleDropped = observedSum(evidence.map(e => e?.single_dropped));
   const groupDropped = observedSum(evidence.map(e => e?.group_drop_pkts));
   const belated = observedSum(evidence.map(e => e?.single_belated));
-  const comparable = total > 0 && points.every((p, i) =>
+  const comparable = total > 0 && !!points[0].instance_id && points.every((p, i) =>
     p.protocol_counters_version === 1 &&
     p.instance_id === points[0].instance_id &&
     !p.timeline_bucket?.instance_changed &&
@@ -71,6 +71,18 @@ export function summarizeProtocol(points: ChannelSample[], ingress: boolean) {
 export function srtDropCount(sample: ChannelSample, ingress: boolean): number | null {
   const evidence = legEvidence(sample, ingress);
   return observedSum([evidence?.single_dropped, evidence?.group_drop_pkts]);
+}
+
+export function srtSingleDropCount(sample: ChannelSample, ingress: boolean): number | null {
+  return legEvidence(sample, ingress)?.single_dropped ?? null;
+}
+
+export function srtGroupDropCount(sample: ChannelSample, ingress: boolean): number | null {
+  return legEvidence(sample, ingress)?.group_drop_pkts ?? null;
+}
+
+export function srtLostCount(sample: ChannelSample, ingress: boolean): number | null {
+  return legEvidence(sample, ingress)?.single_lost ?? null;
 }
 
 export function srtRetransCount(sample: ChannelSample, ingress: boolean): number | null {

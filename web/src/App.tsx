@@ -59,6 +59,7 @@ export function App() {
     () => INITIAL_BOOT?.overview ?? null
   );
   const [sseLive, setSseLive] = useState(false);
+  const [liveUnavailable, setLiveUnavailable] = useState(false);
   const [tab, setTab] = useState<NavTab>(initial.tab);
   const [selectedGroupId, setSelectedGroupId] = useState<string>(initial.groupId);
   const [monitorSubTab, setMonitorSubTab] = useState<"realtime" | "diagnosis" | "logs">(
@@ -154,6 +155,12 @@ export function App() {
       void loadOverview();
     }
 
+    let staleTimer: number | undefined;
+    const markPending = () => {
+      if (staleTimer !== undefined) window.clearTimeout(staleTimer);
+      staleTimer = window.setTimeout(() => setLiveUnavailable(true), 12000);
+    };
+    markPending();
     const es = new EventSource("/api/v1/stream", { withCredentials: true });
     es.addEventListener("overview", (ev) => {
       try {
@@ -161,6 +168,8 @@ export function App() {
         overviewLoadedRef.current = true;
         setOverview(parsed);
         setSseLive(true);
+        setLiveUnavailable(false);
+        markPending();
       } catch {
         // ignore
       }
@@ -168,6 +177,8 @@ export function App() {
     es.onerror = () => setSseLive(false);
     return () => {
       es.close();
+      if (staleTimer !== undefined) window.clearTimeout(staleTimer);
+      setLiveUnavailable(false);
       setSseLive(false);
     };
   }, [auth?.authenticated, loadOverview]);
@@ -254,9 +265,9 @@ export function App() {
       >
         {/* Thin 48px Hardware Top Navigation Bar (Hidden in TV Wall Fullscreen & Evidence Clean Mode) */}
         {!hideTopHeader && (
-          <header className="sticky top-0 z-40 h-12 shrink-0 border-b border-[#1E222B] bg-[#111316] px-4 flex items-center justify-between gap-4">
+          <header className="sticky top-0 z-40 flex min-h-12 shrink-0 flex-wrap items-center justify-between gap-x-2 border-b border-[#1E222B] bg-[#111316] px-2 sm:flex-nowrap sm:px-4">
             {/* Left: Brand + 4 Clean Underline Nav Tabs */}
-            <div className="flex items-center gap-7 h-full">
+            <div className="flex min-w-0 flex-wrap items-center gap-2 sm:h-12 sm:flex-nowrap sm:gap-7">
               <button
                 type="button"
                 onClick={() => navigate("monitor")}
@@ -268,7 +279,7 @@ export function App() {
                 <span className="text-[13.5px] font-semibold tracking-wide">SRT-CAM</span>
               </button>
 
-              <nav className="flex items-center gap-6 h-full" aria-label="主导航">
+              <nav className="flex min-h-9 items-center gap-3 sm:h-full sm:gap-6" aria-label="主导航">
                 {(
                   [
                     { id: "monitor", label: "信号监看", badge: alertCount },
@@ -300,7 +311,7 @@ export function App() {
             </div>
 
             {/* Right: Editable Project/Sites Pill + Live SSE Dot + Logout */}
-            <div className="flex items-center gap-2.5">
+            <div className="flex min-w-0 items-center gap-2.5">
               {overview?.demo_mode && (
                 <span className="rounded border border-[#2C3240] bg-[#181B22] px-2 py-0.5 text-[11px] text-[#98A1B0]">
                   演示模式
@@ -411,6 +422,7 @@ export function App() {
           ) : tab === "monitor" ? (
             <MonitorPage
               overview={overview}
+              liveUnavailable={liveUnavailable}
               selectedGroupId={selectedGroupId}
               onSelectGroupId={setSelectedGroupId}
               initialSubTab={monitorSubTab}

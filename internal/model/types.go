@@ -309,6 +309,7 @@ type ChannelSample struct {
 	DstNAKCount           int64   `json:"dst_nak_count"`
 	DstBytes              int64   `json:"dst_bytes,omitempty"`
 	DstBufMs              float64 `json:"dst_buf_ms,omitempty"`
+	DstTSBPDMs            float64 `json:"dst_tsbpd_ms,omitempty"`
 	DstLinkBWMbps         float64 `json:"dst_link_bw_mbps,omitempty"`
 	DstMaxBWMbps          float64 `json:"dst_max_bw_mbps,omitempty"`
 	DstReconnects         int64   `json:"dst_reconnects,omitempty"`
