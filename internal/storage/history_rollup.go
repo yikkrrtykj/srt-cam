@@ -239,19 +239,36 @@ WHERE node_id = ? AND channel_id = ? AND ts BETWEEN ? AND ?`, key.node, key.chan
 	}
 	// Avoid storing empty ranges before the first actual observation.
 	first, last := fullHistoryBuckets(max(from, earliest.Int64-earliest.Int64%bucket), to, bucket)
+	covered, err := readHistoryRollupStarts(ctx, s.reader, key, first, last, bucket)
+	if err != nil {
+		return err
+	}
 	const perBatch = 32
-	for cursor := first; cursor <= last; cursor += perBatch * bucket {
-		end := min(last, cursor+(perBatch-1)*bucket)
-		if err := s.warmHistoryBatch(ctx, key, cursor, end, bucket); err != nil {
-			return err
-		}
-		if delay > 0 {
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(delay):
+	fillMissing := func(from, to int64) error {
+		for cursor := from; cursor <= to; cursor += perBatch * bucket {
+			end := min(to, cursor+(perBatch-1)*bucket)
+			if err := s.warmHistoryBatch(ctx, key, cursor, end, bucket); err != nil {
+				return err
+			}
+			if delay > 0 {
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-time.After(delay):
+				}
 			}
 		}
+		return nil
+	}
+	cursor := first
+	for _, stamp := range covered {
+		if err := fillMissing(cursor, stamp-bucket); err != nil {
+			return err
+		}
+		cursor = stamp + bucket
+	}
+	if err := fillMissing(cursor, last); err != nil {
+		return err
 	}
 	// Cap each resolution independently, including small buckets, without
 	// changing raw retention or keeping a long transaction open.

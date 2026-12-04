@@ -494,10 +494,6 @@ func (s *Store) QueryChannelTimeline(ctx context.Context, nodeID, channelID stri
 	return queryChannelInterval(ctx, s.reader, nodeID, channelID, fromTS, toTS, bucket, historyBucketsSQL)
 }
 
-func (s *Store) queryChannelTimeline(ctx context.Context, nodeID, channelID string, fromTS, toTS int64, maxPoints int, bucketSQL string) ([]model.ChannelSample, error) {
-	return queryChannelInterval(ctx, s.reader, nodeID, channelID, fromTS, toTS, timelineBucketWidth(fromTS, toTS, maxPoints), bucketSQL)
-}
-
 func timelineBucketWidth(fromTS, toTS int64, maxPoints int) int64 {
 	if maxPoints <= 0 {
 		maxPoints = 900

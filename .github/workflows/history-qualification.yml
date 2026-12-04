@@ -9,6 +9,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
@@ -21,6 +23,8 @@ jobs:
           go version | tee "$report/platform.txt"
           uname -a >> "$report/platform.txt"
           lscpu >> "$report/platform.txt"
+          git diff --name-only --diff-filter=AM 8dbcdf0bf402202510420beb75623ccf21d2df63 HEAD -- '*.go' \
+            | xargs -r gofmt -d | tee "$report/gofmt.txt"
           go test -c -o "$RUNNER_TEMP/history.test" ./internal/storage
           SRT_HISTORY_QUALIFY=1 "$RUNNER_TEMP/history.test" -test.run '^TestHistory(QueryPlan|SQLParity|ReadPool|RollupParityAndInvalidation)$' -test.v | tee "$report/query-plan.txt"
           "$RUNNER_TEMP/history.test" -test.run '^$' -test.bench '^BenchmarkHistoryQualification$' \

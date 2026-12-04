@@ -84,6 +84,10 @@ def get(url, *, peer=False):
 def media_stats():
     return get("http://127.0.0.1:28001/v1/stats")
 
+def coverage():
+    with sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=5) as cx:
+        return cx.execute("SELECT COUNT(*) FROM history_rollup_v1 WHERE channel_id='srt-cam1' AND bucket_seconds=95 AND bucket_ts BETWEEN ? AND ?", (fixture["from"], to)).fetchone()[0]
+
 def writes():
     with sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=5) as cx:
         return cx.execute("SELECT COUNT(*) FROM channel_samples WHERE channel_id='srt-cam1' AND ts > ?", (to,)).fetchone()[0]
@@ -100,6 +104,7 @@ def query(label, seconds, channel):
     return {"window": label, "channel": channel, "ms": round(ms, 2), "packets": count}
 
 before, rows_before = media_stats(), writes()
+coverage_before = coverage()
 bytes_before = (out / "continuity.ts").stat().st_size
 end_at = time.monotonic() + 21
 results, samples = [], []
@@ -129,6 +134,7 @@ if any(line.strip() == "true" for line in subprocess.check_output(
 report = {
     "http_queries": results, "collector_commits_before": rows_before,
     "collector_commits_after": rows_after, "receiver_bytes_before": bytes_before,
+    "sealed_95s_buckets_before": coverage_before, "sealed_95s_buckets_after": coverage(),
     "receiver_bytes_after": bytes_after, "same_engine_instance": before["instance_id"],
     "tx_ok_delta": after["app"]["tx_ok_pkts"] - before["app"]["tx_ok_pkts"],
     "queue_peak_before": before["app"]["queue_peak"], "queue_peak_after": after["app"]["queue_peak"],
