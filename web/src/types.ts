@@ -123,6 +123,19 @@ export interface ConnectionCounts {
   destination_reconnect: number;
 }
 
+export interface TimelineLegEvidence {
+  single_samples: number;
+  comparable_samples: number;
+  group_samples: number;
+  group_drop_samples: number;
+  group_drop_pkts?: number | null;
+  single_lost?: number | null;
+  single_retrans?: number | null;
+  single_dropped?: number | null;
+  single_belated?: number | null;
+  ts_observed_samples: number;
+}
+
 export interface ChannelSample {
   queue_drop_classes?: QueueDropClasses;
   relay_interval_bounds?: RelayIntervalBounds;
@@ -151,6 +164,9 @@ export interface ChannelSample {
   timeline_bucket?: {
     samples: number;
     native_samples: number;
+    app_conservation_samples?: number;
+    ingest_evidence?: TimelineLegEvidence;
+    egress_evidence?: TimelineLegEvidence;
     latest_ts: number;
     fault_ts: number;
     instance_changed?: boolean;

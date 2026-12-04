@@ -22,7 +22,8 @@ import {
 import { cn } from "@/lib/utils";
 import { copyToClipboard } from "@/lib/clipboard";
 import { MetricInfo, RelayDispositionCard } from "@/components/RelayDispositionCard";
-import { EngineLatencyCard, NetworkDiagnostics, srtDropCount } from "@/components/WorkbenchDiagnostics";
+import { EngineLatencyCard, NetworkDiagnostics, SrtDropValue } from "@/components/WorkbenchDiagnostics";
+import { srtDropCount, srtRetransCount, summarizeProtocol } from "@/lib/historicalTelemetry";
 
 interface Props {
   group: SignalGroupLiveView;
@@ -119,9 +120,12 @@ function legRetransMbps(mbps: number, pkts: number, retrans: number, dtSec: numb
   return (retrans * 1360 * 8) / (Math.max(dtSec, 2) * 1e6);
 }
 
-function calcRetransMbps(s: ChannelSample, dtSec: number): number {
-  const srcVal = legRetransMbps(s.src_mbps, protocolPackets(s, "src"), s.src_retrans, dtSec);
-  const dstVal = legRetransMbps(s.dst_mbps, protocolPackets(s, "dst"), s.dst_retrans, dtSec);
+function calcRetransMbps(s: ChannelSample, dtSec: number): number | null {
+  const src = srtRetransCount(s, true);
+  const dst = srtRetransCount(s, false);
+  if (src == null || dst == null) return null;
+  const srcVal = legRetransMbps(s.src_mbps, protocolPackets(s, "src"), src, dtSec);
+  const dstVal = legRetransMbps(s.dst_mbps, protocolPackets(s, "dst"), dst, dtSec);
   return Number((srcVal + dstVal).toFixed(3));
 }
 
@@ -139,7 +143,7 @@ function calcRateAndFpsAxes(samples: ChannelSample[]): {
     if (s.src_mbps > maxRate) maxRate = s.src_mbps;
     const dt = i > 0 ? Math.max(s.ts - samples[i - 1].ts, 2) : 2;
     const r = calcRetransMbps(s, dt);
-    if (r > maxRate) maxRate = r;
+    if (r != null && r > maxRate) maxRate = r;
     const f = s.video_fps ?? 0;
     if (f > maxFps) maxFps = f;
   }
@@ -600,13 +604,16 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
   const histSamples = activeLegHistory?.samples ?? [];
   const fresh = activeLeg.node_online && !statsUnavailable(s) && !s.stats_stale &&
     (s.stats_status ? s.stats_status === "ok" : s.has_native_stats);
-  const sampleScope = histSamples.length ? winLabel : "最近一次采样";
-  const scopedRelaySamples = timeline ? histSamples.filter((sample) => {
+  const selected = loadedScope === scopeKey && timeline
+    ? { from: timeline.from_ts, to: timeline.to_ts } : undefined;
+  const protocolPoints = selected || customRange ? histSamples : fresh ? [s] : [];
+  const sampleScope = selected || customRange ? winLabel : "最近一次采样";
+  const scopedRelaySamples = selected ? histSamples.filter((sample) => {
     const bounds = sample.relay_interval_bounds;
-    return !bounds || (bounds.from_ms >= timeline.from_ts * 1000 && bounds.to_ms < (timeline.to_ts + 1) * 1000);
+    return !bounds || (bounds.from_ms >= selected.from * 1000 && bounds.to_ms < (selected.to + 1) * 1000);
   }) : [];
-  const relay = <RelayDispositionCard samples={scopedRelaySamples} live={activeLeg} label={winLabel} />;
-  const diagnostics = <NetworkDiagnostics samples={histSamples} live={activeLeg} scope={sampleScope}
+  const relay = <RelayDispositionCard samples={scopedRelaySamples} live={activeLeg} label={winLabel} selected={selected} />;
+  const diagnostics = <NetworkDiagnostics samples={protocolPoints} live={activeLeg} scope={sampleScope}
     sourceStatus={srcSt} destinationStatus={dstSt} />;
   const hasHist = histSamples.length > 0;
   const connectionChanges = (side: "source" | "destination") => {
@@ -614,26 +621,17 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
     if (!points.length || points.some((x) => !x.connection_changes)) return "N/A";
     return points.reduce((n, x) => n + (side === "source" ? x.connection_changes!.source_reconnect : x.connection_changes!.destination_reconnect), 0).toLocaleString("en-US");
   };
-  const measuredProtocol = (side: "src" | "dst") => (hasHist ? histSamples : [s]).every((x) =>
-    x.has_native_stats && x.protocol_counters_version === 1 &&
-    (side === "src" ? x.ingest_stats?.status : x.egress_stats?.status) === "ok" &&
-    !(side === "src" ? x.ingest_bonding : x.egress_bonding)?.enabled);
+  const srcProtocol = summarizeProtocol(protocolPoints, true);
+  const dstProtocol = summarizeProtocol(protocolPoints, false);
+  const displayCount = (n: number | null) => n?.toLocaleString() ?? "N/A";
+  const displayPercent = (n: number | null, d: number | null) => n == null || d == null ? "N/A" : formatPct(n, d);
 
   const winSrcPackets = hasHist
     ? histSamples.reduce((acc, x) => acc + (x.src_packets ?? 0), 0)
     : s.src_packets ?? 0;
-  const winSrcProtocolPackets = hasHist
-    ? histSamples.reduce((acc, x) => acc + protocolPackets(x, "src"), 0)
-    : protocolPackets(s, "src");
   const winSrcBytes = hasHist
     ? histSamples.reduce((acc, x) => acc + (x.src_bytes ?? 0), 0)
     : s.src_bytes ?? 0;
-  const winSrcLost = hasHist ? histSamples.reduce((acc, x) => acc + x.src_lost, 0) : s.src_lost;
-  const winSrcRetrans = hasHist ? histSamples.reduce((acc, x) => acc + x.src_retrans, 0) : s.src_retrans;
-  const winSrcDropped = hasHist ? histSamples.reduce((acc, x) => acc + x.src_dropped, 0) : s.src_dropped;
-  const winSrcBelated = hasHist
-    ? histSamples.reduce((acc, x) => acc + (x.src_belated ?? 0), 0)
-    : s.src_belated ?? 0;
   const winSrcReconnects = hasHist
     ? histSamples.reduce((acc, x) => acc + (x.src_reconnects ?? 0), 0)
     : s.src_reconnects ?? 0;
@@ -641,15 +639,9 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
   const winDstPackets = hasHist
     ? histSamples.reduce((acc, x) => acc + (x.dst_packets ?? 0), 0)
     : s.dst_packets ?? 0;
-  const winDstProtocolPackets = hasHist
-    ? histSamples.reduce((acc, x) => acc + protocolPackets(x, "dst"), 0)
-    : protocolPackets(s, "dst");
   const winDstBytes = hasHist
     ? histSamples.reduce((acc, x) => acc + (x.dst_bytes ?? 0), 0)
     : s.dst_bytes ?? 0;
-  const winDstLost = hasHist ? histSamples.reduce((acc, x) => acc + x.dst_lost, 0) : s.dst_lost;
-  const winDstRetrans = hasHist ? histSamples.reduce((acc, x) => acc + x.dst_retrans, 0) : s.dst_retrans;
-  const winDstDropped = hasHist ? histSamples.reduce((acc, x) => acc + x.dst_dropped, 0) : s.dst_dropped;
   const winDstReconnects = hasHist
     ? histSamples.reduce((acc, x) => acc + (x.dst_reconnects ?? 0), 0)
     : s.dst_reconnects ?? 0;
@@ -704,8 +696,6 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
   const srcRttRange = calcMinMaxPositive(histSamples, (x) => x.src_rtt_ms);
   const dstRttRange = calcMinMaxPositive(histSamples, (x) => x.dst_rtt_ms);
 
-  const srcFlowing = activeLeg.node_online && s.src_mbps >= 0.1;
-  const dstFlowing = activeLeg.node_online && s.dst_mbps >= 0.1;
 
   const maxRestarts = activeLegHistory
     ? activeLegHistory.samples.reduce((m, x) => Math.max(m, x.restart_count), s.restart_count)
@@ -853,10 +843,7 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
               <div>
                 <div className="text-[#6F7889]">丢包 / 弃包</div>
                 <div className="tabular text-[12px] font-medium text-[#F1F3F6]">
-                  {winSrcLost} /{" "}
-                  <span className={winSrcDropped > 0 ? "text-[#F87171]" : "text-[#4ADE80]"}>
-                    {winSrcDropped}
-                  </span>
+                  {displayCount(srcProtocol.lost)} / <SrtDropValue stats={srcProtocol} />
                 </div>
               </div>
             </div>
@@ -894,10 +881,7 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
               <div>
                 <div className="text-[#6F7889]">丢包 / 弃包</div>
                 <div className="tabular text-[12px] font-medium text-[#F1F3F6]">
-                  {winDstLost} /{" "}
-                  <span className={winDstDropped > 0 ? "text-[#F87171]" : "text-[#4ADE80]"}>
-                    {winDstDropped}
-                  </span>
+                  {displayCount(dstProtocol.lost)} / <SrtDropValue stats={dstProtocol} />
                 </div>
               </div>
             </div>
@@ -1064,21 +1048,15 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
             </StatRow>
             <StatRow label="检测丢包 / 重传接收">
               <span className="tabular text-[#E6E9EF]">
-                {winSrcLost.toLocaleString()} ({measuredProtocol("src") ? formatPct(winSrcLost, winSrcProtocolPackets + winSrcLost) : "N/A"}) /{" "}
-                {winSrcRetrans.toLocaleString()} ({measuredProtocol("src") ? formatPct(winSrcRetrans, winSrcProtocolPackets + winSrcLost) : "N/A"})
+                {displayCount(srcProtocol.lost)} ({displayPercent(srcProtocol.lost, srcProtocol.denominator)}) /{" "}
+                {displayCount(srcProtocol.retrans)} ({displayPercent(srcProtocol.retrans, srcProtocol.denominator)})
+                {srcProtocol.partial && " · 部分时段缺少统计"}
               </span>
             </StatRow>
-            <StatRow label={ingestBonding ? "组SRT 接收丢弃 / 迟到包" : "SRT 接收丢弃 / 迟到包"}>
-              <span
-                className={cn(
-                  "tabular font-medium",
-                  winSrcDropped > 0 ? "text-[#F87171]" : srcFlowing ? "text-[#4ADE80]" : "text-[#98A1B0]"
-                )}
-              >
-                {winSrcDropped.toLocaleString()}
-                <span className="ml-1.5 font-normal text-[#757E8F]">
-                  / 迟到 {winSrcBelated.toLocaleString()}
-                </span>
+            <StatRow label="SRT 接收丢弃 / 迟到包">
+              <span className="tabular text-[#E6E9EF]">
+                <SrtDropValue stats={srcProtocol} />
+                <span className="ml-1.5 font-normal text-[#757E8F]">/ 迟到 {displayCount(srcProtocol.belated)}</span>
               </span>
             </StatRow>
             <StatRow label="推流成功连接 / 重连">
@@ -1204,19 +1182,13 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
             )}
             <StatRow label="出站检测丢包 / 重传发送">
               <span className="tabular text-[#E6E9EF]">
-                {winDstLost.toLocaleString()} ({measuredProtocol("dst") ? formatPct(winDstLost, winDstProtocolPackets) : "N/A"}) /{" "}
-                {winDstRetrans.toLocaleString()}
+                {displayCount(dstProtocol.lost)} ({displayPercent(dstProtocol.lost, dstProtocol.denominator)}) /{" "}
+                {displayCount(dstProtocol.retrans)} ({displayPercent(dstProtocol.retrans, dstProtocol.denominator)})
+                {dstProtocol.partial && " · 部分时段缺少统计"}
               </span>
             </StatRow>
             <StatRow label="SRT 发送丢弃">
-              <span
-                className={cn(
-                  "tabular font-medium",
-                  winDstDropped > 0 ? "text-[#F87171]" : dstFlowing ? "text-[#4ADE80]" : "text-[#98A1B0]"
-                )}
-              >
-                {winDstDropped.toLocaleString()}
-              </span>
+              <span className="tabular text-[#E6E9EF]"><SrtDropValue stats={dstProtocol} /></span>
             </StatRow>
             <StatRow label="接收端实际收流">
               <span className="tabular text-[#757E8F]">

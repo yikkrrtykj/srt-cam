@@ -203,9 +203,12 @@ export function SignalHealthPanel({ group, legStats, highRttMs, onRestartLeg }: 
         const bufReq = Math.max(s.src_buf_req_bytes ?? 0, s.dst_buf_req_bytes ?? 0);
         const bufEffCandidates = [s.src_buf_eff_bytes ?? 0, s.dst_buf_eff_bytes ?? 0].filter((v) => v > 0);
         const bufEff = bufEffCandidates.length > 0 ? Math.min(...bufEffCandidates) : 0;
+        const drops = s.queue_drop_classes;
+        const waitingDrops = drops?.waiting_pkts ?? 0;
+        const abnormalDrops = (s.app_queue_drops ?? 0) - waitingDrops;
         const appErrs =
           (s.app_send_errs ?? 0) +
-          (s.app_queue_drops ?? 0) +
+          abnormalDrops +
           (s.app_connect_errors ?? 0) +
           (s.app_rx_errors ?? 0);
         const hasIngestBonding = Boolean(s.ingest_bonding?.enabled);
@@ -423,18 +426,21 @@ export function SignalHealthPanel({ group, legStats, highRttMs, onRestartLeg }: 
                     </div>
                   </div>
                   <div className="rounded border border-[#1E222B] bg-[#13161B] px-2 py-1.5">
-                    <div className="text-[10px] text-[#757E8F]">
-                      {appErrs > 0 ? "发包错 / 溢出" : "系统 UDP 溢出"}
+                    <div className="text-[10px] text-[#757E8F]" title={drops
+                      ? `已连接时队列丢弃 ${drops.connected_pkts} · 连接状态未知时丢弃 ${drops.unknown_pkts} · 等待拉流时队列丢弃 ${waitingDrops} · 远端实际收流与画面需在接收端确认`
+                      : undefined}>
+                      {appErrs > 0 ? "发送失败 / 异常丢弃" : waitingDrops > 0 && udpDrops === 0 ? "等待拉流时队列丢弃" : "系统 UDP 溢出"}
                     </div>
                     <div
                       className={cn(
                         "tabular text-[12px] font-medium",
-                        appErrs > 0 || udpDrops > 0 ? "text-[#F87171]" : "text-[#4ADE80]"
+                        appErrs > 0 || udpDrops > 0 ? "text-[#F87171]" :
+                          waitingDrops > 0 ? "text-[#FBBF24]" : "text-[#4ADE80]"
                       )}
                     >
                       {appErrs > 0
-                        ? `${s.app_send_errs ?? 0} / ${s.app_queue_drops ?? 0}`
-                        : udpDrops}
+                        ? `${s.app_send_errs ?? 0} / ${abnormalDrops}`
+                        : udpDrops > 0 ? udpDrops : waitingDrops}
                     </div>
                   </div>
                 </div>

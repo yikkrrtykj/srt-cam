@@ -214,16 +214,34 @@ type TSIntervalCounters struct {
 	PartialTSBytes      int64 `json:"partial_ts_bytes"`
 }
 
+// TimelineLegEvidence holds observed deltas and coverage for one direction.
+// Group drops stay independent of the ordinary SRT counters and the latest group snapshot.
+type TimelineLegEvidence struct {
+	SingleSamples     int    `json:"single_samples"`
+	ComparableSamples int    `json:"comparable_samples"`
+	GroupSamples      int    `json:"group_samples"`
+	GroupDropSamples  int    `json:"group_drop_samples"`
+	GroupDropPkts     *int64 `json:"group_drop_pkts,omitempty"`
+	SingleLost        *int64 `json:"single_lost,omitempty"`
+	SingleRetrans     *int64 `json:"single_retrans,omitempty"`
+	SingleDropped     *int64 `json:"single_dropped,omitempty"`
+	SingleBelated     *int64 `json:"single_belated,omitempty"`
+	TSObservedSamples int    `json:"ts_observed_samples"`
+}
+
 // TimelineBucket describes an aggregate with state copied from its latest
 // observation and fault metadata selected independently by severity.
 type TimelineBucket struct {
-	IngestTS        *TSIntervalCounters `json:"ingest_ts,omitempty"`
-	EgressTS        *TSIntervalCounters `json:"egress_ts,omitempty"`
-	Samples         int                 `json:"samples"`
-	NativeSamples   int                 `json:"native_samples"`
-	LatestTS        int64               `json:"latest_ts"`
-	FaultTS         int64               `json:"fault_ts"`
-	InstanceChanged bool                `json:"instance_changed,omitempty"`
+	IngestEvidence         TimelineLegEvidence `json:"ingest_evidence"`
+	EgressEvidence         TimelineLegEvidence `json:"egress_evidence"`
+	IngestTS               *TSIntervalCounters `json:"ingest_ts,omitempty"`
+	EgressTS               *TSIntervalCounters `json:"egress_ts,omitempty"`
+	Samples                int                 `json:"samples"`
+	NativeSamples          int                 `json:"native_samples"`
+	AppConservationSamples int                 `json:"app_conservation_samples,omitempty"`
+	LatestTS               int64               `json:"latest_ts"`
+	FaultTS                int64               `json:"fault_ts"`
+	InstanceChanged        bool                `json:"instance_changed,omitempty"`
 }
 
 // ChannelSample is a single point-in-time telemetry snapshot for one physical channel leg.

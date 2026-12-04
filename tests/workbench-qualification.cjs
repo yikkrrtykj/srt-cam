@@ -116,6 +116,70 @@ function fixtureSample(leg, to, name, long) {
   return sample;
 }
 
+function historyPoint(sample, name) {
+  if (!name.startsWith("history-")) return sample;
+  const leg = { single_samples: 4, comparable_samples: 4, group_samples: 0, group_drop_samples: 0,
+    single_lost: 4, single_retrans: 5, single_dropped: 0, ts_observed_samples: 0 };
+  const history = {
+    samples: 4, native_samples: 4, latest_ts: sample.ts, fault_ts: sample.ts,
+    ingest_evidence: { ...leg }, egress_evidence: { ...leg },
+  };
+  sample.timeline_bucket = history;
+  if (name === "history-group") {
+    const group = { enabled: true, mode: "broadcast", valid: true,
+      native_group: { supported: true, valid: true, group_drop_pkts: 0 }, members: [],
+      path_total_dropped: 1000, path_total_mbps: 20 };
+    sample.ingest_bonding = { ...group, direction: "ingest" };
+    sample.egress_bonding = { ...group, direction: "egress" };
+    const evidence = { single_samples: 0, comparable_samples: 0, group_samples: 4,
+      group_drop_samples: 4, group_drop_pkts: 25, ts_observed_samples: 0 };
+    history.ingest_evidence = { ...evidence };
+    history.egress_evidence = { ...evidence };
+  } else if (name === "history-mixed") {
+    sample.protocol_counters_version = 0;
+    Object.assign(history.ingest_evidence, {
+      single_samples: 3, comparable_samples: 2, single_lost: 13, single_retrans: 17, single_dropped: 1,
+      group_samples: 1, group_drop_samples: 1, group_drop_pkts: 7,
+    });
+  } else {
+    sample.has_native_stats = false;
+    sample.stats_status = "unavailable";
+    history.native_samples = 2;
+    history.app_conservation_samples = 2;
+    sample.app_conservation_known = false;
+    history.ingest_ts = { ts_packets: 200, cc_errors: name === "history-partial-error" ? 3 : 0 };
+    Object.assign(history.ingest_evidence, {
+      single_samples: 2, comparable_samples: 2, single_dropped: 2, ts_observed_samples: 2,
+    });
+    Object.assign(history.egress_evidence, {
+      single_samples: 0, comparable_samples: 0, single_lost: null, single_retrans: null, single_dropped: null,
+      group_samples: 2, group_drop_samples: 1, group_drop_pkts: 6,
+    });
+  }
+  return sample;
+}
+
+async function routeFixture(page, ov, group, leg, name) {
+  const to = Math.floor(Date.now() / 1000);
+  const active = { ...group, legs: [{ ...leg, sample: fixtureSample(leg, to, name, false) }] };
+  const live = { ...ov, groups: [active] };
+  await page.route("**/api/v1/overview", (route) => route.fulfill({ json: live }));
+  await page.route("**/api/v1/stream", (route) => route.fulfill({
+    contentType: "text/event-stream", body: "event: overview\ndata: " + JSON.stringify(live) + "\n\n",
+  }));
+  await page.route("**/api/v1/timeline/**", (route) => {
+    const params = new URL(route.request().url()).searchParams;
+    const from = Number(params.get("from"));
+    const to = Number(params.get("to"));
+    const sample = historyPoint(fixtureSample(leg, to, name, to - from > 600), name);
+    return route.fulfill({ json: {
+      event_name: ov.event_name, from_ts: from, to_ts: to, group: active, live_group: active,
+      direction_label: active.direction_label, events: [],
+      legs: [{ leg, node_name: leg.node_id, host: [], samples: [sample] }],
+    } });
+  });
+}
+
 async function workbench(page, origin) {
   await page.goto(origin);
   await page.getByTestId("monitor-toolbar").getByRole("button", { name: "工作台" }).click();
@@ -130,6 +194,7 @@ async function run() {
   await mkdir(output, { recursive: true });
   const origin = await start(process.env.SRT_CAMD, 18892);
   const baseline = await start(process.env.SRT_BASE_CAMD, 18893);
+  const reviewed = await start(process.env.SRT_BEFORE_CAMD, 18894);
   const ov = await fetch(origin + "/api/v1/overview").then((r) => r.json());
   const group = ov.groups.find((g) => g.legs.length);
   assert.ok(group, "expected an available demo route");
@@ -142,6 +207,13 @@ async function run() {
     await old.scrollIntoViewIfNeeded();
     await before.screenshot({ path: join(output, "00-v401-before.png") });
     await before.close();
+    const beforeHistory = await browser.newPage({ viewport: { width: 1520, height: 960 } });
+    await routeFixture(beforeHistory, ov, group, leg, "history-group");
+    await workbench(beforeHistory, reviewed);
+    const beforeGroup = beforeHistory.getByTestId("network-ingress");
+    await textMatches(beforeGroup.getByTestId("srt-drop-value"), /^0$/);
+    await beforeGroup.screenshot({ path: join(output, "02-bonding-before.png") });
+    await beforeHistory.close();
     const cases = [
       ["normal", "校验通过", true], ["idle", "校验通过", false], ["owner-waiting", "校验通过", true],
       ["connected-overflow", "校验通过", true], ["opening-and-ending", "校验通过", true],
@@ -149,6 +221,10 @@ async function run() {
       ["stale", "暂无有效数据", false], ["restart", "区间数据不完整", false],
       ["mismatch", "收发数据存在差异", false], ["large", "校验通过", true],
       ["bonding", "校验通过", true],
+      ["history-group", "校验通过", true],
+      ["history-mixed", "校验通过", true],
+      ["history-partial-error", "区间数据不完整", false],
+      ["history-partial-clean", "区间数据不完整", false],
     ];
     for (const [name, verdict, hasBar] of cases) {
       const narrow = name === "large";
@@ -156,24 +232,7 @@ async function run() {
       const page = await browser.newPage({ viewport });
       const errors = [];
       page.on("pageerror", (e) => errors.push(e.message));
-      const to = Math.floor(Date.now() / 1000);
-      const active = { ...group, legs: [{ ...leg, sample: fixtureSample(leg, to, name, false) }] };
-      const live = { ...ov, groups: [active] };
-      await page.route("**/api/v1/overview", (route) => route.fulfill({ json: live }));
-      await page.route("**/api/v1/stream", (route) => route.fulfill({
-        contentType: "text/event-stream", body: "event: overview\ndata: " + JSON.stringify(live) + "\n\n",
-      }));
-      await page.route("**/api/v1/timeline/**", (route) => {
-        const params = new URL(route.request().url()).searchParams;
-        const from = Number(params.get("from"));
-        const to = Number(params.get("to"));
-        const sample = fixtureSample(leg, to, name, to - from > 600);
-        return route.fulfill({ json: {
-          event_name: ov.event_name, from_ts: from, to_ts: to, group: active, live_group: active,
-          direction_label: active.direction_label, events: [],
-          legs: [{ leg, node_name: leg.node_id, host: [], samples: [sample] }],
-        } });
-      });
+      await routeFixture(page, ov, group, leg, name);
       await workbench(page, origin);
       const card = page.getByTestId("relay-disposition");
       await textMatches(card.getByTestId("relay-verdict"), verdict);
@@ -207,7 +266,33 @@ async function run() {
         await page.getByText("高级统计 · UDP、原生 SRT、Bonding 与 TS", { exact: true }).click();
         await page.getByText(/物理路径合计 20\.00 Mb\/s/).first().waitFor();
       }
+      if (name === "history-group") {
+        for (const label of ["1小时", "24小时"]) {
+          await page.getByRole("button", { name: label, exact: true }).click();
+          await textMatches(card.getByTestId("relay-range"), "最近" + label);
+          for (const side of ["ingress", "egress"]) {
+            await textMatches(page.getByTestId("network-" + side).getByTestId("srt-drop-value"), "25");
+          }
+        }
+        await page.getByTestId("network-ingress").screenshot({ path: join(output, "03-bonding-after.png") });
+      }
+      if (name === "history-mixed") {
+        const network = page.getByTestId("network-ingress");
+        await textMatches(network.locator("dl").first(), "13 (N/A)");
+        await textMatches(network.getByTestId("srt-drop-value"), "普通 1 · 组级 7");
+      }
+      if (name.startsWith("history-partial-")) {
+        const network = page.getByTestId("network-ingress");
+        await textMatches(network.locator("dl").first(), "4 (N/A)");
+        await textMatches(network.getByTestId("srt-drop-value"), "2");
+        await textMatches(page.getByTestId("network-egress").getByTestId("srt-drop-value"), "6");
+        const ts = page.getByTestId("ingress-ts");
+        await textMatches(ts, name.endsWith("error") ? "检测到异常" : "已观测数据未见异常，部分时段缺少统计");
+        if (name.endsWith("error")) await textMatches(ts, "连续性错误 3");
+        await network.screenshot({ path: join(output, name + "-network.png") });
+      }
       if (name === "normal") {
+        await textMatches(card.getByTestId("relay-coverage"), "所选范围仅部分覆盖");
         await textMatches(page.getByTestId("ingress-ts"), "暂无有效 TS 观测");
         await textMatches(page.getByTestId("network-ingress").locator("dl").first(), "0.40%");
         await textMatches(page.getByTestId("network-ingress").locator("dl").first(), "0.50%");

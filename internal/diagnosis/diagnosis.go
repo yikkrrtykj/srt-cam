@@ -140,13 +140,16 @@ func DiagnoseChannel(
 
 	// 3a. Application-layer media delivery / queue / rx errors (normal reconnect live-edge flush is NOT an error)
 	queueDrops := sample.AppQueueDrops
-	if sample.QueueDropClasses != nil {
-		queueDrops -= sample.QueueDropClasses.WaitingPkts
+	queueDetail := fmt.Sprintf("队列丢弃（未分类） %d", queueDrops)
+	if drops := sample.QueueDropClasses; drops != nil {
+		queueDrops -= drops.WaitingPkts
+		queueDetail = fmt.Sprintf("已连接时队列丢弃 %d / 连接状态未知时丢弃 %d / 等待拉流时队列丢弃 %d",
+			drops.ConnectedPkts, drops.UnknownPkts, drops.WaitingPkts)
 	}
 	if sample.AppSendErrs > 0 || queueDrops > 0 || sample.AppRxErrors > 0 || sample.AppConnectErrors > 0 {
 		return model.FaultAppEgressError, "app",
-			fmt.Sprintf("%sVPS 转发异常 · 发送接口失败 %d / 通流或状态未知时丢弃 %d / 连接失败 %d / 接收接口错误 %d",
-				tag, sample.AppSendErrs, queueDrops, sample.AppConnectErrors, sample.AppRxErrors)
+			fmt.Sprintf("%sVPS 转发异常 · 发送接口失败 %d / %s / 连接失败 %d / 接收接口错误 %d",
+				tag, sample.AppSendErrs, queueDetail, sample.AppConnectErrors, sample.AppRxErrors)
 	}
 
 	if upFlow && !downFlow {

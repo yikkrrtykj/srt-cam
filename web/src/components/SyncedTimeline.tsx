@@ -2,6 +2,7 @@ import { useEffect, useImperativeHandle, useRef, forwardRef } from "react";
 import * as echarts from "echarts";
 import type { ChannelSample, GroupTimelineResponse, LegTimeline } from "@/types";
 import { formatTime } from "@/api";
+import { srtDropCount, srtRetransCount } from "@/lib/historicalTelemetry";
 
 export interface SyncedTimelineHandle {
   exportReportPNG: (headerLines: string[]) => void;
@@ -258,7 +259,7 @@ export const SyncedTimeline = forwardRef<SyncedTimelineHandle, Props>(function S
           yAxisIndex: 1,
           barMaxWidth: 5,
           itemStyle: { color: "rgba(245, 158, 11, 0.65)" },
-          data: toTimeSeries(primaryLeg.samples, gapThresholdSec, (s) => s.src_retrans),
+          data: toTimeSeries(primaryLeg.samples, gapThresholdSec, (s) => srtRetransCount(s, true)),
         },
         {
           name: `${legLabel(primaryLeg)} SRT 接收丢弃`,
@@ -266,7 +267,7 @@ export const SyncedTimeline = forwardRef<SyncedTimelineHandle, Props>(function S
           yAxisIndex: 1,
           barMaxWidth: 5,
           itemStyle: { color: "#EF4444" },
-          data: toTimeSeries(primaryLeg.samples, gapThresholdSec, (s) => s.src_dropped),
+          data: toTimeSeries(primaryLeg.samples, gapThresholdSec, (s) => srtDropCount(s, true)),
         }
       );
     }
@@ -400,7 +401,7 @@ export const SyncedTimeline = forwardRef<SyncedTimelineHandle, Props>(function S
           yAxisIndex: 1,
           barMaxWidth: 5,
           itemStyle: { color: "rgba(245, 158, 11, 0.55)" },
-          data: toTimeSeries(primaryLeg.samples, gapThresholdSec, (s) => s.dst_retrans),
+          data: toTimeSeries(primaryLeg.samples, gapThresholdSec, (s) => srtRetransCount(s, false)),
         },
         {
           name: `${legLabel(primaryLeg)} SRT 发送丢弃`,
@@ -408,7 +409,7 @@ export const SyncedTimeline = forwardRef<SyncedTimelineHandle, Props>(function S
           yAxisIndex: 1,
           barMaxWidth: 5,
           itemStyle: { color: "#EF4444" },
-          data: toTimeSeries(primaryLeg.samples, gapThresholdSec, (s) => s.dst_dropped),
+          data: toTimeSeries(primaryLeg.samples, gapThresholdSec, (s) => srtDropCount(s, false)),
         }
       );
     }

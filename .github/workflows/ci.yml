@@ -55,9 +55,35 @@ jobs:
             npm run build --prefix web
             CGO_ENABLED=0 go build -o /tmp/srt-camd-base ./cmd/srt-camd
           )
+          reviewed=9497c6c14fdfc4a5160ecf0edf7377c15ca318d3
+          git fetch --depth=1 origin "$reviewed"
+          git worktree add --detach "$RUNNER_TEMP/srt-workbench-reviewed" "$reviewed"
+          ln -s "$PWD/web/node_modules" "$RUNNER_TEMP/srt-workbench-reviewed/web/node_modules"
+          (
+            cd "$RUNNER_TEMP/srt-workbench-reviewed"
+            npm run build --prefix web
+            CGO_ENABLED=0 go build -o /tmp/srt-camd-reviewed ./cmd/srt-camd
+          )
           PLAYWRIGHT_PACKAGE="$RUNNER_TEMP/srt-browser/node_modules/playwright" \
-            SRT_CAMD=/tmp/srt-camd SRT_BASE_CAMD=/tmp/srt-camd-base \
+            SRT_CAMD=/tmp/srt-camd SRT_BASE_CAMD=/tmp/srt-camd-base SRT_BEFORE_CAMD=/tmp/srt-camd-reviewed \
             WORKBENCH_EVIDENCE="$RUNNER_TEMP/workbench-evidence" node tests/workbench-qualification.cjs
+      - name: Compare one-hour and 24-hour SQLite queries on this runner
+        if: github.event_name == 'push'
+        shell: bash
+        run: |
+          evidence="$RUNNER_TEMP/workbench-evidence"
+          before="$RUNNER_TEMP/srt-workbench-reviewed"
+          cp internal/storage/timeline_query_bench_test.go "$before/internal/storage/"
+          {
+            uname -sm
+            go version
+            lscpu
+            echo "base=$(git -C "$before" rev-parse HEAD) candidate=$(git rev-parse HEAD)"
+            for tree in "$before" "$PWD"; do
+              printf '\n%s\n' "$tree"
+              (cd "$tree" && go test ./internal/storage -run '^$' -bench '^BenchmarkTimelineQueryQualification$' -benchtime=4x -count=3)
+            done
+          } | tee "$evidence/sqlite-timeline-benchmark.txt"
       - name: Preserve workbench screenshots
         if: always()
         uses: actions/upload-artifact@v4

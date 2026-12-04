@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from "react";
-import { formatBytes, formatTime } from "@/api";
+import { formatBytes, formatDateTime } from "@/api";
 import { relayRows, relayPercent, summarizeRelay } from "@/lib/relayDisposition";
 import type { ChannelSample, LegLiveView } from "@/types";
 
@@ -20,13 +20,16 @@ export function MetricInfo({ label, children }: { label: string; children: React
   );
 }
 
-export function RelayDispositionCard({ samples, live, label }: {
+export function RelayDispositionCard({ samples, live, label, selected }: {
   samples: ChannelSample[];
   live: LegLiveView;
   label: string;
+  selected?: { from: number; to: number };
 }) {
   const [bytes, setBytes] = useState(false);
   const { state, totals, beginning, received, available, assigned, from, to } = summarizeRelay(samples, bytes);
+  const partial = selected != null && from != null && to != null &&
+    (from > selected.from * 1000 || to < selected.to * 1000);
   const showBar = state === "verified" && available != null && available > 0;
   const showFormula = state === "verified" && available != null && received != null && beginning != null;
   const display = (n: number | null) => n == null ? "N/A" : n.toLocaleString("en-US");
@@ -85,9 +88,14 @@ export function RelayDispositionCard({ samples, live, label }: {
           </div>
         )}
         <span data-testid="relay-verdict" className={state === "mismatch" ? "text-[#f87171]" : state === "verified" ? "text-[#83ad94]" : "text-[#9da8b9]"}>
-          区间 · {labels[state]}
+          {partial && state === "verified" ? "已覆盖区间" : "区间"} · {labels[state]}
         </span>
-        {from != null && to != null && <span className="ml-2 tabular text-[#9da8b9]">实际采样边界 {formatTime(from / 1000)}–{formatTime(to / 1000)}</span>}
+        {from != null && to != null && (
+          <div data-testid="relay-coverage" className="tabular text-[#9da8b9]">
+            {partial && <span className="mr-2 text-[#d5b978]">所选范围仅部分覆盖</span>}
+            实际采样边界 {formatDateTime(from / 1000)} – {formatDateTime(to / 1000)}
+          </div>
+        )}
       </div>
       <div className="mt-2 flex flex-wrap gap-x-3 gap-y-1 text-[11px] text-[#aeb8c7]" data-testid="relay-queue">
         <span>当前队列（快照）· {fresh && s.queue_cap != null ? (s.queue_depth ?? 0) + "/" + s.queue_cap : "N/A"}</span>

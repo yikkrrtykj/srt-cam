@@ -3,11 +3,11 @@ import type { ChannelSample } from "@/types";
 type State = "verified" | "mismatch" | "incomplete" | "unavailable" | "unsupported";
 
 export const relayRows = [
-  { key: "sent", label: "提交发送成功", color: "#58846e", detail: "VPS 已将媒体消息交给本机 SRT 发送接口。远端实际收流由接收端确认。" },
+  { key: "sent", label: "本机发送提交成功", color: "#58846e", detail: "VPS 已将媒体消息交给本机 SRT 发送接口。远端实际收流由接收端确认。" },
   { key: "failed", label: "发送接口失败", color: "#ea7777" },
-  { key: "connected", label: "通流期间队列满导致丢弃", color: "#d96066" },
-  { key: "waiting", label: "等待拉流期间队列满导致丢弃", color: "#ae9857" },
-  { key: "unknown", label: "连接状态未知期间丢弃", color: "#778496" },
+  { key: "connected", label: "已连接时队列丢弃", color: "#d96066", detail: "丢弃时引擎观测到拉流会话已连接。接收端的实际收流与画面需在接收端确认。" },
+  { key: "waiting", label: "等待拉流时队列丢弃", color: "#ae9857" },
+  { key: "unknown", label: "连接状态未知时丢弃", color: "#778496" },
   { key: "unclassified", label: "队列满导致丢弃（未分类）", color: "#687386", detail: "旧数据记录了队列丢弃总量，丢弃发生时的连接状态未知。" },
   { key: "flush", label: "连接时清除旧数据", color: "#bda55c" },
   { key: "shutdown", label: "引擎停止时丢弃", color: "#9b836d" },
@@ -20,8 +20,9 @@ const validCount = (value: number | null): value is number =>
   typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 
 export function summarizeRelay(samples: ChannelSample[], bytes = false) {
-  const observed = samples.filter((s) => s.has_native_stats || (s.timeline_bucket?.native_samples ?? 0) > 0);
-  const known = observed.filter((s) => s.app_conservation_known === true);
+  const observed = samples.filter((s) => s.timeline_bucket ? s.timeline_bucket.native_samples > 0
+    : s.has_native_stats && !s.stats_stale && (!s.stats_status || s.stats_status === "ok"));
+  const known = observed.filter((s) => (s.timeline_bucket?.app_conservation_samples ?? 0) > 0 || s.app_conservation_known === true);
   const first = samples[0];
   const last = samples.at(-1);
   const open = first?.relay_interval_bounds;
