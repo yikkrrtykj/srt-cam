@@ -14,14 +14,14 @@ import (
 // BenchmarkHistoryQualification measures the three supported qualification windows.
 func BenchmarkHistoryQualification(b *testing.B) {
 	ctx := context.Background()
-	store, err := Open(filepath.Join(b.TempDir(), "telemetry.db"))
+	store, err := openStore(filepath.Join(b.TempDir(), "telemetry.db"), false)
 	if err != nil {
 		b.Fatal(err)
 	}
 	b.Cleanup(func() { store.Close() })
 	const start, span = timelineFixtureStart, int64(86400)
-	samples := make([]model.ChannelSample, 0, span/2)
-	for offset := int64(0); offset < span; offset += 2 {
+	samples := make([]model.ChannelSample, 0, span/2+2)
+	for offset := int64(0); offset < span+4; offset += 2 {
 		entry := timelineSample(start+offset, "bench")
 		entry.SrcLost, entry.DstLost = 1, 2
 		entry.IngestTS = &model.TSContinuitySample{TSPackets: 1700, HasTSLock: true}
@@ -38,35 +38,45 @@ func BenchmarkHistoryQualification(b *testing.B) {
 		b.Fatal(err)
 	}
 	for _, window := range []int64{300, 3600, span} {
-		for _, strategy := range []string{"legacy", "sql", "go-stream"} {
+		from, to := start, start+window-1
+		width := timelineBucketWidth(from, to, 900)
+		if historyLookback(width) > 0 {
+			if err := store.warmHistory(ctx, historyKey{"node", "bench"}, from, to, width, 0); err != nil {
+				b.Fatal(err)
+			}
+		}
+		for _, strategy := range []string{"legacy", "sql", "go-stream", "rollup", "refresh"} {
 			b.Run(fmt.Sprintf("%s/%ds", strategy, window), func(b *testing.B) {
 				b.ReportAllocs()
+				begin, finish := from, to
+				if strategy == "refresh" {
+					begin, finish = from+4, to+4
+				}
 				for i := 0; i < b.N; i++ {
 					var packets int64
+					var err error
 					if strategy == "go-stream" {
-						var err error
-						packets, err = measureGoStream(ctx, store, start, start+window-1)
-						if err != nil {
-							b.Fatal(err)
-						}
+						packets, err = measureGoStream(ctx, store, begin, finish)
 					} else {
-						query := channelBucketsSQL
-						if strategy == "sql" {
-							query = historyBucketsSQL
-						}
-						rows, err := store.queryChannelTimeline(ctx, "node", "bench", start, start+window-1, 900, query)
-						if err != nil {
-							b.Fatal(err)
+						var rows []model.ChannelSample
+						switch strategy {
+						case "legacy":
+							rows, err = store.queryChannelTimeline(ctx, "node", "bench", begin, finish, 900, channelBucketsSQL)
+						case "sql":
+							rows, err = store.queryChannelTimeline(ctx, "node", "bench", begin, finish, 900, historyBucketsSQL)
+						default:
+							rows, err = store.QueryChannelTimeline(ctx, "node", "bench", begin, finish, 900)
 						}
 						for _, r := range rows {
 							packets += r.SrcPackets
 						}
 					}
-					b.StopTimer()
+					if err != nil {
+						b.Fatal(err)
+					}
 					if packets != window/2*100 {
 						b.Fatalf("%ds packet total=%d", window, packets)
 					}
-					b.StartTimer()
 				}
 			})
 		}

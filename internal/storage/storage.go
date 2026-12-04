@@ -145,13 +145,17 @@ func decodeV4Ext(raw string, c *model.ChannelSample) {
 
 // Store wraps a pure-Go SQLite database in WAL mode for 7-day telemetry and evidence retention.
 type Store struct {
-	db     *sql.DB
-	reader *sql.DB
+	db      *sql.DB
+	reader  *sql.DB
 	history *historyWorker
 }
 
 // Open initializes (or opens) the SQLite database at path (":memory:" allowed for tests).
 func Open(path string) (*Store, error) {
+	return openStore(path, true)
+}
+
+func openStore(path string, warmHistory bool) (*Store, error) {
 	if path != ":memory:" {
 		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 			return nil, fmt.Errorf("create db dir: %w", err)
@@ -202,7 +206,9 @@ func Open(path string) (*Store, error) {
 			_ = s.Close()
 			return nil, fmt.Errorf("create history rollups: %w", err)
 		}
-		s.startHistoryWorker()
+		if warmHistory {
+			s.startHistoryWorker()
+		}
 	}
 	return s, nil
 }
@@ -482,7 +488,7 @@ INSERT INTO channel_samples (
 // to at most maxPoints points while preserving exact summed numerator/denominator counts and short-window peaks.
 func (s *Store) QueryChannelTimeline(ctx context.Context, nodeID, channelID string, fromTS, toTS int64, maxPoints int) ([]model.ChannelSample, error) {
 	bucket := timelineBucketWidth(fromTS, toTS, maxPoints)
-	if s.history != nil && historyLookback(bucket) > 0 && fromTS >= 0 && toTS < math.MaxInt64 {
+	if s.reader != s.db && historyLookback(bucket) > 0 && fromTS >= 0 && fromTS <= toTS && toTS <= math.MaxInt64-96 {
 		return s.queryHistoryRollups(ctx, nodeID, channelID, fromTS, toTS, bucket)
 	}
 	return queryChannelInterval(ctx, s.reader, nodeID, channelID, fromTS, toTS, bucket, historyBucketsSQL)

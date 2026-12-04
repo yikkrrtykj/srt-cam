@@ -160,6 +160,16 @@ func (s *Store) queryHistoryRollups(ctx context.Context, node, channel string, f
 		// One indexed range scan is cheaper on an empty or sparse cache.
 		return queryChannelInterval(ctx, tx, node, channel, from, to, bucket, historyBucketsSQL)
 	}
+	missingRuns, expected := 0, first
+	for _, entry := range covered {
+		if entry.start != expected {
+			missingRuns++
+		}
+		expected = entry.start + bucket
+	}
+	if missingRuns > 8 {
+		return queryChannelInterval(ctx, tx, node, channel, from, to, bucket, historyBucketsSQL)
+	}
 	var result []model.ChannelSample
 	cursor := from
 	for _, entry := range covered {
@@ -261,7 +271,7 @@ func (s *Store) warmHistoryBatch(ctx context.Context, key historyKey, first, las
 	if err := tx.QueryRowContext(ctx, historyRevisionSQL).Scan(&revision); err != nil {
 		return err
 	}
-	existing, err := readHistoryRollups(ctx, tx, key, first, last, bucket)
+	existing, err := readHistoryRollupStarts(ctx, tx, key, first, last, bucket)
 	if err != nil || len(existing) == int((last-first)/bucket+1) {
 		return err
 	}
@@ -291,11 +301,11 @@ func (s *Store) warmHistoryBatch(ctx context.Context, key historyKey, first, las
 		return nil
 	}
 	cursor := first
-	for _, entry := range existing {
-		if err := collect(cursor, entry.start-bucket); err != nil {
+	for _, start := range existing {
+		if err := collect(cursor, start-bucket); err != nil {
 			return err
 		}
-		cursor = entry.start + bucket
+		cursor = start + bucket
 	}
 	if err := collect(cursor, last); err != nil {
 		return err
@@ -322,9 +332,33 @@ func (s *Store) warmHistoryBatch(ctx context.Context, key historyKey, first, las
 	}
 	defer stmt.Close()
 	for _, entry := range encoded {
-		if _, err := stmt.ExecContext(ctx, key.node, key.channel, entry.start, bucket, entry.data); err != nil {
+		var payload any
+		if entry.data != nil {
+			payload = entry.data
+		}
+		if _, err := stmt.ExecContext(ctx, key.node, key.channel, entry.start, bucket, payload); err != nil {
 			return err
 		}
 	}
 	return w.Commit()
+}
+
+func readHistoryRollupStarts(ctx context.Context, reader timelineReader, key historyKey, first, last, bucket int64) ([]int64, error) {
+	rows, err := reader.QueryContext(ctx, `
+SELECT bucket_ts FROM history_rollup_v1
+WHERE node_id = ? AND channel_id = ? AND bucket_seconds = ? AND bucket_ts BETWEEN ? AND ?
+ORDER BY bucket_ts`, key.node, key.channel, bucket, first, last)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []int64
+	for rows.Next() {
+		var stamp int64
+		if err := rows.Scan(&stamp); err != nil {
+			return nil, err
+		}
+		out = append(out, stamp)
+	}
+	return out, rows.Err()
 }
