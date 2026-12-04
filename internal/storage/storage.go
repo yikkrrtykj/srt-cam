@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -146,6 +147,7 @@ func decodeV4Ext(raw string, c *model.ChannelSample) {
 type Store struct {
 	db     *sql.DB
 	reader *sql.DB
+	history *historyWorker
 }
 
 // Open initializes (or opens) the SQLite database at path (":memory:" allowed for tests).
@@ -196,6 +198,11 @@ func Open(path string) (*Store, error) {
 			return nil, fmt.Errorf("open sqlite readers: %w", err)
 		}
 		s.reader = reader
+		if _, err := db.Exec(historySchema); err != nil {
+			_ = s.Close()
+			return nil, fmt.Errorf("create history rollups: %w", err)
+		}
+		s.startHistoryWorker()
 	}
 	return s, nil
 }
@@ -204,6 +211,10 @@ func Open(path string) (*Store, error) {
 func (s *Store) Close() error {
 	if s == nil || s.db == nil {
 		return nil
+	}
+	if s.history != nil {
+		s.history.cancel()
+		<-s.history.done
 	}
 	if s.reader != s.db {
 		return errors.Join(s.reader.Close(), s.db.Close())
@@ -460,16 +471,28 @@ INSERT INTO channel_samples (
 		}
 	}
 
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.queueHistoryWarm(channels)
+	return nil
 }
 
 // QueryChannelTimeline returns channel samples in [fromTS, toTS], automatically downsampling
 // to at most maxPoints points while preserving exact summed numerator/denominator counts and short-window peaks.
 func (s *Store) QueryChannelTimeline(ctx context.Context, nodeID, channelID string, fromTS, toTS int64, maxPoints int) ([]model.ChannelSample, error) {
-	return s.queryChannelTimeline(ctx, nodeID, channelID, fromTS, toTS, maxPoints, channelBucketsSQL)
+	bucket := timelineBucketWidth(fromTS, toTS, maxPoints)
+	if s.history != nil && historyLookback(bucket) > 0 && fromTS >= 0 && toTS < math.MaxInt64 {
+		return s.queryHistoryRollups(ctx, nodeID, channelID, fromTS, toTS, bucket)
+	}
+	return queryChannelInterval(ctx, s.reader, nodeID, channelID, fromTS, toTS, bucket, historyBucketsSQL)
 }
 
 func (s *Store) queryChannelTimeline(ctx context.Context, nodeID, channelID string, fromTS, toTS int64, maxPoints int, bucketSQL string) ([]model.ChannelSample, error) {
+	return queryChannelInterval(ctx, s.reader, nodeID, channelID, fromTS, toTS, timelineBucketWidth(fromTS, toTS, maxPoints), bucketSQL)
+}
+
+func timelineBucketWidth(fromTS, toTS int64, maxPoints int) int64 {
 	if maxPoints <= 0 {
 		maxPoints = 900
 	}
@@ -484,13 +507,20 @@ func (s *Store) queryChannelTimeline(ctx context.Context, nodeID, channelID stri
 			bucket = 1
 		}
 	}
+	return bucket
+}
 
+type timelineReader interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}
+
+func queryChannelInterval(ctx context.Context, reader timelineReader, nodeID, channelID string, fromTS, toTS, bucket int64, bucketSQL string) ([]model.ChannelSample, error) {
 	var rows *sql.Rows
 	var err error
 	if bucket == 1 {
-		rows, err = s.reader.QueryContext(ctx, channelRowsSQL, nodeID, channelID, fromTS, toTS)
+		rows, err = reader.QueryContext(ctx, channelRowsSQL, nodeID, channelID, fromTS, toTS)
 	} else {
-		rows, err = s.reader.QueryContext(ctx, bucketSQL, bucket, bucket, nodeID, channelID, fromTS, toTS)
+		rows, err = reader.QueryContext(ctx, bucketSQL, bucket, bucket, nodeID, channelID, fromTS, toTS)
 	}
 	if err != nil {
 		return nil, err
