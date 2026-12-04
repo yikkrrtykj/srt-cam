@@ -8,7 +8,11 @@ const frame = "min-w-0 rounded-lg border border-[#282c35] bg-[#111316] p-3";
 const count = (value: number) => value.toLocaleString("en-US");
 const ms = (value?: number) => value == null || !Number.isFinite(value) ? "N/A" : value.toFixed(0) + " ms";
 
-function Continuity({ points, ingress }: { points: ChannelSample[]; ingress: boolean }) {
+export function MediaContinuity({ points, ingress, advanced = false }: {
+  points: ChannelSample[];
+  ingress: boolean;
+  advanced?: boolean;
+}) {
   const side = ingress ? "ingest_ts" : "egress_ts";
   const { samples, observations, partial } = tsHistory(points, ingress);
   const latestSample = points.at(-1);
@@ -17,6 +21,7 @@ function Continuity({ points, ingress }: { points: ChannelSample[]; ingress: boo
     const v = s[key];
     return n + (typeof v === "number" ? v : 0);
   }, 0);
+  const shown = (n: number) => observations > 0 || n > 0 ? count(n) : "N/A";
   const errors = sum("cc_errors") > 0 || sum("sync_errors") > 0 || sum("tei_errors") > 0;
   const verdict = errors ? "检测到异常" : observations === 0 ? "N/A" : partial
     ? "已观测数据未见异常，部分时段缺少统计" : "未发现异常";
@@ -27,18 +32,19 @@ function Continuity({ points, ingress }: { points: ChannelSample[]; ingress: boo
     ["null_packets", "空 TS 包"], ["non_ts_payloads", "非 TS 数据"], ["partial_ts_bytes", "不完整 TS 字节"],
   ] as const;
   return (
-    <div className="mt-2 border-t border-[#232730] pt-1.5 text-[11px]" data-testid={ingress ? "ingress-ts" : "egress-ts"}>
-      <span className="text-[#a4afbf]">{ingress ? "入站媒体连续性" : "发送前媒体连续性"} · </span>
+    <div className={advanced ? "text-[11px]" : "mt-2 border-t border-[#232730] pt-1.5 text-[11px]"}
+      data-testid={(advanced ? "advanced-" : "") + (ingress ? "ingress-ts" : "egress-ts")}>
+      {!advanced && <span className="text-[#a4afbf]">{ingress ? "入站媒体连续性" : "发送前媒体连续性"} · </span>}
       <span className={errors ? "text-[#f87171]" : "text-[#d2d8e1]"}>{verdict}</span>{" "}
       <MetricInfo label="媒体连续性">TS 连续性反映观测点的媒体结构。CC 错误用于排查，实际丢帧和解码画面由接收端确认。</MetricInfo>
       {verdict === "N/A" && <span className="text-[#a4afbf]">暂无有效 TS 观测</span>}
-      {errors && <p className="mt-1 text-[#a4afbf]">连续性错误 {count(sum("cc_errors"))} · 格式同步错误 {count(sum("sync_errors"))} · 传输错误标记 {count(sum("tei_errors"))}{partial && " · 部分时段缺少统计"}</p>}
+      {errors && <p className="mt-1 text-[#a4afbf]">连续性错误 {shown(sum("cc_errors"))} · 格式同步错误 {shown(sum("sync_errors"))} · 传输错误标记 {shown(sum("tei_errors"))}{partial && " · 部分时段缺少统计"}</p>}
       {!!samples.length && <details className="mt-1 text-[#a4afbf]">
         <summary className="cursor-pointer">TS 详细统计</summary>
         <dl className="mt-1 grid grid-cols-2 gap-x-2 gap-y-1">
           {details.map(([key, label]) => (
             <div key={key} className="tabular flex min-w-0 flex-wrap justify-between gap-x-1" title={key}>
-              <dt>{label}</dt><dd>{count(sum(key))}</dd>
+              <dt>{label}</dt><dd>{shown(sum(key))}</dd>
             </div>
           ))}
           <div className="tabular flex flex-wrap justify-between gap-x-1"><dt>末次采样活跃 PID 数量</dt><dd>{latest?.active_pids ?? "N/A"}</dd></div>
@@ -107,7 +113,7 @@ export function NetworkDiagnostics({ samples, live, scope, sourceStatus, destina
                 : <>当前发送缓存 {ms(fresh ? s.dst_buf_ms : undefined)} · 实际收流待接收端确认{" "}
                 <MetricInfo label="接收端实际收流">VPS 可观察本机发送及 SRT 协议反馈。远端解码画面由接收端确认。</MetricInfo></>}
             </div>
-            <Continuity points={points} ingress={ingress} />
+            <MediaContinuity points={points} ingress={ingress} />
           </section>;
         })}
       </div>

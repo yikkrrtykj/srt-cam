@@ -289,6 +289,9 @@ async function run() {
         const ts = page.getByTestId("ingress-ts");
         await textMatches(ts, name.endsWith("error") ? "检测到异常" : "已观测数据未见异常，部分时段缺少统计");
         if (name.endsWith("error")) await textMatches(ts, "连续性错误 3");
+        await page.getByText("高级统计 · UDP、原生 SRT、Bonding 与 TS", { exact: true }).click();
+        const advanced = page.getByTestId("advanced-ingress-ts");
+        await textMatches(advanced, name.endsWith("error") ? "连续性错误 3" : "已观测数据未见异常，部分时段缺少统计");
         await network.screenshot({ path: join(output, name + "-network.png") });
       }
       if (name === "normal") {

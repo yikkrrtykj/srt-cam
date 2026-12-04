@@ -480,7 +480,9 @@ export const SyncedTimeline = forwardRef<SyncedTimelineHandle, Props>(function S
             if (pSample && Math.abs(pSample.ts - tsSec) <= gapThresholdSec) {
               const extras: string[] = [];
               if ((pSample.peak_src_dropped ?? 0) > 0 || (pSample.peak_dst_dropped ?? 0) > 0) {
-                extras.push(`单窗峰值 SRT 丢弃 入${pSample.peak_src_dropped ?? 0}/出${pSample.peak_dst_dropped ?? 0}`);
+                const inPeak = pSample.peak_src_dropped ?? (srtDropCount(pSample, true) != null ? 0 : "N/A");
+                const outPeak = pSample.peak_dst_dropped ?? (srtDropCount(pSample, false) != null ? 0 : "N/A");
+                extras.push(`单窗峰值 SRT 丢弃 入${inPeak}/出${outPeak}`);
               }
               if ((pSample.peak_ts_cc_errors ?? 0) > 0) {
                 extras.push(`TS CC 峰值 ${pSample.peak_ts_cc_errors}`);

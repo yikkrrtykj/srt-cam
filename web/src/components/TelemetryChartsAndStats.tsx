@@ -22,7 +22,7 @@ import {
 import { cn } from "@/lib/utils";
 import { copyToClipboard } from "@/lib/clipboard";
 import { MetricInfo, RelayDispositionCard } from "@/components/RelayDispositionCard";
-import { EngineLatencyCard, NetworkDiagnostics, SrtDropValue } from "@/components/WorkbenchDiagnostics";
+import { EngineLatencyCard, MediaContinuity, NetworkDiagnostics, SrtDropValue } from "@/components/WorkbenchDiagnostics";
 import { srtDropCount, srtRetransCount, summarizeProtocol } from "@/lib/historicalTelemetry";
 
 interface Props {
@@ -52,10 +52,6 @@ const REALTIME_SYNC_GROUP = "srt-cam-realtime-sync";
 
 function statsUnavailable(s: ChannelSample): boolean {
   return s.fault_code === "NO_NATIVE_STATS" || s.fault_code === "STATS_STALE" || s.fault_code === "NODE_UNREACHABLE";
-}
-
-function intervalTS(s: ChannelSample, side: "ingest_ts" | "egress_ts") {
-  return s.timeline_bucket ? s.timeline_bucket[side] : s[side];
 }
 
 function protocolPackets(s: ChannelSample, side: "src" | "dst"): number {
@@ -655,37 +651,6 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
   const winAppConnectErrors = hasHist
     ? histSamples.reduce((acc, x) => acc + (x.app_connect_errors ?? 0), 0)
     : s.app_connect_errors ?? 0;
-  const winInTSPackets = hasHist
-    ? histSamples.reduce((acc, x) => acc + (intervalTS(x, "ingest_ts")?.ts_packets ?? 0), 0)
-    : s.ingest_ts?.ts_packets ?? 0;
-  const winInTSCC = hasHist
-    ? histSamples.reduce((acc, x) => acc + (intervalTS(x, "ingest_ts")?.cc_errors ?? 0), 0)
-    : s.ingest_ts?.cc_errors ?? 0;
-  const winInTSSync = hasHist
-    ? histSamples.reduce((acc, x) => acc + (intervalTS(x, "ingest_ts")?.sync_errors ?? 0), 0)
-    : s.ingest_ts?.sync_errors ?? 0;
-  const winInTSTEI = hasHist
-    ? histSamples.reduce((acc, x) => acc + (intervalTS(x, "ingest_ts")?.tei_errors ?? 0), 0)
-    : s.ingest_ts?.tei_errors ?? 0;
-  const winInTSDup = hasHist
-    ? histSamples.reduce((acc, x) => acc + (intervalTS(x, "ingest_ts")?.duplicate_packets ?? 0), 0)
-    : s.ingest_ts?.duplicate_packets ?? 0;
-  const winInTSDiscont = hasHist
-    ? histSamples.reduce((acc, x) => acc + (intervalTS(x, "ingest_ts")?.discontinuity_events ?? 0), 0)
-    : s.ingest_ts?.discontinuity_events ?? 0;
-  const winOutTSPackets = hasHist
-    ? histSamples.reduce((acc, x) => acc + (intervalTS(x, "egress_ts")?.ts_packets ?? 0), 0)
-    : s.egress_ts?.ts_packets ?? 0;
-  const winOutTSCC = hasHist
-    ? histSamples.reduce((acc, x) => acc + (intervalTS(x, "egress_ts")?.cc_errors ?? 0), 0)
-    : s.egress_ts?.cc_errors ?? 0;
-  const winOutTSSync = hasHist
-    ? histSamples.reduce((acc, x) => acc + (intervalTS(x, "egress_ts")?.sync_errors ?? 0), 0)
-    : s.egress_ts?.sync_errors ?? 0;
-  const winOutTSTEI = hasHist
-    ? histSamples.reduce((acc, x) => acc + (intervalTS(x, "egress_ts")?.tei_errors ?? 0), 0)
-    : s.egress_ts?.tei_errors ?? 0;
-
   const hasSrcBuf = (s.src_buf_req_bytes ?? 0) > 0;
   const hasDstBuf = (s.dst_buf_req_bytes ?? 0) > 0;
   const srcBufCapped = hasSrcBuf && (s.src_buf_eff_bytes ?? 0) < (s.src_buf_req_bytes ?? 0);
@@ -1091,20 +1056,9 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
                 </span>
               </StatRow>
             )}
-            {(s.ingest_ts || winInTSPackets > 0) && (
-              <StatRow label="入站媒体连续性">
-                <span className="tabular text-[#E6E9EF]" title="CC 错误仅表示检测到 TS 连续性异常，不等于精确丢包或丢帧数">
-                  <span className={winInTSCC > 0 || winInTSSync > 0 || winInTSTEI > 0 ? "text-[#FBBF24] font-medium" : "text-[#4ADE80]"}>
-                    连续性错误 {winInTSCC}
-                  </span>
-                  <span className="text-[#757E8F]">
-                    {" "}
-                    · 格式同步错误 {winInTSSync} · 传输错误标记 {winInTSTEI} · 重复 {winInTSDup} · 不连续 {winInTSDiscont} ·{" "}
-                    {s.ingest_ts?.has_ts_lock ? `${s.ingest_ts.active_pids} 活跃 PID` : "暂未识别 TS"}
-                  </span>
-                </span>
-              </StatRow>
-            )}
+            <StatRow label="入站媒体连续性">
+              <MediaContinuity points={protocolPoints} ingress advanced />
+            </StatRow>
             <StatRow label="数据更新状态 / 引擎实例 ID">
               <span className={cn("tabular", s.stats_stale ? "text-[#FBBF24]" : "text-[#98A1B0]")}>
                 {s.stats_stale ? "已过期" : s.stats_status === "invalid" ? "无效" : s.stats_status === "unsupported" ? "不支持" : fresh ? "正常" : "不可用"}
@@ -1208,20 +1162,9 @@ export function TelemetryChartsAndStats({ group, nodes, legIdx, layout }: Props)
                 </span>
               </StatRow>
             )}
-            {(s.egress_ts || winOutTSPackets > 0) && (
-              <StatRow label="发送前媒体连续性">
-                <span className="tabular text-[#E6E9EF]" title="仅统计本地提交至 libsrt 的 MPEG-TS 载荷，不代表远端解码器已解码">
-                  <span className={winOutTSCC > 0 || winOutTSSync > 0 || winOutTSTEI > 0 ? "text-[#FBBF24] font-medium" : "text-[#4ADE80]"}>
-                    连续性错误 {winOutTSCC}
-                  </span>
-                  <span className="text-[#757E8F]">
-                    {" "}
-                    · 格式同步错误 {winOutTSSync} · 传输错误标记 {winOutTSTEI} ·{" "}
-                    {s.egress_ts?.has_ts_lock ? `${s.egress_ts.active_pids} 活跃 PID` : "暂未识别 TS"}
-                  </span>
-                </span>
-              </StatRow>
-            )}
+            <StatRow label="发送前媒体连续性">
+              <MediaContinuity points={protocolPoints} ingress={false} advanced />
+            </StatRow>
             <StatRow label="拉流成功连接 / 重连">
               <span className="tabular text-[#E6E9EF]">
                 {hasHist || fresh ? winDstReconnects : "N/A"} / {connectionChanges("destination")}
