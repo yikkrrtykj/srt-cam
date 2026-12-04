@@ -103,6 +103,8 @@ func TestTimelineRetainsPartialProtocolAndTSBeforeMissingSamples(t *testing.T) {
 				row.StatsStatus = "unavailable"
 			} else {
 				row.SrcLost = 2
+				row.DstLost = 1
+				row.EgressStats = &model.LegTelemetry{Status: "unavailable"}
 				if channel != "unsupported" {
 					row.IngestTS = &model.TSContinuitySample{TSPackets: 100, HasTSLock: true}
 				}
@@ -125,6 +127,10 @@ func TestTimelineRetainsPartialProtocolAndTSBeforeMissingSamples(t *testing.T) {
 		if sample.HasNativeStats || bucket.NativeSamples != 2 || ev.ComparableSamples != 2 ||
 			ev.SingleLost == nil || *ev.SingleLost != 4 || bucket.Samples != 4 {
 			t.Fatalf("%s: earlier observations did not survive the missing representative: %+v", channel, bucket)
+		}
+		out := bucket.EgressEvidence
+		if out.SingleSamples != 0 || out.SingleLost == nil || *out.SingleLost != 2 || out.SingleDropped != nil {
+			t.Fatalf("%s: one known positive metric must not invent a zero for another: %+v", channel, out)
 		}
 		if channel == "unsupported" {
 			if ev.TSObservedSamples != 0 || bucket.IngestTS != nil {

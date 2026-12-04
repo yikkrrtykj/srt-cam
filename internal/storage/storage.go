@@ -521,12 +521,10 @@ WITH samples AS (
 ), observed_samples AS (
 	SELECT *,
 		CASE WHEN native_valid AND ingest_group = 0 AND (ingest_status = 'ok'
-			OR (contract_version = 0 AND COALESCE(ingest_status, 'unsupported') = 'unsupported' AND src_connected <> 0)
-			OR src_lost > 0 OR src_retrans > 0 OR src_dropped > 0)
+			OR (contract_version = 0 AND COALESCE(ingest_status, 'unsupported') = 'unsupported' AND src_packets > 0))
 			THEN 1 ELSE 0 END AS ingest_single,
 		CASE WHEN native_valid AND egress_group = 0 AND (egress_status = 'ok'
-			OR (contract_version = 0 AND COALESCE(egress_status, 'unsupported') = 'unsupported' AND dst_connected <> 0)
-			OR dst_lost > 0 OR dst_retrans > 0 OR dst_dropped > 0)
+			OR (contract_version = 0 AND COALESCE(egress_status, 'unsupported') = 'unsupported' AND dst_packets > 0))
 			THEN 1 ELSE 0 END AS egress_single
 	FROM bounded_samples
 ), aggregate AS MATERIALIZED (
@@ -559,10 +557,14 @@ WITH samples AS (
 		SUM(CASE WHEN native_valid AND ingest_group = 1 THEN 1 ELSE 0 END) AS ingest_group_samples,
 		COUNT(CASE WHEN native_valid AND contract_version = 1 AND ingest_group = 1 AND ingest_group_drops >= 0 THEN 1 END) AS ingest_group_drop_samples,
 		SUM(CASE WHEN native_valid AND contract_version = 1 AND ingest_group = 1 AND ingest_group_drops >= 0 THEN ingest_group_drops END) AS ingest_group_drop_pkts,
-		SUM(CASE WHEN ingest_single = 1 THEN src_lost END) AS ingest_single_lost,
-		SUM(CASE WHEN ingest_single = 1 THEN src_retrans END) AS ingest_single_retrans,
-		SUM(CASE WHEN ingest_single = 1 THEN src_dropped END) AS ingest_single_dropped,
-		SUM(CASE WHEN ingest_single = 1 THEN src_belated END) AS ingest_single_belated,
+		SUM(CASE WHEN ingest_single = 1 OR (native_valid AND ingest_group = 0 AND src_lost > 0)
+			THEN src_lost END) AS ingest_single_lost,
+		SUM(CASE WHEN ingest_single = 1 OR (native_valid AND ingest_group = 0 AND src_retrans > 0)
+			THEN src_retrans END) AS ingest_single_retrans,
+		SUM(CASE WHEN ingest_single = 1 OR (native_valid AND ingest_group = 0 AND src_dropped > 0)
+			THEN src_dropped END) AS ingest_single_dropped,
+		SUM(CASE WHEN ingest_single = 1 OR (native_valid AND ingest_group = 0 AND src_belated > 0)
+			THEN src_belated END) AS ingest_single_belated,
 		SUM(CASE WHEN native_valid AND json_extract(ext, '$.ingest_ts.has_ts_lock') = 1
 			AND json_extract(ext, '$.ingest_ts.ts_packets') > 0 THEN 1 ELSE 0 END) AS ingest_ts_observed,
 		SUM(egress_single) AS egress_single_samples,
@@ -570,9 +572,12 @@ WITH samples AS (
 		SUM(CASE WHEN native_valid AND egress_group = 1 THEN 1 ELSE 0 END) AS egress_group_samples,
 		COUNT(CASE WHEN native_valid AND contract_version = 1 AND egress_group = 1 AND egress_group_drops >= 0 THEN 1 END) AS egress_group_drop_samples,
 		SUM(CASE WHEN native_valid AND contract_version = 1 AND egress_group = 1 AND egress_group_drops >= 0 THEN egress_group_drops END) AS egress_group_drop_pkts,
-		SUM(CASE WHEN egress_single = 1 THEN dst_lost END) AS egress_single_lost,
-		SUM(CASE WHEN egress_single = 1 THEN dst_retrans END) AS egress_single_retrans,
-		SUM(CASE WHEN egress_single = 1 THEN dst_dropped END) AS egress_single_dropped,
+		SUM(CASE WHEN egress_single = 1 OR (native_valid AND egress_group = 0 AND dst_lost > 0)
+			THEN dst_lost END) AS egress_single_lost,
+		SUM(CASE WHEN egress_single = 1 OR (native_valid AND egress_group = 0 AND dst_retrans > 0)
+			THEN dst_retrans END) AS egress_single_retrans,
+		SUM(CASE WHEN egress_single = 1 OR (native_valid AND egress_group = 0 AND dst_dropped > 0)
+			THEN dst_dropped END) AS egress_single_dropped,
 		SUM(CASE WHEN native_valid AND json_extract(ext, '$.egress_ts.has_ts_lock') = 1
 			AND json_extract(ext, '$.egress_ts.ts_packets') > 0 THEN 1 ELSE 0 END) AS egress_ts_observed,
 		COUNT(CASE WHEN native_valid THEN json_extract(ext, '$.ingest_ts') END) AS ingest_ts_samples,

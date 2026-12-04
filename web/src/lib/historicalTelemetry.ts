@@ -13,13 +13,14 @@ function legEvidence(sample: ChannelSample, ingress: boolean): TimelineLegEviden
 
   const group = ingress ? sample.ingest_bonding : sample.egress_bonding;
   const status = (ingress ? sample.ingest_stats : sample.egress_stats)?.status;
-  const connected = ingress ? sample.src_connected : sample.dst_connected;
+  const legacyPackets = (ingress ? sample.src_packets : sample.dst_packets) ?? 0;
   const ts = ingress ? sample.ingest_ts : sample.egress_ts;
   const lost = ingress ? sample.src_lost : sample.dst_lost;
   const retrans = ingress ? sample.src_retrans : sample.dst_retrans;
   const dropped = ingress ? sample.src_dropped : sample.dst_dropped;
   const legacy = !sample.protocol_counters_version && (!status || status === "unsupported");
-  const single = !group?.enabled && (status === "ok" || (legacy && connected) || lost > 0 || retrans > 0 || dropped > 0);
+  const single = !group?.enabled && (status === "ok" || (legacy && legacyPackets > 0));
+  const knownSingle = (n: number) => !group?.enabled && (single || n > 0) ? n : null;
   const native = group?.native_group;
   const groupDrop = sample.protocol_counters_version === 1 && group?.enabled && group.valid && native?.supported && native.valid
     ? native.group_drop_pkts : undefined;
@@ -29,10 +30,10 @@ function legEvidence(sample: ChannelSample, ingress: boolean): TimelineLegEviden
     group_samples: Number(group?.enabled === true),
     group_drop_samples: Number(groupDrop != null),
     group_drop_pkts: groupDrop,
-    single_lost: single ? lost : null,
-    single_retrans: single ? retrans : null,
-    single_dropped: single ? dropped : null,
-    single_belated: single && ingress ? sample.src_belated ?? 0 : null,
+    single_lost: knownSingle(lost),
+    single_retrans: knownSingle(retrans),
+    single_dropped: knownSingle(dropped),
+    single_belated: ingress ? knownSingle(sample.src_belated ?? 0) : null,
     ts_observed_samples: Number(ts?.has_ts_lock === true && ts.ts_packets > 0),
   };
 }
@@ -62,7 +63,8 @@ export function summarizeProtocol(points: ChannelSample[], ingress: boolean) {
   const denominator = comparable && attempts > 0 ? attempts : null;
   return {
     lost, retrans, singleDropped, groupDropped, groupSamples, belated, denominator,
-    partial: singleSamples + groupDropSamples > 0 && singleSamples + groupDropSamples < total,
+    partial: [lost, retrans, singleDropped, groupDropped, belated].some(n => n != null) &&
+      singleSamples + groupDropSamples < total,
   };
 }
 
