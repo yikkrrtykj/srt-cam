@@ -4,7 +4,7 @@ import type { ChannelSample, GroupTimelineResponse, SignalGroupLiveView } from "
 import { api, formatTime, getCachedTimeline, setCachedTimeline } from "@/api";
 import { cn } from "@/lib/utils";
 import { BroadcastStatistics } from "@/components/BroadcastStatistics";
-import { srtDropCount, srtLostCount, srtRetransCount, usableNative } from "@/lib/historicalTelemetry";
+import { srtSingleDropCount, srtGroupDropCount, srtLostCount, srtRetransCount, usableNative } from "@/lib/historicalTelemetry";
 
 interface Props {
   group: SignalGroupLiveView;
@@ -134,6 +134,7 @@ export function TelemetryChartsAndStats({ group, legIdx, technical }: Props) {
   const [windowSec, setWindowSec] = useState(5 * 60);
   const [customRange, setCustomRange] = useState<{ from: number; to: number } | null>(null);
   const scopeKey = [group.id, windowSec, customRange?.from, customRange?.to].join("/");
+  const [historyFailed, setHistoryFailed] = useState(false);
   const [loadedScope, setLoadedScope] = useState(scopeKey);
   const [timeline, setTimeline] = useState<GroupTimelineResponse | null>(() =>
     getCachedTimeline(group.id, 5 * 60)
@@ -167,6 +168,7 @@ export function TelemetryChartsAndStats({ group, legIdx, technical }: Props) {
 
     const cached = customRange ? null : getCachedTimeline(group.id, windowSec);
     setTimeline(cached ?? null);
+    setHistoryFailed(false);
     setLoadedScope(scopeKey);
 
     async function load(bypassCache: boolean) {
@@ -180,9 +182,12 @@ export function TelemetryChartsAndStats({ group, legIdx, technical }: Props) {
           signal: ctrl.signal,
           bypassCache,
         });
-        if (active && !ctrl.signal.aborted) setTimeline(res);
+        if (active && !ctrl.signal.aborted) {
+          setTimeline(res);
+          setHistoryFailed(false);
+        }
       } catch {
-        // retain last snapshot
+        if (active && !ctrl.signal.aborted) setHistoryFailed(true);
       } finally {
         inFlight = false;
         if (currentCtrl === ctrl) currentCtrl = null;
@@ -466,7 +471,11 @@ export function TelemetryChartsAndStats({ group, legIdx, technical }: Props) {
           yAxisIndex: 2,
           barMaxWidth: 5,
           itemStyle: { color: ingress ? COLOR_CRIMSON : COLOR_EGRESS_DROP },
-          data: toSeries(samples, gapThresholdSec, (s) => srtDropCount(s, ingress)),
+          data: toSeries(samples, gapThresholdSec, (s) => srtSingleDropCount(s, ingress)),
+        });
+        if (samples.some(s => srtGroupDropCount(s, ingress) != null)) rightSeries.push({
+          name: ingress ? "Input Group Drops" : "Output Group Drops", type: "bar", yAxisIndex: 2, barMaxWidth: 5,
+          data: toSeries(samples, gapThresholdSec, (s) => srtGroupDropCount(s, ingress)),
         });
       }
     }
@@ -646,7 +655,7 @@ export function TelemetryChartsAndStats({ group, legIdx, technical }: Props) {
         </section>}
       </div>
       <BroadcastStatistics group={group} leg={activeLeg} points={points} relayPoints={relayPoints}
-        range={selected} historical={customRange !== null} technical={technical} />
+        range={selected} historical={customRange !== null} technical={technical} historyFailed={historyFailed} />
     </div>
   );
 }

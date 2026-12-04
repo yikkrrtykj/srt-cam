@@ -35,7 +35,7 @@ import { StopStreamDialog } from "@/components/StopStreamDialog";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
-import { StatusBadge, TallyDot } from "@/components/ui/badge";
+import { TallyDot } from "@/components/ui/badge";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
 import { copyToClipboard } from "@/lib/clipboard";

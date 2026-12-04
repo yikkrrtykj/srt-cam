@@ -9,23 +9,28 @@ export function currentAvailable(leg: LegLiveView): boolean {
   return leg.node_online && usableNative(leg.sample);
 }
 
+export function directionAvailable(leg: LegLiveView, input: boolean): boolean {
+  if (!currentAvailable(leg)) return false;
+  const s = leg.sample;
+  const known = input ? s.ingest_stats : s.egress_stats;
+  const connected = input ? s.src_connected : s.dst_connected;
+  return !known || known.status === "ok" || (!connected && known.status === "unavailable");
+}
+
 export function streamState(group: SignalGroupLiveView, leg: LegLiveView, input: boolean): { label: string; tone: Tone } {
   const s = leg.sample;
   if (!group.enabled) return { label: "Stopped", tone: "unknown" };
   if (!leg.node_online) return { label: "Unavailable", tone: "unknown" };
   if (!group.expected_active && s.fault_code === "IDLE_EXPECTED_OFF") return { label: "Standby", tone: "unknown" };
   if (s.fault_code === "CLOUD_PROCESS_DOWN" || s.fault_code === "STREAM_STOPPED") return { label: "Stopped", tone: group.expected_active ? "bad" : "unknown" };
-  if (!currentAvailable(leg)) return { label: "Unavailable", tone: "unknown" };
+  if (!directionAvailable(leg, input)) return { label: "Unavailable", tone: "unknown" };
 
   const connected = input ? s.src_connected : s.dst_connected;
   const mbps = input ? s.src_mbps : s.dst_mbps;
-  const direction = input ? s.ingest_stats : s.egress_stats;
-  if (connected && direction && direction.status !== "ok") return { label: "Unavailable", tone: "unknown" };
   if (connected && mbps > 0) return { label: "Streaming", tone: "ok" };
   if (connected) return { label: "Connected", tone: "unknown" };
-  const offline = s.fault_code === (input ? "UPSTREAM_OFFLINE" : "DOWNSTREAM_OFFLINE");
   const hasPreviousConnection = (input ? s.connection_totals?.source_success : s.connection_totals?.destination_success) ?? 0;
-  if (offline && group.expected_active && hasPreviousConnection > 0) return { label: "Disconnected", tone: "bad" };
+  if (hasPreviousConnection > 0) return { label: "Disconnected", tone: group.expected_active ? "bad" : "unknown" };
   return { label: !input && leg.target_addr ? "Disconnected" : "Listening", tone: "unknown" };
 }
 
@@ -119,15 +124,16 @@ export function fieldFindings(group: SignalGroupLiveView, leg: LegLiveView, poin
     if (currentAvailable(leg) && group.enabled && group.expected_active) {
       for (const input of [true, false]) {
         const { label } = streamState(group, leg, input);
-        const code = input ? "UPSTREAM_OFFLINE" : "DOWNSTREAM_OFFLINE";
-        if (s.fault_code === code || (input && s.src_connected && s.src_mbps === 0)) {
-          const firstWait = label === "Listening" || (!input && label === "Disconnected" && !(s.connection_totals?.destination_success ?? 0));
-          results.push({ segment: input ? "SRT Input" : "SRT Output",
-            name: firstWait ? input ? "Waiting for Source" : "Waiting for Receiver" : input ? "Source Stream Interruption" : "Destination Disconnected",
-            tone: firstWait || label === "Connected" ? "warn" : "bad",
-            evidence: label === "Connected" ? "会话已连接，当前观测码率为 0。" : label,
-            check: input ? "确认编码器是否输出、会话状态及计划停播。" : "核对 Decoder 会话、实际重连与接收统计。" });
-        }
+        const offline = s.fault_code === (input ? "UPSTREAM_OFFLINE" : "DOWNSTREAM_OFFLINE");
+        if (label === "Unavailable" || label === "Streaming" || (label === "Listening" && !offline)) continue;
+        const firstWait = label === "Listening" || (!input && label === "Disconnected" && !(s.connection_totals?.destination_success ?? 0));
+        const noMedia = label === "Connected";
+        results.push({ segment: input ? "SRT Input" : "SRT Output",
+          name: noMedia ? input ? "Source Connected · No Media" : "Destination Connected · No Media"
+            : firstWait ? input ? "Waiting for Source" : "Waiting for Receiver" : input ? "Source Stream Interruption" : "Destination Disconnected",
+          tone: firstWait || noMedia ? "warn" : "bad",
+          evidence: noMedia ? "会话已连接，当前观测码率为 0。" : label,
+          check: input ? "确认编码器是否输出、会话状态及计划停播。" : "核对 Decoder 会话、实际重连与接收统计。" });
       }
     }
   }
@@ -174,6 +180,9 @@ export function fieldFindings(group: SignalGroupLiveView, leg: LegLiveView, poin
       const ingress = code === "UPSTREAM_DEGRADED";
       finding = { segment: ingress ? "SRT Input" : "SRT Output", name: ingress ? "Input Network Degradation" : "Output Network Degradation",
         tone: "warn", evidence: fault, check: "对照同段码率、RTT、缓冲和实际弃包，并检查另一端设备。" };
+    } else if (code === "CLOUD_PROCESS_RESTARTED" || code === "APP_EGRESS_ERROR") {
+      finding = { segment: "Relay", name: code === "CLOUD_PROCESS_RESTARTED" ? "Engine Restart Observed" : "Application I/O Error",
+        tone: "warn", evidence: fault, check: "核对实例 ID、服务日志、套接字与接收端画面。" };
     } else if (code === "CLOUD_UDP_BUF_DROP") {
       finding = { segment: "Relay", name: "VPS UDP Errors", tone: "warn", evidence: fault,
         check: "核对主机 UDP 计数、CPU、队列和其他通道的同一时段。" };

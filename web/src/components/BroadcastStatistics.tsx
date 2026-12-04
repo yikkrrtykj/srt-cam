@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
 import type { BondingGroupStatus, ChannelSample, LegLiveView, SignalGroupLiveView } from "@/types";
-import { currentAvailable, directionalRange, fieldFindings, relayCoverage, streamState, transportRange, type Range, type Tone } from "@/lib/broadcastTelemetry";
+import { currentAvailable, directionAvailable, directionalRange, fieldFindings, relayCoverage, streamState, transportRange, type Range, type Tone } from "@/lib/broadcastTelemetry";
 import { relayPercent, summarizeRelay } from "@/lib/relayDisposition";
 
 const colors: Record<Tone, string> = { ok: "text-emerald-300", warn: "text-amber-300", bad: "text-red-400", unknown: "text-[#aab4c3]" };
@@ -24,13 +24,14 @@ const positive = (n?: number) => n != null && n > 0 ? n : null;
 export function StreamOverview({ group, leg }: { group: SignalGroupLiveView; leg: LegLiveView }) {
   const input = streamState(group, leg, true);
   const output = streamState(group, leg, false);
-  const available = currentAvailable(leg);
+  const inputAvailable = directionAvailable(leg, true);
+  const outputAvailable = directionAvailable(leg, false);
   const fps = positive(leg.sample.video_fps);
   return <div aria-label="Stream Overview" className="flex flex-wrap gap-x-5 gap-y-2 text-xs tabular-nums">
     <OverviewValue label="Stream State"><span className={colors[input.tone]}>Input {input.label}</span><span className="text-[#7c8797]"> / </span><span className={colors[output.tone]}>Output {output.label}</span></OverviewValue>
-    <OverviewValue label="Input Bitrate">{rate(available ? leg.sample.src_mbps : null)}</OverviewValue>
-    <OverviewValue label="Output Bitrate">{rate(available ? leg.sample.dst_mbps : null)}</OverviewValue>
-    <OverviewValue label="Video Frame Rate">{fixed(available ? fps : null, 2, "fps")}{available && fps != null && <span className="ml-1 text-[#aab4c3]">估算</span>}</OverviewValue>
+    <OverviewValue label="Input Bitrate">{rate(inputAvailable ? leg.sample.src_mbps : null)}</OverviewValue>
+    <OverviewValue label="Output Bitrate">{rate(outputAvailable ? leg.sample.dst_mbps : null)}</OverviewValue>
+    <OverviewValue label="Video Frame Rate">{fixed(inputAvailable ? fps : null, 2, "fps")}{inputAvailable && fps != null && <span className="ml-1 text-[#aab4c3]">估算</span>}</OverviewValue>
     <OverviewValue label="Route">{({ primary: "主路", backup: "备路" } as Record<string, string>)[leg.role] ?? "单路"} · {leg.node_name || leg.node_id}</OverviewValue>
     <OverviewValue label="Mode">{leg.sample.ingest_bonding?.enabled || leg.sample.egress_bonding?.enabled ? "SRT Bonding Relay" : "SRT Relay"}</OverviewValue>
   </div>;
@@ -70,7 +71,7 @@ function LinkStats({ leg, input, data }: { leg: LegLiveView; input: boolean; dat
   const group = input ? s.ingest_bonding : s.egress_bonding;
   const dir = input ? s.ingest_stats : s.egress_stats;
   const connected = input ? s.src_connected : s.dst_connected;
-  const fresh = currentAvailable(leg) && connected && (!dir || dir.status === "ok");
+  const fresh = directionAvailable(leg, input) && connected && (!dir || dir.status === "ok");
   const single = fresh && !group?.enabled;
   const bandwidth = positive(input ? s.src_link_bw_mbps : s.dst_max_bw_mbps);
   const counts = (value: number | null) => <Counter value={value} denominator={data.denominator} />;
@@ -86,7 +87,7 @@ function LinkStats({ leg, input, data }: { leg: LegLiveView; input: boolean; dat
     <div className="border-t border-[#2a303b] px-3 pt-1 text-[11px] text-[#aab4c3]">Selected Range · SRT Protocol</div>
     <Rows rows={[
       { label: input ? "Received Packets" : "Sent Packets", value: count(data.packets) },
-      { label: input ? "Received Bytes" : "Sent Bytes", value: bytes(data.bytes) },
+      { label: input ? "Received Unique Bytes" : "Sent Unique Bytes", value: bytes(data.bytes) },
       { label: "Lost Packets", value: counts(data.lost), tone: (data.lost ?? 0) > 0 ? "warn" : undefined },
       { label: input ? "Retransmitted Packets (RX)" : "Resent Packets", value: counts(data.retrans), tone: (data.retrans ?? 0) > 0 ? "warn" : undefined },
       { label: input ? "Skipped Packets" : "Dropped Packets", id: "srt-drop-value", value: counts(data.singleDropped), tone: (data.singleDropped ?? 0) > 0 ? "bad" : undefined },
@@ -190,22 +191,23 @@ function BondingStats({ group, input, drops, available }: { group?: BondingGroup
       { label: "Group Drops · Selected Range", value: count(drops), tone: (drops ?? 0) > 0 ? "bad" : undefined },
     ]} />
     {group.members?.length ? <table className="workbench-table">
-      <thead><tr><th scope="col">Member Path</th>{group.members.map((m, i) => <th scope="col" key={m.token}>Path {i + 1}</th>)}</tr></thead>
+      <thead><tr><th scope="col">Member Path</th>{group.members.map((m, i) => <th scope="col" key={String(m.socket_id) + "/" + m.token}>Path {i + 1}</th>)}</tr></thead>
       <tbody>{[
         { label: "State", value: (m: NonNullable<typeof group.members>[number]) => available ? m.status : "N/A" },
+        { label: "Peer Endpoint", value: (m: NonNullable<typeof group.members>[number]) => available ? m.peer_ip || "N/A" : "N/A" },
         { label: "RTT", value: (m: NonNullable<typeof group.members>[number]) => ms(available && m.rtt_valid ? m.rtt_ms : null) },
         { label: "Bitrate", value: (m: NonNullable<typeof group.members>[number]) => rate(live && m.valid ? m.mbps : null) },
         ...(["lost", "retrans", "dropped"] as const).map((key, i) => ({
           label: ["Lost Packets", "Retransmissions", "Dropped Packets"][i],
           value: (m: NonNullable<typeof group.members>[number]) => count(live && m.valid ? m[key] : null),
         })),
-      ].map(({ label, value }) => <tr key={label}><th scope="row">{label}</th>{group.members?.map(m => <td key={m.token}>{value(m)}</td>)}</tr>)}</tbody>
+      ].map(({ label, value }) => <tr key={label}><th scope="row">{label}</th>{group.members?.map(m => <td key={String(m.socket_id) + "/" + m.token}>{value(m)}</td>)}</tr>)}</tbody>
     </table> : null}
   </div>;
 }
 
-interface Props { group: SignalGroupLiveView; leg: LegLiveView; points: ChannelSample[]; relayPoints: ChannelSample[]; range?: Range; historical: boolean; technical: boolean; }
-export function BroadcastStatistics({ group, leg, points, relayPoints, range, historical, technical }: Props) {
+interface Props { group: SignalGroupLiveView; leg: LegLiveView; points: ChannelSample[]; relayPoints: ChannelSample[]; range?: Range; historical: boolean; technical: boolean; historyFailed: boolean; }
+export function BroadcastStatistics({ group, leg, points, relayPoints, range, historical, technical, historyFailed }: Props) {
   const input = directionalRange(points, true);
   const output = directionalRange(points, false);
   const a = transportRange(points, true);
@@ -213,7 +215,7 @@ export function BroadcastStatistics({ group, leg, points, relayPoints, range, hi
   const relay = summarizeRelay(relayPoints);
   const relayBytes = summarizeRelay(relayPoints, true);
   const fresh = currentAvailable(leg);
-  const partial = input.partial || output.partial || (a.observations > 0 && a.partial) || (b.observations > 0 && b.partial) ||
+  const partial = historyFailed || input.partial || output.partial || (a.observations > 0 && a.partial) || (b.observations > 0 && b.partial) ||
     relay.state === "incomplete" || relayCoverage(relay, range);
   const s = leg.sample;
   if (technical) return <div className="grid min-w-0 gap-2 xl:grid-cols-2" data-testid="technical-diagnostics">
@@ -222,11 +224,11 @@ export function BroadcastStatistics({ group, leg, points, relayPoints, range, hi
   </div>;
 
   const findings = fieldFindings(group, leg, points, input, output, a, b, relay, relayBytes, historical);
-  const hasObservedMedia = a.observations > 0 || b.observations > 0 || (relay.received ?? 0) > 0 || (!historical && fresh && (s.src_mbps > 0 || s.dst_mbps > 0));
+  const hasObservedMedia = a.observations > 0 || b.observations > 0 || (relay.received ?? 0) > 0 || (input.packets ?? 0) > 0 || (output.packets ?? 0) > 0;
   let empty = "Insufficient Telemetry";
   if (!historical && !group.enabled) empty = "Stopped";
   else if (hasObservedMedia) empty = "Observed media · No reported errors";
-  else if (!historical && fresh) empty = "No media at the observed points";
+  else if (!historical && fresh && s.src_mbps === 0 && s.dst_mbps === 0) empty = "No media at the observed points";
   const cleanObservedTS = (a.observations > 0 && a.partial && !a.errors) || (b.observations > 0 && b.partial && !b.errors);
   const onlyPartial = !findings.length && partial && hasObservedMedia;
   return <div className="space-y-2" data-testid="broadcast-statistics">
@@ -234,9 +236,11 @@ export function BroadcastStatistics({ group, leg, points, relayPoints, range, hi
       <div className="space-y-1.5 px-3 py-2 text-xs leading-relaxed">
         <p className="text-[#aab4c3]">Source Encoder → SRT Input → Relay → SRT Output → Destination Decoder</p>
         {range && <p className="text-[#aab4c3]">Observation Time · {time(range.from * 1000)} – {time(range.to * 1000)}</p>}
+        {historyFailed && <p className={colors.warn}>Selected Range · 历史读取失败，保留上次成功观测。</p>}
+        {!historyFailed && !range && <p className={colors.unknown}>Selected Range · 等待历史统计。</p>}
         {partial && <p data-testid="partial-data" className={colors.warn}>Partial Data · {onlyPartial ? "已观测数据未见异常，部分时段缺少统计" : "所选范围含缺测或超出可核验的采样边界"}</p>}
         {cleanObservedTS && findings.length > 0 && <p className={colors.warn}>MPEG-TS · 已观测数据未见异常，部分时段缺少统计</p>}
-        {!findings.length && !onlyPartial && <p className={hasObservedMedia ? colors.ok : colors.unknown}>{empty}</p>}
+        {!findings.length && !onlyPartial && (!historyFailed || hasObservedMedia) && <p className={hasObservedMedia ? colors.ok : colors.unknown}>{empty}</p>}
         {findings.map(({ segment, name, tone, evidence, check }) => <p key={segment + name} className="text-[#c7d0dd]">
           <strong className={colors[tone]}>{segment} · {name}</strong><span> · {evidence} · {check}</span>
         </p>)}

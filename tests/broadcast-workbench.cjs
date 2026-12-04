@@ -163,7 +163,7 @@ async function run() {
         "input-drop": "Input Network Degradation", "output-drop": "Output Network Degradation",
         "input-rtt": "Input Network Degradation", "output-buffer": "Output Network Degradation",
         "input-ts": "Media Integrity Error", "output-ts": "Media Integrity Error", "receiver-disconnect": "Destination Disconnected",
-        "source-interrupt": "Source Stream Interruption", "stale": "Insufficient Telemetry", "connected-idle": "No media at the observed points" };
+        "source-interrupt": "Source Stream Interruption", "stale": "Insufficient Telemetry", "connected-idle": "Connected · No Media" };
       if (expected[name]) await verifyNow(findings, expected[name]);
       if (name === "multiple") {
         await verifyNow(findings, "Input Network Degradation");

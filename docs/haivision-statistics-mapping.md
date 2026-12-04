@@ -14,9 +14,9 @@
 | Latency | `src_tsbpd_ms` / `dst_tsbpd_ms` · `msRcvTsbPdDelay` / `msSndTsbPdDelay` | Latency | ms · Current | 单连接协商后的方向缓冲延迟。缺失或不可确认时 N/A。Bonding 使用成员 RTT 和组统计，单连接延迟栏显示 N/A。 |
 | Receive / Send Buffer | `src_buf_ms` / `dst_buf_ms` · `msRcvBuf` / `msSndBuf` | Local Buffer Level | ms · Current | 以时间表示的接收/发送缓冲。接收与发送定义不同。与 Socket Buffer 容量、应用队列占用和端到端延迟分开。Bonding 单连接值 N/A。 |
 | Received / Sent Packets | `src_protocol_packets` / `dst_protocol_packets`，可区分口径时取单连接协议计数；兼容历史 `src_packets` / `dst_packets` | Received / Sent Packets | 包 · Selected Range | SRT 层观测。旧版只保留可确认计数。发送侧仅指本机。Bonding 唯一媒体量独立展示。 |
-| Received / Sent Bytes | `src_bytes` / `dst_bytes` · `byteRecvTotal` / `byteSentTotal` 的方向增量 | Received / Sent Bytes | B、KB、MB、GB · Selected Range | 1 KB = 1,000 B。协议计数与应用消息字节、TS 字节另计。混合 Bonding 口径不强行相加。 |
+| Received / Sent Unique Bytes | `src_bytes` / `dst_bytes` · `byteRecvUniqueTotal` / `byteSentUniqueTotal` 的方向增量 | Received / Sent Bytes | B、KB、MB、GB · Selected Range | 1 KB = 1,000 B。协议计数与应用消息字节、TS 字节另计。混合 Bonding 口径不强行相加。 |
 | Input / Output Lost Packets | `src_lost` / `dst_lost` · `pktRcvLossTotal` / `pktSndLossTotal` | Decoder Lost Packets；发送端参考丢失反馈 | 包 · Selected Range | 接收侧检测缺失，发送侧是本机发送窗口的丢失统计。需结合重传和最终弃包。 |
-| Retransmitted Packets (RX) | `src_retrans` · `pktRcvRetransTotal` | 参考 SRT 接收侧重传统计 | 包 · Selected Range | 本机收到的重传包。每个重传计数不能直接当作恢复了一份唯一媒体。 |
+| Retransmitted Packets (RX) | `src_retrans` · `pktRcvRetrans` | 参考 SRT 接收侧重传统计 | 包 · Selected Range | 引擎累计每次采样的接收重传增量。本机收到的重传包不能直接当作恢复了一份唯一媒体。 |
 | Resent Packets | `dst_retrans` · `pktRetransTotal` | Resent Packets | 包 · Selected Range | 本机重发给接收端。接收端播放需到解码器确认。 |
 | Skipped Packets | `src_dropped` · `pktRcvDropTotal` | Skipped Packets | 包 · Selected Range | 本机 SRT 接收最终弃包。与检测缺失和迟到分别计数。 |
 | Dropped Packets | `dst_dropped` · `pktSndDropTotal` | Dropped Packets | 包 · Selected Range | 本机 SRT 发送侧弃包。无法据此给出远端弃包计数。 |
@@ -24,7 +24,7 @@
 | Reconnections | `connection_changes.{source,destination}_reconnect` | Reconnections | 次 · Selected Range | 真实重连增量，首次连接另计。缺少兼容字段时 N/A。 |
 | Link / Max Bandwidth | `src_link_bw_mbps` / `dst_max_bw_mbps` · `mbpsBandwidth` / `mbpsMaxBW` | Link Bandwidth / Max Bandwidth | Mb/s · Current | 前者是引擎估计，后者是 libsrt 运行时发送上限。上限不代表公网实际容量。 |
 
-SRT 百分比仅用于同一引擎实例、同一普通 SRT 契约且全部样本可比较的范围。Input 分母为该方向协议接收计数加检测缺失，Output 分母为本机协议发送计数。分母不可靠时保留已知计数并显示 N/A。百分比各自度量事件，与唯一媒体恢复率无关。
+SRT 百分比仅用于同一引擎实例、同一普通 SRT 契约且全部样本可比较的范围。Input 分母为该方向协议接收计数加检测缺失，Output 分母为本机协议发送计数。分母不可靠时保留已知计数并显示 N/A。这是 SRT-CAM 对可比较协议计数的区间比率，与按唯一包计算的官方接收弃包比率、唯一媒体恢复率各用独立口径。
 
 ## Relay、TS、Bonding 和技术诊断
 

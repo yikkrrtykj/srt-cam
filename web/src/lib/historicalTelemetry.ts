@@ -73,6 +73,14 @@ export function srtDropCount(sample: ChannelSample, ingress: boolean): number | 
   return observedSum([evidence?.single_dropped, evidence?.group_drop_pkts]);
 }
 
+export function srtSingleDropCount(sample: ChannelSample, ingress: boolean): number | null {
+  return legEvidence(sample, ingress)?.single_dropped ?? null;
+}
+
+export function srtGroupDropCount(sample: ChannelSample, ingress: boolean): number | null {
+  return legEvidence(sample, ingress)?.group_drop_pkts ?? null;
+}
+
 export function srtLostCount(sample: ChannelSample, ingress: boolean): number | null {
   return legEvidence(sample, ingress)?.single_lost ?? null;
 }
