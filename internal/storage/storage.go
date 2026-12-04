@@ -434,6 +434,10 @@ INSERT INTO channel_samples (
 // QueryChannelTimeline returns channel samples in [fromTS, toTS], automatically downsampling
 // to at most maxPoints points while preserving exact summed numerator/denominator counts and short-window peaks.
 func (s *Store) QueryChannelTimeline(ctx context.Context, nodeID, channelID string, fromTS, toTS int64, maxPoints int) ([]model.ChannelSample, error) {
+	return s.queryChannelTimeline(ctx, nodeID, channelID, fromTS, toTS, maxPoints, channelBucketsSQL)
+}
+
+func (s *Store) queryChannelTimeline(ctx context.Context, nodeID, channelID string, fromTS, toTS int64, maxPoints int, bucketSQL string) ([]model.ChannelSample, error) {
 	if maxPoints <= 0 {
 		maxPoints = 900
 	}
@@ -454,7 +458,7 @@ func (s *Store) QueryChannelTimeline(ctx context.Context, nodeID, channelID stri
 	if bucket == 1 {
 		rows, err = s.db.QueryContext(ctx, channelRowsSQL, nodeID, channelID, fromTS, toTS)
 	} else {
-		rows, err = s.db.QueryContext(ctx, channelBucketsSQL, bucket, bucket, nodeID, channelID, fromTS, toTS)
+		rows, err = s.db.QueryContext(ctx, bucketSQL, bucket, bucket, nodeID, channelID, fromTS, toTS)
 	}
 	if err != nil {
 		return nil, err

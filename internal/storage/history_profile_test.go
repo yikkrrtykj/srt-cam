@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 
 	"github.com/yikkrrtykj/srt-cam/internal/model"
@@ -37,18 +38,31 @@ func BenchmarkHistoryQualification(b *testing.B) {
 		b.Fatal(err)
 	}
 	for _, window := range []int64{300, 3600, span} {
-		b.Run(fmt.Sprintf("%ds", window), func(b *testing.B) {
+		for _, strategy := range []string{"legacy", "sql", "go-stream"} {
+		b.Run(fmt.Sprintf("%s/%ds", strategy, window), func(b *testing.B) {
 			b.ReportAllocs()
 			for i := 0; i < b.N; i++ {
-				rows, err := store.QueryChannelTimeline(ctx, "node", "bench", start, start+window-1, 900)
-				if err != nil {
-					b.Fatal(err)
+				var packets int64
+				if strategy == "go-stream" {
+					var err error
+					packets, err = measureGoStream(ctx, store, start, start+window-1)
+					if err != nil {
+						b.Fatal(err)
+					}
+				} else {
+					query := channelBucketsSQL
+					if strategy == "sql" {
+						query = historyBucketsSQL
+					}
+					rows, err := store.queryChannelTimeline(ctx, "node", "bench", start, start+window-1, 900, query)
+					if err != nil {
+						b.Fatal(err)
+					}
+					for _, r := range rows {
+						packets += r.SrcPackets
+					}
 				}
 				b.StopTimer()
-				var packets int64
-				for _, r := range rows {
-					packets += r.SrcPackets
-				}
 				if packets != window/2*100 {
 					b.Fatalf("%ds packet total=%d", window, packets)
 				}
@@ -80,7 +94,8 @@ func TestHistoryQueryPlan(t *testing.T) {
 		args []any
 	}{
 		{"raw", channelRowsSQL, []any{"node", "bench", from, to}},
-		{"bucket", channelBucketsSQL, []any{95, 95, "node", "bench", from, to}},
+		{"legacy", channelBucketsSQL, []any{95, 95, "node", "bench", from, to}},
+		{"sql", historyBucketsSQL, []any{95, 95, "node", "bench", from, to}},
 	} {
 		rows, err := s.db.Query("EXPLAIN QUERY PLAN " + q.sql, q.args...)
 		if err != nil {
@@ -100,5 +115,69 @@ func TestHistoryQueryPlan(t *testing.T) {
 			t.Fatal(err)
 		}
 		rows.Close()
+	}
+}
+
+func TestHistorySQLParity(t *testing.T) {
+	ctx := context.Background()
+	store, err := Open(filepath.Join(t.TempDir(), "history.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	start := timelineFixtureStart + 17
+	var rows []model.ChannelSample
+	for i := 0; i < 500; i++ {
+		ts := start + int64(i)*2
+		s := timelineSample(ts, "bench")
+		s.SrcMbps = float64(i%17) / 3
+		s.DstRTTMs = float64(i % 42)
+		s.AppConservationKnown = true
+		s.AppIntervalAccounting = &model.AppIntervalAccounting{}
+		s.RelayIntervalBounds = &model.RelayIntervalBounds{FromMs: (ts - 2) * 1000, ToMs: ts * 1000}
+		if i%3 == 0 {
+			s.IngestBonding = timelineGroup(i/15+1, int64(i%7))
+		}
+		if i%7 == 0 {
+			s.EgressTS = &model.TSContinuitySample{HasTSLock: true, TSPackets: 1800, CCErrors: int64(i % 5)}
+			s.FaultCode = model.FaultTSContinuityError
+			s.FaultSummary = fmt.Sprint(i)
+		}
+		if i%11 == 0 {
+			s.ProtocolCountersVersion = 0
+			s.AppIntervalAccounting, s.RelayIntervalBounds = nil, nil
+		}
+		if i%13 == 0 {
+			s.HasNativeStats, s.StatsStale, s.StatsStatus = false, true, "stale"
+			s.FaultCode = model.FaultStatsStale
+		}
+		if i%17 == 0 {
+			s.InstanceID = "second"
+		}
+		if i%19 == 0 && i > 0 {
+			s.Timestamp -= 2 // equal timestamp is ordered by insertion row ID
+		}
+		rows = append(rows, s)
+	}
+	if err := store.InsertSamples(ctx, model.HostSample{Timestamp: start, NodeID: "node"}, rows); err != nil {
+		t.Fatal(err)
+	}
+	for _, window := range [][3]int64{{start, start + 400, 5}, {start + 1, start + 930, 20}, {start + 30, start + 998, 100}} {
+		original, err := store.queryChannelTimeline(ctx, "node", "bench", window[0], window[1], int(window[2]), channelBucketsSQL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := store.queryChannelTimeline(ctx, "node", "bench", window[0], window[1], int(window[2]), historyBucketsSQL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(original) != len(got) {
+			t.Fatalf("point count: want %d got %d", len(original), len(got))
+		}
+		for i := range original {
+			if !reflect.DeepEqual(original[i], got[i]) {
+				t.Fatalf("window %v point %d differs from V4.0.2", window, i)
+			}
+		}
 	}
 }
