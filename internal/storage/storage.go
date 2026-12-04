@@ -4,9 +4,12 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -141,7 +144,8 @@ func decodeV4Ext(raw string, c *model.ChannelSample) {
 
 // Store wraps a pure-Go SQLite database in WAL mode for 7-day telemetry and evidence retention.
 type Store struct {
-	db *sql.DB
+	db     *sql.DB
+	reader *sql.DB
 }
 
 // Open initializes (or opens) the SQLite database at path (":memory:" allowed for tests).
@@ -151,30 +155,58 @@ func Open(path string) (*Store, error) {
 			return nil, fmt.Errorf("create db dir: %w", err)
 		}
 	}
-	dsn := path
+	writerDSN := path
+	readDSN := path
 	if path != ":memory:" {
-		dsn = path + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)"
+		abs, err := filepath.Abs(path)
+		if err != nil {
+			return nil, fmt.Errorf("resolve db path: %w", err)
+		}
+		uriPath := filepath.ToSlash(abs)
+		if !strings.HasPrefix(uriPath, "/") {
+			uriPath = "/" + uriPath
+		}
+		base := (&url.URL{Scheme: "file", Path: uriPath}).String()
+		writerDSN = base + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)"
+		readDSN = base + "?mode=ro&_pragma=busy_timeout(5000)"
 	}
-	db, err := sql.Open("sqlite", dsn)
+	db, err := sql.Open("sqlite", writerDSN)
 	if err != nil {
-		return nil, fmt.Errorf("open sqlite: %w", err)
+		return nil, fmt.Errorf("open sqlite writer: %w", err)
 	}
-	// SQLite works best with serialized writers and a small connection pool.
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 
-	s := &Store{db: db}
+	s := &Store{db: db, reader: db}
 	if err := s.migrate(); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
+	if path != ":memory:" {
+		reader, err := sql.Open("sqlite", readDSN)
+		if err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("open sqlite readers: %w", err)
+		}
+		reader.SetMaxOpenConns(2)
+		reader.SetMaxIdleConns(2)
+		if err := reader.Ping(); err != nil {
+			_ = reader.Close()
+			_ = db.Close()
+			return nil, fmt.Errorf("open sqlite readers: %w", err)
+		}
+		s.reader = reader
+	}
 	return s, nil
 }
 
-// Close closes the underlying SQLite connection.
+// Close closes the reader pool and the serialized writer.
 func (s *Store) Close() error {
 	if s == nil || s.db == nil {
 		return nil
+	}
+	if s.reader != s.db {
+		return errors.Join(s.reader.Close(), s.db.Close())
 	}
 	return s.db.Close()
 }
@@ -456,9 +488,9 @@ func (s *Store) queryChannelTimeline(ctx context.Context, nodeID, channelID stri
 	var rows *sql.Rows
 	var err error
 	if bucket == 1 {
-		rows, err = s.db.QueryContext(ctx, channelRowsSQL, nodeID, channelID, fromTS, toTS)
+		rows, err = s.reader.QueryContext(ctx, channelRowsSQL, nodeID, channelID, fromTS, toTS)
 	} else {
-		rows, err = s.db.QueryContext(ctx, bucketSQL, bucket, bucket, nodeID, channelID, fromTS, toTS)
+		rows, err = s.reader.QueryContext(ctx, bucketSQL, bucket, bucket, nodeID, channelID, fromTS, toTS)
 	}
 	if err != nil {
 		return nil, err
@@ -560,14 +592,14 @@ func (s *Store) QueryHostTimeline(ctx context.Context, nodeID string, fromTS, to
 	var rows *sql.Rows
 	var err error
 	if bucket == 1 {
-		rows, err = s.db.QueryContext(ctx, `
+		rows, err = s.reader.QueryContext(ctx, `
 SELECT ts, node_id, cpu_percent, mem_percent, net_rx_mbps, net_tx_mbps,
 	udp_rcvbuf_errors, udp_in_errors, udp_sndbuf_errors, load1
 FROM host_samples
 WHERE node_id = ? AND ts >= ? AND ts <= ?
 ORDER BY ts ASC`, nodeID, fromTS, toTS)
 	} else {
-		rows, err = s.db.QueryContext(ctx, `
+		rows, err = s.reader.QueryContext(ctx, `
 SELECT (ts / ?) * ? AS bucket_ts, node_id,
 	MAX(cpu_percent), MAX(mem_percent), AVG(net_rx_mbps), AVG(net_tx_mbps),
 	SUM(udp_rcvbuf_errors), SUM(udp_in_errors), SUM(udp_sndbuf_errors), MAX(load1)
@@ -627,14 +659,14 @@ func (s *Store) QueryFaultEvents(ctx context.Context, signalGroupID string, from
 	var rows *sql.Rows
 	var err error
 	if signalGroupID != "" {
-		rows, err = s.db.QueryContext(ctx, `
+		rows, err = s.reader.QueryContext(ctx, `
 SELECT id, start_ts, end_ts, node_id, signal_group_id, signal_name, channel_id, role,
 	severity, fault_code, fault_layer, summary, protected_by
 FROM fault_events
 WHERE signal_group_id = ? AND start_ts <= ? AND (end_ts = 0 OR end_ts >= ?)
 ORDER BY start_ts DESC LIMIT ?`, signalGroupID, toTS, fromTS, limit)
 	} else {
-		rows, err = s.db.QueryContext(ctx, `
+		rows, err = s.reader.QueryContext(ctx, `
 SELECT id, start_ts, end_ts, node_id, signal_group_id, signal_name, channel_id, role,
 	severity, fault_code, fault_layer, summary, protected_by
 FROM fault_events
@@ -682,7 +714,7 @@ func (s *Store) QueryAudit(ctx context.Context, limit int) ([]model.AuditEntry, 
 	if limit <= 0 {
 		limit = 100
 	}
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.reader.QueryContext(ctx, `
 SELECT id, ts, username, node_id, action, target, detail
 FROM audit_logs ORDER BY ts DESC LIMIT ?`, limit)
 	if err != nil {

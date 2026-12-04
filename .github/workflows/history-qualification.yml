@@ -22,17 +22,7 @@ jobs:
           uname -a >> "$report/platform.txt"
           lscpu >> "$report/platform.txt"
           go test -c -o "$RUNNER_TEMP/history.test" ./internal/storage
-          SRT_HISTORY_QUALIFY=1 "$RUNNER_TEMP/history.test" -test.run '^TestHistory(QueryPlan|SQLParity) -test.v | tee "$report/query-plan.txt"
-          "$RUNNER_TEMP/history.test" -test.run '^$' -test.bench '^BenchmarkHistoryQualification$' \
-            -test.benchtime=2x -test.count=2 -test.cpuprofile="$report/cpu.pprof" | tee "$report/bench.txt"
-          go tool pprof -top -nodecount=30 "$RUNNER_TEMP/history.test" "$report/cpu.pprof" | tee "$report/cpu-top.txt"
-      - name: Upload raw history qualification evidence
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: history-qualification
-          path: ${{ runner.temp }}/history
- -test.v | tee "$report/query-plan.txt"
+          SRT_HISTORY_QUALIFY=1 "$RUNNER_TEMP/history.test" -test.run '^TestHistory(QueryPlan|SQLParity|ReadPool)$' -test.v | tee "$report/query-plan.txt"
           "$RUNNER_TEMP/history.test" -test.run '^$' -test.bench '^BenchmarkHistoryQualification$' \
             -test.benchtime=2x -test.count=2 -test.cpuprofile="$report/cpu.pprof" | tee "$report/bench.txt"
           go tool pprof -top -nodecount=30 "$RUNNER_TEMP/history.test" "$report/cpu.pprof" | tee "$report/cpu-top.txt"
