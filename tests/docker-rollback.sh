@@ -211,6 +211,9 @@ SRT_CAM_ENGINE_IMAGE="$new_engine" docker compose -p "$project" -f "$compose" up
 check_engines "$new_engine_id" srt-engine/4.0.2
 send_media upgraded-again
 check_telemetry_isolation
+if [[ -n "${SRT_HISTORY_RESOURCE_DIR:-}" ]]; then
+  bash "$root/tests/history-resource.sh" "$state" "$config" "$SRT_HISTORY_RESOURCE_DIR"
+fi
 docker rm -f srt-camd
 [[ $(sqlite3 "$state/telemetry.db" 'PRAGMA quick_check;') == ok ]]
 [[ $(sqlite3 "$state/telemetry.db" 'SELECT COUNT(*) FROM channel_samples;') -gt "$old_count" ]]

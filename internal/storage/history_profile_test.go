@@ -20,8 +20,8 @@ func BenchmarkHistoryQualification(b *testing.B) {
 	}
 	b.Cleanup(func() { store.Close() })
 	const start, span = timelineFixtureStart, int64(86400)
-	samples := make([]model.ChannelSample, 0, span/2+2)
-	for offset := int64(0); offset < span+4; offset += 2 {
+	samples := make([]model.ChannelSample, 0, span/2+60)
+	for offset := int64(0); offset < span+120; offset += 2 {
 		entry := timelineSample(start+offset, "bench")
 		entry.SrcLost, entry.DstLost = 1, 2
 		entry.IngestTS = &model.TSContinuitySample{TSPackets: 1700, HasTSLock: true}
@@ -50,7 +50,11 @@ func BenchmarkHistoryQualification(b *testing.B) {
 				b.ReportAllocs()
 				begin, finish := from, to
 				if strategy == "refresh" {
-					begin, finish = from+4, to+4
+					shift := int64(60)
+					if window >= 86400 {
+						shift = 120
+					}
+					begin, finish = from+shift, to+shift
 				}
 				for i := 0; i < b.N; i++ {
 					var packets int64
