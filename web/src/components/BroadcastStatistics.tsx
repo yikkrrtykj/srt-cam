@@ -1,9 +1,11 @@
 import type { ReactNode } from "react";
+import { version as frontendVersion } from "../../package.json";
 import type { BondingGroupStatus, ChannelSample, LegLiveView, SignalGroupLiveView } from "@/types";
 import { currentAvailable, directionAvailable, directionalRange, fieldFindings, relayCoverage, streamState, transportRange, type Range, type Tone } from "@/lib/broadcastTelemetry";
 import { relayPercent, summarizeRelay } from "@/lib/relayDisposition";
 
 const colors: Record<Tone, string> = { ok: "text-emerald-300", warn: "text-amber-300", bad: "text-red-400", unknown: "text-[#aab4c3]" };
+const severityLabels: Record<Tone, string> = { ok: "Normal", warn: "Attention", bad: "Error", unknown: "Unknown" };
 const numeric = new Intl.NumberFormat("en-US");
 const fixed = (n: number | null | undefined, decimals: number, unit: string) =>
   n == null || !Number.isFinite(n) ? "N/A" : `${n.toFixed(decimals)} ${unit}`;
@@ -25,12 +27,19 @@ export function StreamOverview({ group, leg }: { group: SignalGroupLiveView; leg
   const input = streamState(group, leg, true);
   const output = streamState(group, leg, false);
   const inputAvailable = directionAvailable(leg, true);
-  const outputAvailable = directionAvailable(leg, false);
   const fps = positive(leg.sample.video_fps);
+  const bitrates = [true,false].map(input => {
+    const s = leg.sample;
+    const bonding = input ? s.ingest_bonding : s.egress_bonding;
+    if (!directionAvailable(leg, input)) return null;
+    if (!bonding?.enabled) return input ? s.src_mbps : s.dst_mbps;
+    const logical = positive(input ? s.ingest_logical_mbps : s.egress_logical_mbps);
+    return logical ?? (bonding.valid && bonding.native_group?.supported && bonding.native_group.valid ? bonding.native_group.unique_mbps : null);
+  });
   return <div aria-label="Stream Overview" className="flex flex-wrap gap-x-5 gap-y-2 text-xs tabular-nums">
     <OverviewValue label="Stream State"><span className={colors[input.tone]}>Input {input.label}</span><span className="text-[#7c8797]"> / </span><span className={colors[output.tone]}>Output {output.label}</span></OverviewValue>
-    <OverviewValue label="Input Bitrate">{rate(inputAvailable ? leg.sample.src_mbps : null)}</OverviewValue>
-    <OverviewValue label="Output Bitrate">{rate(outputAvailable ? leg.sample.dst_mbps : null)}</OverviewValue>
+    <OverviewValue label="Input Bitrate">{rate(bitrates[0])}</OverviewValue>
+    <OverviewValue label="Output Bitrate">{rate(bitrates[1])}</OverviewValue>
     <OverviewValue label="Video Frame Rate">{fixed(inputAvailable ? fps : null, 2, "fps")}{inputAvailable && fps != null && <span className="ml-1 text-[#aab4c3]">估算</span>}</OverviewValue>
     <OverviewValue label="Route">{({ primary: "主路", backup: "备路" } as Record<string, string>)[leg.role] ?? "单路"} · {leg.node_name || leg.node_id}</OverviewValue>
     <OverviewValue label="Mode">{leg.sample.ingest_bonding?.enabled || leg.sample.egress_bonding?.enabled ? "SRT Bonding Relay" : "SRT Relay"}</OverviewValue>
@@ -139,7 +148,7 @@ function RelayStats({ relay, relayBytes, leg }: { relay: Accounting; relayBytes:
     <Rows rows={[
       { label: "Queue Level · Current", value: queue ? `${count(s.queue_depth ?? 0)} / ${count(s.queue_cap)}` : "N/A" },
       { label: "Peak Queue · Since Start", value: queue ? `${count(s.queue_peak ?? 0)} / ${count(s.queue_cap)}` : "N/A" },
-      { label: "Forwarding P99 · Rolling Window", value: ms(forward && forward.window_samples > 0 ? forward.p99_ms : null) },
+      { label: "Forwarding P99 · Rolling Window", value: fixed(forward && forward.window_samples > 0 ? forward.p99_ms : null, 3, "ms") },
     ]} />
   </Section>;
 }
@@ -235,14 +244,14 @@ export function BroadcastStatistics({ group, leg, points, relayPoints, range, hi
     <Section title="Fault Diagnostics" scope={historical ? "Selected Range" : "Current / Selected Range"} testId="fault-diagnostics">
       <div className="space-y-1.5 px-3 py-2 text-xs leading-relaxed">
         <p className="text-[#aab4c3]">Source Encoder → SRT Input → Relay → SRT Output → Destination Decoder</p>
-        {range && <p className="text-[#aab4c3]">Observation Time · {time(range.from * 1000)} – {time(range.to * 1000)}</p>}
+        {range && <p className="text-[#aab4c3]">Selected Range · {time(range.from * 1000)} – {time(range.to * 1000)}</p>}
         {historyFailed && <p className={colors.warn}>Selected Range · 历史读取失败，保留上次成功观测。</p>}
         {!historyFailed && !range && <p className={colors.unknown}>Selected Range · 等待历史统计。</p>}
         {partial && <p data-testid="partial-data" className={colors.warn}>Partial Data · {onlyPartial ? "已观测数据未见异常，部分时段缺少统计" : "所选范围含缺测或超出可核验的采样边界"}</p>}
         {cleanObservedTS && findings.length > 0 && <p className={colors.warn}>MPEG-TS · 已观测数据未见异常，部分时段缺少统计</p>}
         {!findings.length && !onlyPartial && (!historyFailed || hasObservedMedia) && <p className={hasObservedMedia ? colors.ok : colors.unknown}>{empty}</p>}
-        {findings.map(({ segment, name, tone, evidence, check }) => <p key={segment + name} className="text-[#c7d0dd]">
-          <strong className={colors[tone]}>{segment} · {name}</strong><span> · {evidence} · {check}</span>
+        {findings.map(({ segment, name, tone, evidence, check, scope }) => <p key={segment + name} className="text-[#c7d0dd]">
+          <strong className={colors[tone]}>{segment} · {name}</strong><span> · {severityLabels[tone]} · {scope === "Current" ? "Current · " + time(s.sampled_at_ms || s.ts * 1000) : "Selected Range"} · {evidence} · {check}</span>
         </p>)}
       </div>
     </Section>
@@ -270,6 +279,7 @@ function TechnicalDetails({ leg, relay, relayBytes, range }: { leg: LegLiveView;
   return <>
     <Section title="Diagnostics" scope="Local Engine · Current">
       <Rows rows={[
+        { label: "Product / Frontend Version", value: frontendVersion },
         { label: "Engine Version", value: s.engine_version || "N/A" }, { label: "Engine Instance ID", value: s.instance_id || "N/A" },
         { label: "Sample Time", value: time(s.sampled_at_ms) }, { label: "Fetch Time", value: time(s.fetched_at_ms) },
         { label: "Data Age", value: ms(s.stats_age_ms) },

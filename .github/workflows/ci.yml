@@ -175,6 +175,11 @@ jobs:
           if [[ "$HISTORY_BRANCH" == perf/v4.0.3-history-query || "$HISTORY_BRANCH" == feat/v4.0.4-broadcast-statistics ]]; then
             export SRT_HISTORY_RESOURCE_DIR="$RUNNER_TEMP/history-resource"
           fi
+          if [[ "$HISTORY_BRANCH" == feat/v4.0.4-broadcast-statistics ]]; then
+            npm install --prefix "$RUNNER_TEMP/srt-history-browser" --no-audit --no-fund playwright@1.56.1
+            export PLAYWRIGHT_PACKAGE="$RUNNER_TEMP/srt-history-browser/node_modules/playwright"
+            export SRT_COMPARE_CONTROL_PLANE=ed087fb26fdd2b020e6c73ac0cb612e079608fd2
+          fi
           bash tests/docker-rollback.sh 8b9a4abb10330f4995fe2b0667f3b606d6bf5f78 afc1d6b97b894927f5e985aaf6edf01049e0ef6c
       - name: Preserve history resource and live-media evidence
         if: always()

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { directionalRange, fieldFindings, relayCoverage, streamState, transportRange } from "../web/src/lib/broadcastTelemetry.ts";
+import { mergeLiveTimeline } from "../web/src/lib/rollingTimeline.ts";
 import { summarizeRelay } from "../web/src/lib/relayDisposition.ts";
 
 const sample = (extra = {}) => ({
@@ -86,4 +87,36 @@ test("a proven accounting mismatch survives later loss of coverage", () => {
   const bad = sample({app_conservation_known: true, app_interval_accounting: {pkt_imbalance: 1, byte_imbalance: 0},
     relay_interval_bounds: { from_ms: 1000, to_ms: 2000, open_pkts: 0, close_pkts: 0, open_bytes: 0, close_bytes: 0 }});
   assert.equal(summarizeRelay([bad, missing]).state, "mismatch");
+});
+
+test("rolling replay keeps live samples that arrived before a slower history response and trims both legs", () => {
+  const route = id => ({node_id: "vps", channel_id: id});
+  const one = route("one");
+  const two = route("two");
+  const chunk = (leg, ...samples) => ({leg, samples});
+  const oldRange = {group: {id: "g"}, from_ts: 100, to_ts: 400, legs: [
+    chunk(one, sample({ts: 100, timeline_bucket: {latest_ts: 105}}), sample({ts: 400})),
+    chunk(two, sample({ts: 101}), sample({ts: 248})),
+  ]};
+  const event = ts => ({id: "g", legs: [
+    {...one, node_online: true, sample: sample({ts})},
+    {...two, node_online: false, sample: sample({ts: 450})},
+  ]});
+  const first = mergeLiveTimeline(oldRange, null, event(402), 300);
+  const next = mergeLiveTimeline(oldRange, first, event(404), 300);
+  assert.equal(next.from_ts, 104);
+  assert.deepEqual(next.legs[0].samples.map(p => p.ts), [400, 402, 404]);
+  assert.deepEqual(next.legs[1].samples.map(p => p.ts), [248]);
+  assert.equal(mergeLiveTimeline(next, null, event(404), 300), next);
+});
+
+test("simultaneous disconnects and a connected but idle receiver do not share a verdict", () => {
+  const counts = {source_success: 1, destination_success: 2};
+  const both = sample({src_connected: false, dst_connected: false, src_mbps: 0, dst_mbps: 0,
+    fault_code: "UPSTREAM_OFFLINE", connection_totals: counts});
+  assert.ok(findings(both).some(f => f.name === "Source Stream Interruption" && f.scope === "Current"));
+  assert.ok(findings(both).some(f => f.name === "Destination Disconnected" && f.scope === "Current"));
+  const idle = sample({dst_mbps: 0, fault_code: "DOWNSTREAM_OFFLINE", connection_totals: counts});
+  assert.ok(findings(idle).some(f => f.name === "Destination Connected · No Media"));
+  assert.ok(!findings(idle).some(f => f.name === "Destination Disconnected"));
 });

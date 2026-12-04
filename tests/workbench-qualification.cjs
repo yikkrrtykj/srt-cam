@@ -108,8 +108,12 @@ function fixtureSample(leg, to, name, long) {
         src_mbps: 0, dst_mbps: 0, src_protocol_packets: 0, dst_protocol_packets: 0,
         app_rx_ok_pkts: 0, app_sent_pkts: 0, src_connected: name === "connected-idle", dst_connected: name === "connected-idle",
         fault_code: name === "idle" ? "IDLE_EXPECTED_OFF" : name === "source-listening" ? "UPSTREAM_OFFLINE" : "HEALTHY" });
-      if (name === "source-listening") sample.connection_totals.source_success = 0;
+      if (name === "source-listening") {
+        sample.connection_totals.source_success = 0;
+        sample.connection_totals.destination_success = 0;
+      }
     }
+    if (name === "owner-waiting") sample.connection_totals.destination_success = 0;
     if (name === "send-failure") { sample.app_send_errs = 3; sample.app_sent_pkts -= 3; }
     if (name === "input-drop" || name === "multiple") sample.src_dropped = 4;
     if (name === "output-drop" || name === "multiple") sample.dst_dropped = 9;

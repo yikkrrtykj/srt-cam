@@ -59,6 +59,7 @@ export function App() {
     () => INITIAL_BOOT?.overview ?? null
   );
   const [sseLive, setSseLive] = useState(false);
+  const [liveUnavailable, setLiveUnavailable] = useState(false);
   const [tab, setTab] = useState<NavTab>(initial.tab);
   const [selectedGroupId, setSelectedGroupId] = useState<string>(initial.groupId);
   const [monitorSubTab, setMonitorSubTab] = useState<"realtime" | "diagnosis" | "logs">(
@@ -154,6 +155,12 @@ export function App() {
       void loadOverview();
     }
 
+    let staleTimer: number | undefined;
+    const markPending = () => {
+      if (staleTimer !== undefined) window.clearTimeout(staleTimer);
+      staleTimer = window.setTimeout(() => setLiveUnavailable(true), 12000);
+    };
+    markPending();
     const es = new EventSource("/api/v1/stream", { withCredentials: true });
     es.addEventListener("overview", (ev) => {
       try {
@@ -161,6 +168,8 @@ export function App() {
         overviewLoadedRef.current = true;
         setOverview(parsed);
         setSseLive(true);
+        setLiveUnavailable(false);
+        markPending();
       } catch {
         // ignore
       }
@@ -168,6 +177,8 @@ export function App() {
     es.onerror = () => setSseLive(false);
     return () => {
       es.close();
+      if (staleTimer !== undefined) window.clearTimeout(staleTimer);
+      setLiveUnavailable(false);
       setSseLive(false);
     };
   }, [auth?.authenticated, loadOverview]);
@@ -411,6 +422,7 @@ export function App() {
           ) : tab === "monitor" ? (
             <MonitorPage
               overview={overview}
+              liveUnavailable={liveUnavailable}
               selectedGroupId={selectedGroupId}
               onSelectGroupId={setSelectedGroupId}
               initialSubTab={monitorSubTab}

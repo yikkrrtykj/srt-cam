@@ -46,6 +46,7 @@ type FilterMode = "all" | "alerts" | "venue_to_hub" | "hub_to_venue";
 
 interface Props {
   overview: OverviewResponse;
+  liveUnavailable?: boolean;
   selectedGroupId: string;
   onSelectGroupId: (id: string) => void;
   initialSubTab?: SubTab;
@@ -95,6 +96,7 @@ function computeWallGrid(count: number): { cols: number; rows: number } {
 
 export function MonitorPage({
   overview,
+  liveUnavailable = false,
   selectedGroupId,
   onSelectGroupId,
   initialSubTab = "realtime",
@@ -668,7 +670,9 @@ export function MonitorPage({
                         </div>
                       </div>
 
-                      <StreamOverview group={activeGroup} leg={activeLeg} />
+                      <StreamOverview group={activeGroup} leg={liveUnavailable ? {
+                        ...activeLeg, sample: { ...activeLeg.sample, stats_status: "stale", stats_stale: true },
+                      } : activeLeg} />
 
                       {/* Copyable Push & Pull SRT Addresses */}
                       <div className="flex flex-wrap items-center gap-2">
@@ -768,6 +772,7 @@ export function MonitorPage({
                     group={activeGroup}
                     legIdx={legIdx}
                     technical={subTab === "technical"}
+                    liveUnavailable={liveUnavailable}
                   />
                 )}
                 {subTab === "diagnosis" && (

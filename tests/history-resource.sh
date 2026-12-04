@@ -11,12 +11,12 @@ docker update --memory 512m --memory-swap 512m srt-camd >/dev/null
 docker inspect -f 'control cpu_set={{.HostConfig.CpusetCpus}} memory={{.HostConfig.Memory}} swap={{.HostConfig.MemorySwap}}' srt-camd | tee "$out/limits.txt"
 
 python3 - "$state/telemetry.db" "$config/config.json" "$out" <<'PY'
-import json, sqlite3, sys, time
+import json, os, sqlite3, sys, time
 from pathlib import Path
 
 db, cfg, out = sys.argv[1:]
 node = json.loads(Path(cfg).read_text())["node_id"]
-end = int(time.time()) - 120
+end = int(os.environ.get("SRT_HISTORY_FIXTURE_END", int(time.time()) - 120))
 start = end - 86399
 with sqlite3.connect(db, timeout=15) as cx:
     columns = [entry[1] for entry in cx.execute("PRAGMA table_info(channel_samples)")]
@@ -66,6 +66,12 @@ for _ in {1..14}; do
   sleep 1
 done
 test -s "$out/continuity.ts"
+browser_pid=""
+if [[ "${SRT_HISTORY_BROWSER:-}" == 1 ]]; then
+  timeout 65 node "$(dirname "$0")/history-resource-browser.cjs" "$config/config.json" "$out" &
+  browser_pid=$!
+  pids+=("$browser_pid")
+fi
 
 python3 - "$state/telemetry.db" "$out" <<'PY'
 import concurrent.futures, json, sqlite3, statistics, subprocess, sys, time, urllib.parse, urllib.request
@@ -107,13 +113,23 @@ before, rows_before = media_stats(), writes()
 coverage_before = coverage()
 bytes_before = (out / "continuity.ts").stat().st_size
 end_at = time.monotonic() + 21
-results, samples = [], []
+results, samples, writes_ms, runtime_stats = [], [], [], []
 with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+    with sqlite3.connect(db, timeout=10) as cx:
+        cx.execute("CREATE TABLE IF NOT EXISTS qualification_write_probe (samples INTEGER)")
+        cx.execute("INSERT INTO qualification_write_probe VALUES (0)")
     while time.monotonic() < end_at:
         first = pool.submit(query, "24h", 86400, "srt-cam1")
         label, duration = ("1h", 3600) if len(results) % 4 == 0 else ("5m", 300)
         second = pool.submit(query, label, duration, "srt-cam2")
+        tick = time.perf_counter()
+        with sqlite3.connect(db, timeout=5) as cx:
+            cx.execute("UPDATE qualification_write_probe SET samples = samples + 1")
+        writes_ms.append(round((time.perf_counter() - tick) * 1000, 3))
         results.extend([first.result(), second.result()])
+        if len(results) <= 2 or len(results) % 6 == 0:
+            runtime_stats.append(json.loads(subprocess.check_output(["docker", "stats", "--no-stream",
+                "--format", "{{json .}}", "srt-camd"], text=True)))
         stats = media_stats()
         assert stats["instance_id"] == before["instance_id"] and stats["app"]["conservation_ok"]
         samples.append(stats["latency"]["ingest_to_egress"].get("p99_ms"))
@@ -141,6 +157,8 @@ report = {
     "rolling_p99_ms_before": before["latency"]["ingest_to_egress"].get("p99_ms"),
     "rolling_p99_ms_during": samples,
     "docker_stats": [json.loads(line) for line in docker],
+    "control_plane_under_load": runtime_stats,
+    "sqlite_concurrent_writer_probe_ms": writes_ms,
 }
 (out / "resource.json").write_text(json.dumps(report, indent=2))
 print(json.dumps({key: value for key, value in report.items() if key != "docker_stats"}))
@@ -148,6 +166,7 @@ PY
 
 wait "${pids[0]}"
 wait "${pids[1]}"
+if [[ -n "$browser_pid" ]]; then wait "$browser_pid"; fi
 pids=()
 ffprobe -v error -select_streams v:0 -show_frames -show_entries frame=best_effort_timestamp_time \
   -of json "$out/continuity.ts" | python3 -c '

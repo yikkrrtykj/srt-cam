@@ -71,3 +71,12 @@
 | 监控告警与画面不一致 | Stats Age、Instance、Observed Coverage | 统计链路或口径 | 标记证据缺口，核对同一时段，避免用最新画面倒推历史。 |
 
 现场仍按 [Makito X4 / Field Validation](https://github.com/yikkrrtykj/srt-cam/issues/37) 记录硬件与公网证据。以上示例不替代实机验收。
+
+## 5. 测试 VPS 升级窗口
+
+待 Owner 确认界面和合并提交后，在 RackNerd 独立测试窗口仅重建 `srt-camd`。前端随 `deploy/Dockerfile.camd` 构建并嵌入 Go 二进制。媒体引擎仍为 `srt-engine/4.0.2`，十个引擎容器可继续使用现有镜像。用 Git 记录批准提交的完整 SHA，用本机 Docker 镜像 ID 核验实际运行版本。产品/前端 `V4.0.4` 与引擎版本分别读取。
+
+1. 检查剩余磁盘、现有控制面镜像 ID、启动参数、挂载、当前十路引擎镜像与实例 ID。
+2. 从批准 SHA 建独立工作树，使用 `docker build -f deploy/Dockerfile.camd -t srt-camd:workbench-<short-sha> .` 预构建。保留原 V4.0.3 控制面镜像及现有配置/数据挂载。
+3. 复用原控制面网络、启动参数和挂载，仅替换控制面镜像。确认健康接口、登录、一个 SSE 连接、同组历史范围切换和实时方向状态。检查十个引擎的镜像、实例 ID 与实际软件收流。
+4. 如需回退，在同一测试窗口用原 V4.0.3 控制面镜像和同一配置、SQLite 数据重启控制面，复查健康及收流。候选沿用 V4.0.3 历史存储格式。

@@ -40,7 +40,10 @@ jobs:
           report="$RUNNER_TEMP/history"
           baseline="$RUNNER_TEMP/srt-history-v403"
           git worktree add --detach "$baseline" ed087fb26fdd2b020e6c73ac0cb612e079608fd2
-          (cd "$baseline" && go test ./internal/storage -run '^$' -bench '^BenchmarkHistoryQualification$' -benchtime=2x -count=2) | tee "$report/v403-bench.txt"
+          (cd "$baseline" && go test -c -o "$RUNNER_TEMP/history-v403.test" ./internal/storage)
+          "$RUNNER_TEMP/history-v403.test" -test.run '^$' -test.bench '^BenchmarkHistoryQualification$' -test.benchtime=2x -test.count=2 | tee "$report/v403-bench.txt"
+          "$RUNNER_TEMP/history.test" -test.run '^$' -test.bench '^BenchmarkHistoryQualification$' -test.benchtime=2x -test.count=2 | tee "$report/v404-bench.txt"
+          python3 tests/history-benchmark-gate.py "$report/v404-bench.txt" | tee "$report/v404-targets.txt"
           python3 tests/history-benchmark-gate.py "$report/v403-bench.txt" | tee "$report/v403-targets.txt"
       - name: Upload raw history qualification evidence
         if: always()

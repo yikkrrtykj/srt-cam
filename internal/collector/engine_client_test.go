@@ -70,6 +70,7 @@ func TestEngineClientV401FetchDeltaDualBondingRestartAndStale(t *testing.T) {
 			PathMbps:             10.2,
 			RTTMs:                44.0,
 			BufMs:                14,
+			TSBPDMs:              220,
 			PktTotal:             10000,
 			PktUniqueTotal:       10000,
 			ByteTotal:            13160000,
@@ -202,6 +203,9 @@ func TestEngineClientV401FetchDeltaDualBondingRestartAndStale(t *testing.T) {
 	}
 	if s1.StatsStatus != "ok" || s1.StatsStale || s1.StatsAgeMs != 150 {
 		t.Fatalf("unexpected freshness fields: status=%q stale=%v age=%d", s1.StatsStatus, s1.StatsStale, s1.StatsAgeMs)
+	}
+	if s1.SrcTSBPDMs != 250 || s1.DstTSBPDMs != 220 {
+		t.Fatalf("negotiated latency must stay directional: input=%v output=%v", s1.SrcTSBPDMs, s1.DstTSBPDMs)
 	}
 	if s1.SrcPackets != 0 || s1.AppSentPkts != 0 || s1.AppRxOKPkts != 0 {
 		t.Fatalf("first baseline poll must not dump lifetime totals: src=%d rx=%d tx=%d", s1.SrcPackets, s1.AppRxOKPkts, s1.AppSentPkts)

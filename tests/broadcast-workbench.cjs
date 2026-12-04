@@ -60,7 +60,7 @@ async function run() {
       await workbench(page, candidate);
       await textMatches(page.getByTestId("relay-received"), "100");
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1), "page overflow at width " + width);
-      await page.screenshot({ path: join(out, "normal-" + width + ".png"), fullPage: true });
+      await page.screenshot({ path: join(out, "normal-" + width + ".png"), fullPage: false });
       await page.close();
     }
 

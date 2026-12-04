@@ -87,6 +87,7 @@ export interface Finding {
   name: string;
   tone: Tone;
   evidence: string;
+  scope?: "Current";
   check: string;
 }
 
@@ -112,14 +113,15 @@ export function fieldFindings(group: SignalGroupLiveView, leg: LegLiveView, poin
   inputTS: ReturnType<typeof transportRange>, outputTS: ReturnType<typeof transportRange>,
   relay: ReturnType<typeof summarizeRelay>, relayBytes: ReturnType<typeof summarizeRelay>, historical: boolean) {
   const results: Finding[] = [];
+  const current = (finding: Finding) => results.push({ ...finding, scope: "Current" });
   const s = leg.sample;
   if (!historical) {
     if (!leg.node_online || (!currentAvailable(leg) && !["IDLE_EXPECTED_OFF", "CLOUD_PROCESS_DOWN", "STREAM_STOPPED"].includes(s.fault_code))) {
-      if (group.enabled) results.push({ segment: "Telemetry", name: "Insufficient Telemetry", tone: "unknown",
+      if (group.enabled) current({ segment: "Telemetry", name: "Insufficient Telemetry", tone: "unknown",
         evidence: leg.node_online ? "本机媒体统计不可用或已过期。" : "VPS 管理遥测不可达。", check: "先确认管理链路和采集时刻，再以解码器画面确认媒体。" });
     }
     if (leg.node_online && group.enabled && group.expected_active && s.fault_code === "CLOUD_PROCESS_DOWN") {
-      results.push({ segment: "Relay", name: "Relay Stopped", tone: "bad", evidence: "在播预期下引擎未运行。", check: "检查容器、引擎日志和实例 ID。" });
+      current({ segment: "Relay", name: "Relay Stopped", tone: "bad", evidence: "在播预期下引擎未运行。", check: "检查容器、引擎日志和实例 ID。" });
     }
     if (currentAvailable(leg) && group.enabled && group.expected_active) {
       for (const input of [true, false]) {
@@ -128,7 +130,7 @@ export function fieldFindings(group: SignalGroupLiveView, leg: LegLiveView, poin
         if (label === "Unavailable" || label === "Streaming" || (label === "Listening" && !offline)) continue;
         const firstWait = label === "Listening" || (!input && label === "Disconnected" && !(s.connection_totals?.destination_success ?? 0));
         const noMedia = label === "Connected";
-        results.push({ segment: input ? "SRT Input" : "SRT Output",
+        current({ segment: input ? "SRT Input" : "SRT Output",
           name: noMedia ? input ? "Source Connected · No Media" : "Destination Connected · No Media"
             : firstWait ? input ? "Waiting for Source" : "Waiting for Receiver" : input ? "Source Stream Interruption" : "Destination Disconnected",
           tone: firstWait || noMedia ? "warn" : "bad",
@@ -157,15 +159,15 @@ export function fieldFindings(group: SignalGroupLiveView, leg: LegLiveView, poin
   if (!historical && currentAvailable(leg)) {
     for (const g of [s.ingest_bonding, s.egress_bonding]) {
       if (!g?.enabled || !g.valid || g.group_state !== "degraded") continue;
-      results.push({ segment: g.direction === "ingest" ? "SRT Input" : "SRT Output", name: "Bonding Path Degradation", tone: "warn",
+      current({ segment: g.direction === "ingest" ? "SRT Input" : "SRT Output", name: "Bonding Path Degradation", tone: "warn",
         evidence: "成员路径状态异常，组级媒体以独立观测为准。", check: "核对成员 RTT、丢包和组级唯一媒体、组弃包。" });
     }
     if (!(t.connected ?? 0) && s.dst_connected && s.queue_cap && (s.queue_depth ?? 0) >= s.queue_cap) {
-      results.push({ segment: "Relay", name: "Relay Queue Pressure", tone: "warn",
+      current({ segment: "Relay", name: "Relay Queue Pressure", tone: "warn",
         evidence: "当前应用队列满。", check: "同时检查下游 Send Buffer、Output RTT、VPS CPU 和 UDP 错误。" });
     }
     if (s.last_send_error && (s.app_send_errs ?? 0) > 0 && !results.some(r => r.name === "Relay Send Failure")) {
-      results.push({ segment: "Relay", name: "Relay Send Failure", tone: "bad", evidence: s.last_send_error,
+      current({ segment: "Relay", name: "Relay Send Failure", tone: "bad", evidence: s.last_send_error,
         check: "检查发送 socket 与解码器会话。" });
     }
   }

@@ -3,6 +3,7 @@ import * as echarts from "echarts";
 import type { ChannelSample, GroupTimelineResponse, SignalGroupLiveView } from "@/types";
 import { api, formatTime, getCachedTimeline, setCachedTimeline } from "@/api";
 import { cn } from "@/lib/utils";
+import { mergeLiveTimeline } from "@/lib/rollingTimeline.ts";
 import { BroadcastStatistics } from "@/components/BroadcastStatistics";
 import { srtSingleDropCount, srtGroupDropCount, srtLostCount, srtRetransCount, usableNative } from "@/lib/historicalTelemetry";
 
@@ -10,6 +11,7 @@ interface Props {
   group: SignalGroupLiveView;
   legIdx: number;
   technical: boolean;
+  liveUnavailable: boolean;
 }
 
 const WINDOWS = [
@@ -130,7 +132,7 @@ function calcRateAndFpsAxes(samples: ChannelSample[]): {
   };
 }
 
-export function TelemetryChartsAndStats({ group, legIdx, technical }: Props) {
+export function TelemetryChartsAndStats({ group, legIdx, technical, liveUnavailable }: Props) {
   const [windowSec, setWindowSec] = useState(5 * 60);
   const [customRange, setCustomRange] = useState<{ from: number; to: number } | null>(null);
   const scopeKey = [group.id, windowSec, customRange?.from, customRange?.to].join("/");
@@ -154,6 +156,9 @@ export function TelemetryChartsAndStats({ group, legIdx, technical }: Props) {
   const rightChartRef = useRef<HTMLDivElement>(null);
   const leftInstRef = useRef<echarts.ECharts | null>(null);
   const rightInstRef = useRef<echarts.ECharts | null>(null);
+
+  const latestGroup = useRef(group);
+  useEffect(() => { latestGroup.current = group; }, [group]);
 
   const safeIdx = legIdx < group.legs.length ? legIdx : 0;
   const activeLeg = group.legs[safeIdx];
@@ -183,7 +188,7 @@ export function TelemetryChartsAndStats({ group, legIdx, technical }: Props) {
           bypassCache,
         });
         if (active && !ctrl.signal.aborted) {
-          setTimeline(res);
+          setTimeline(prev => customRange ? res : mergeLiveTimeline(res, prev, latestGroup.current, windowSec));
           setHistoryFailed(false);
         }
       } catch {
@@ -205,42 +210,16 @@ export function TelemetryChartsAndStats({ group, legIdx, technical }: Props) {
     };
   }, [group.id, windowSec, customRange, scopeKey]);
 
-  // Append incoming 2s live SSE samples directly into the loaded timeline window
-  // so charts stay live without hammering /api/v1/timeline every 5s over slow WAN links.
+  // Reconcile SQLite and live samples without restarting the SSE stream.
   useEffect(() => {
-    if (customRange || loadedScope !== scopeKey || !activeLeg || activeLeg.sample.ts <= 0) return;
-    const liveTS = activeLeg.sample.ts;
-    setTimeline((prev) => {
+    if (customRange || loadedScope !== scopeKey || liveUnavailable) return;
+    setTimeline(prev => {
       if (!prev || prev.group.id !== group.id) return prev;
-      let changed = false;
-      const nextTo = Math.max(prev.to_ts, liveTS);
-      const nextFrom = Math.max(prev.from_ts, nextTo - windowSec);
-      const nextLegs = prev.legs.map((lt) => {
-        const liveLeg = group.legs.find(
-          (l) => l.node_id === lt.leg.node_id && l.channel_id === lt.leg.channel_id
-        );
-        if (!liveLeg || liveLeg.sample.ts <= 0) return lt;
-        const ls = liveLeg.sample;
-        const last = lt.samples[lt.samples.length - 1];
-        if (last && ls.ts <= (last.timeline_bucket?.latest_ts ?? last.ts)) return lt;
-        changed = true;
-        // A cached bucket cannot be split at a shifted window edge.
-        const trimmed = lt.samples.filter((pt) => nextFrom === prev.from_ts || pt.ts >= nextFrom);
-        trimmed.push(ls);
-        return { ...lt, samples: trimmed };
-      });
-      if (!changed) return prev;
-      const next: GroupTimelineResponse = {
-        ...prev,
-        from_ts: nextFrom,
-        to_ts: nextTo,
-        live_group: group,
-        legs: nextLegs,
-      };
-      setCachedTimeline(group.id, windowSec, next);
+      const next = mergeLiveTimeline(prev, null, group, windowSec);
+      if (next !== prev) setCachedTimeline(group.id, windowSec, next);
       return next;
     });
-  }, [group, activeLeg, windowSec, customRange, loadedScope, scopeKey]);
+  }, [group, windowSec, customRange, loadedScope, scopeKey, liveUnavailable]);
 
   useEffect(() => {
     return () => {
@@ -654,7 +633,9 @@ export function TelemetryChartsAndStats({ group, legIdx, technical }: Props) {
         </div>
         </section>}
       </div>
-      <BroadcastStatistics group={group} leg={activeLeg} points={points} relayPoints={relayPoints}
+      <BroadcastStatistics group={group} leg={liveUnavailable ? {
+        ...activeLeg, sample: { ...activeLeg.sample, stats_status: "stale", stats_stale: true },
+      } : activeLeg} points={points} relayPoints={relayPoints}
         range={selected} historical={customRange !== null} technical={technical} historyFailed={historyFailed} />
     </div>
   );
