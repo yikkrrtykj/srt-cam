@@ -1,0 +1,381 @@
+package storage
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"math"
+	"time"
+
+	"github.com/yikkrrtykj/srt-cam/internal/model"
+)
+
+// The rollup is disposable and versioned. Invalidation is in the same SQLite
+// transaction as the raw change, including writes by an older control plane.
+const historySchema = `
+CREATE TABLE IF NOT EXISTS history_rollup_v1 (
+	node_id TEXT NOT NULL,
+	channel_id TEXT NOT NULL,
+	bucket_ts INTEGER NOT NULL,
+	bucket_seconds INTEGER NOT NULL,
+	sample_json BLOB,
+	PRIMARY KEY (node_id, channel_id, bucket_ts, bucket_seconds)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS history_revision_v1 (
+	id INTEGER PRIMARY KEY CHECK (id = 1),
+	revision INTEGER NOT NULL
+);
+INSERT OR IGNORE INTO history_revision_v1 VALUES (1, 0);
+CREATE TRIGGER IF NOT EXISTS history_rollup_insert_v1 AFTER INSERT ON channel_samples BEGIN
+	UPDATE history_revision_v1 SET revision = revision + 1 WHERE id = 1;
+	DELETE FROM history_rollup_v1
+	WHERE node_id = NEW.node_id AND channel_id = NEW.channel_id
+		AND bucket_ts BETWEEN NEW.ts - 95 AND NEW.ts AND NEW.ts < bucket_ts + bucket_seconds;
+END;
+CREATE TRIGGER IF NOT EXISTS history_rollup_delete_v1 AFTER DELETE ON channel_samples BEGIN
+	UPDATE history_revision_v1 SET revision = revision + 1 WHERE id = 1;
+	DELETE FROM history_rollup_v1
+	WHERE node_id = OLD.node_id AND channel_id = OLD.channel_id
+		AND bucket_ts BETWEEN OLD.ts - 95 AND OLD.ts AND OLD.ts < bucket_ts + bucket_seconds;
+END;
+CREATE TRIGGER IF NOT EXISTS history_rollup_update_v1 AFTER UPDATE ON channel_samples BEGIN
+	UPDATE history_revision_v1 SET revision = revision + 1 WHERE id = 1;
+	DELETE FROM history_rollup_v1
+	WHERE node_id = OLD.node_id AND channel_id = OLD.channel_id
+		AND bucket_ts BETWEEN OLD.ts - 95 AND OLD.ts AND OLD.ts < bucket_ts + bucket_seconds;
+	DELETE FROM history_rollup_v1
+	WHERE node_id = NEW.node_id AND channel_id = NEW.channel_id
+		AND bucket_ts BETWEEN NEW.ts - 95 AND NEW.ts AND NEW.ts < bucket_ts + bucket_seconds;
+END;
+`
+
+const historyRevisionSQL = "SELECT revision FROM history_revision_v1 WHERE id = 1"
+
+type historyKey struct {
+	node, channel string
+}
+
+type historyWorker struct {
+	requests chan map[historyKey]int64
+	cancel   context.CancelFunc
+	done     chan struct{}
+}
+
+func historyLookback(bucket int64) int64 {
+	switch bucket {
+	case 3, 4:
+		return 3600
+	case 95, 96:
+		return 86400
+	default:
+		return 0
+	}
+}
+
+func (s *Store) startHistoryWorker() {
+	ctx, cancel := context.WithCancel(context.Background())
+	h := &historyWorker{requests: make(chan map[historyKey]int64, 1), cancel: cancel, done: make(chan struct{})}
+	s.history = h
+	go func() {
+		defer close(h.done)
+		// The normal collector sends the complete list of local channels each tick.
+		// A queued tick is enough to keep the background work bounded.
+		last := make(map[historyKey]int64)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case batch := <-h.requests:
+				for key, latest := range batch {
+					if latest < last[key]+30 {
+						continue
+					}
+					var ok = true
+					for _, bucket := range []int64{4, 96, 3, 95} {
+						from := max(0, latest-historyLookback(bucket)-bucket)
+						if err := s.warmHistory(ctx, key, from, latest-1, bucket, 20*time.Millisecond); err != nil {
+							ok = false // A later telemetry tick retries incomplete work.
+						}
+					}
+					if ok {
+						last[key] = latest
+					}
+				}
+				if len(last) > 64 {
+					clear(last)
+				}
+			}
+		}
+	}()
+}
+
+func (s *Store) queueHistoryWarm(samples []model.ChannelSample) {
+	if s.history == nil || len(samples) == 0 {
+		return
+	}
+	// An already queued collector tick will be followed by future ticks.
+	if len(s.history.requests) != 0 {
+		return
+	}
+	batch := make(map[historyKey]int64)
+	for _, sample := range samples {
+		key := historyKey{node: sample.NodeID, channel: sample.ChannelID}
+		if sample.Timestamp > batch[key] {
+			batch[key] = sample.Timestamp
+		}
+	}
+	select {
+	case s.history.requests <- batch:
+	default:
+	}
+}
+
+// Only a complete aligned bucket may be reused. Edge fragments must be read
+// from raw observations because the V4.0.2 accounting covers the requested slice.
+func fullHistoryBuckets(from, to, bucket int64) (int64, int64) {
+	first := from
+	if rem := first % bucket; rem != 0 {
+		first += bucket - rem
+	}
+	last := ((to+1)/bucket - 1) * bucket
+	return first, last
+}
+
+func (s *Store) queryHistoryRollups(ctx context.Context, node, channel string, from, to, bucket int64) ([]model.ChannelSample, error) {
+	first, last := fullHistoryBuckets(from, to, bucket)
+	if first > last {
+		return queryChannelInterval(ctx, s.reader, node, channel, from, to, bucket, historyBucketsSQL)
+	}
+	tx, err := s.reader.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	covered, err := readHistoryRollups(ctx, tx, historyKey{node, channel}, first, last, bucket)
+	if err != nil {
+		return nil, err
+	}
+	if len(covered)*2 < int((last-first)/bucket+1) {
+		// One indexed range scan is cheaper on an empty or sparse cache.
+		return queryChannelInterval(ctx, tx, node, channel, from, to, bucket, historyBucketsSQL)
+	}
+	missingRuns, expected := 0, first
+	for _, entry := range covered {
+		if entry.start != expected {
+			missingRuns++
+		}
+		expected = entry.start + bucket
+	}
+	if missingRuns > 8 {
+		return queryChannelInterval(ctx, tx, node, channel, from, to, bucket, historyBucketsSQL)
+	}
+	var result []model.ChannelSample
+	cursor := from
+	for _, entry := range covered {
+		if entry.start > cursor {
+			missed, err := queryChannelInterval(ctx, tx, node, channel, cursor, entry.start-1, bucket, historyBucketsSQL)
+			if err != nil {
+				return nil, err
+			}
+			result = append(result, missed...)
+		}
+		if entry.data != nil {
+			var sample model.ChannelSample
+			if err := json.Unmarshal(entry.data, &sample); err != nil || sample.Timestamp != entry.start {
+				// The raw history remains usable even if a derived record is damaged.
+				return queryChannelInterval(ctx, tx, node, channel, from, to, bucket, historyBucketsSQL)
+			}
+			result = append(result, sample)
+		}
+		cursor = entry.start + bucket
+	}
+	if cursor <= to {
+		lastPoints, err := queryChannelInterval(ctx, tx, node, channel, cursor, to, bucket, historyBucketsSQL)
+		if err != nil {
+			return nil, err
+		}
+		result = append(result, lastPoints...)
+	}
+	return result, nil
+}
+
+type historyRollup struct {
+	start int64
+	data  []byte
+}
+
+func readHistoryRollups(ctx context.Context, reader timelineReader, key historyKey, first, last, bucket int64) ([]historyRollup, error) {
+	rows, err := reader.QueryContext(ctx, `
+SELECT bucket_ts, sample_json FROM history_rollup_v1
+WHERE node_id = ? AND channel_id = ? AND bucket_seconds = ? AND bucket_ts BETWEEN ? AND ?
+ORDER BY bucket_ts`, key.node, key.channel, bucket, first, last)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []historyRollup
+	for rows.Next() {
+		var entry historyRollup
+		if err := rows.Scan(&entry.start, &entry.data); err != nil {
+			return nil, err
+		}
+		out = append(out, entry)
+	}
+	return out, rows.Err()
+}
+
+var errHistoryChanged = errors.New("history changed during rollup")
+
+func (s *Store) warmHistory(ctx context.Context, key historyKey, from, to, bucket int64, delay time.Duration) error {
+	if to < from || to >= math.MaxInt64 {
+		return nil
+	}
+	var earliest sql.NullInt64
+	err := s.reader.QueryRowContext(ctx, `SELECT MIN(ts) FROM channel_samples
+WHERE node_id = ? AND channel_id = ? AND ts BETWEEN ? AND ?`, key.node, key.channel, from, to).Scan(&earliest)
+	if err != nil || !earliest.Valid {
+		return err
+	}
+	// Avoid storing empty ranges before the first actual observation.
+	first, last := fullHistoryBuckets(max(from, earliest.Int64-earliest.Int64%bucket), to, bucket)
+	covered, err := readHistoryRollupStarts(ctx, s.reader, key, first, last, bucket)
+	if err != nil {
+		return err
+	}
+	const perBatch = 32
+	fillMissing := func(from, to int64) error {
+		for cursor := from; cursor <= to; cursor += perBatch * bucket {
+			end := min(to, cursor+(perBatch-1)*bucket)
+			if err := s.warmHistoryBatch(ctx, key, cursor, end, bucket); err != nil {
+				return err
+			}
+			if delay > 0 {
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-time.After(delay):
+				}
+			}
+		}
+		return nil
+	}
+	cursor := first
+	for _, stamp := range covered {
+		if err := fillMissing(cursor, stamp-bucket); err != nil {
+			return err
+		}
+		cursor = stamp + bucket
+	}
+	if err := fillMissing(cursor, last); err != nil {
+		return err
+	}
+	// Cap each resolution independently, including small buckets, without
+	// changing raw retention or keeping a long transaction open.
+	_, err = s.db.ExecContext(ctx, `DELETE FROM history_rollup_v1
+WHERE node_id = ? AND channel_id = ? AND bucket_seconds = ? AND bucket_ts < ?`,
+		key.node, key.channel, bucket, max(0, to-2*historyLookback(bucket)))
+	return err
+}
+
+func (s *Store) warmHistoryBatch(ctx context.Context, key historyKey, first, last, bucket int64) error {
+	tx, err := s.reader.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var revision int64
+	if err := tx.QueryRowContext(ctx, historyRevisionSQL).Scan(&revision); err != nil {
+		return err
+	}
+	existing, err := readHistoryRollupStarts(ctx, tx, key, first, last, bucket)
+	if err != nil || len(existing) == int((last-first)/bucket+1) {
+		return err
+	}
+	// Existing entries are valid in this read snapshot. Only build contiguous
+	// runs of missing buckets to keep incremental background work small.
+	encoded := make([]historyRollup, 0, (last-first)/bucket+1)
+	collect := func(from, to int64) error {
+		if from > to {
+			return nil
+		}
+		points, err := queryChannelInterval(ctx, tx, key.node, key.channel, from, to+bucket-1, bucket, historyBucketsSQL)
+		if err != nil {
+			return err
+		}
+		i := 0
+		for stamp := from; stamp <= to; stamp += bucket {
+			entry := historyRollup{start: stamp}
+			if i < len(points) && points[i].Timestamp == stamp {
+				entry.data, err = json.Marshal(points[i])
+				if err != nil {
+					return err
+				}
+				i++
+			}
+			encoded = append(encoded, entry)
+		}
+		return nil
+	}
+	cursor := first
+	for _, start := range existing {
+		if err := collect(cursor, start-bucket); err != nil {
+			return err
+		}
+		cursor = start + bucket
+	}
+	if err := collect(cursor, last); err != nil {
+		return err
+	}
+	if err := tx.Rollback(); err != nil {
+		return err
+	}
+	w, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer w.Rollback()
+	var current int64
+	if err := w.QueryRowContext(ctx, historyRevisionSQL).Scan(&current); err != nil {
+		return err
+	}
+	if current != revision {
+		return errHistoryChanged
+	}
+	stmt, err := w.PrepareContext(ctx, `INSERT OR IGNORE INTO history_rollup_v1
+(node_id, channel_id, bucket_ts, bucket_seconds, sample_json) VALUES (?,?,?,?,?)`)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+	for _, entry := range encoded {
+		var payload any
+		if entry.data != nil {
+			payload = entry.data
+		}
+		if _, err := stmt.ExecContext(ctx, key.node, key.channel, entry.start, bucket, payload); err != nil {
+			return err
+		}
+	}
+	return w.Commit()
+}
+
+func readHistoryRollupStarts(ctx context.Context, reader timelineReader, key historyKey, first, last, bucket int64) ([]int64, error) {
+	rows, err := reader.QueryContext(ctx, `
+SELECT bucket_ts FROM history_rollup_v1
+WHERE node_id = ? AND channel_id = ? AND bucket_seconds = ? AND bucket_ts BETWEEN ? AND ?
+ORDER BY bucket_ts`, key.node, key.channel, bucket, first, last)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []int64
+	for rows.Next() {
+		var stamp int64
+		if err := rows.Scan(&stamp); err != nil {
+			return nil, err
+		}
+		out = append(out, stamp)
+	}
+	return out, rows.Err()
+}
