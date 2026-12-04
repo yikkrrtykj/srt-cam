@@ -1,0 +1,34 @@
+name: History qualification
+on:
+  push:
+    branches:
+      - perf/v4.0.3-history-query
+jobs:
+  history:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Profile history and inspect the SQLite query plan
+        shell: bash
+        run: |
+          set -euo pipefail
+          report="$RUNNER_TEMP/history"
+          mkdir -p "$report"
+          go version | tee "$report/platform.txt"
+          uname -a >> "$report/platform.txt"
+          lscpu >> "$report/platform.txt"
+          go test -c -o "$RUNNER_TEMP/history.test" ./internal/storage
+          SRT_HISTORY_QUALIFY=1 "$RUNNER_TEMP/history.test" -test.run '^TestHistoryQueryPlan$' -test.v | tee "$report/query-plan.txt"
+          "$RUNNER_TEMP/history.test" -test.run '^$' -test.bench '^BenchmarkHistoryQualification$' \
+            -test.benchtime=2x -test.count=2 -test.cpuprofile="$report/cpu.pprof" | tee "$report/bench.txt"
+          go tool pprof -top -nodecount=30 "$RUNNER_TEMP/history.test" "$report/cpu.pprof" | tee "$report/cpu-top.txt"
+      - name: Upload raw history qualification evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: history-qualification
+          path: ${{ runner.temp }}/history
