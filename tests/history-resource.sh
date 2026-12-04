@@ -53,12 +53,19 @@ cleanup() {
 }
 trap cleanup EXIT
 
-timeout 65 ffmpeg -nostdin -loglevel error -probesize 32768 -analyzeduration 500000 \
+media_seconds=43
+sender_seconds=48
+if [[ "${SRT_HISTORY_BROWSER:-}" == 1 ]]; then
+  media_seconds=80
+  sender_seconds=85
+fi
+
+timeout 110 ffmpeg -nostdin -loglevel error -probesize 32768 -analyzeduration 500000 \
   -i 'srt://127.0.0.1:21001?mode=caller&transtype=live' \
-  -t 43 -c copy -flush_packets 1 -y "$out/continuity.ts" &
+  -t "$media_seconds" -c copy -flush_packets 1 -y "$out/continuity.ts" &
 pids+=("$!")
-timeout 70 ffmpeg -nostdin -loglevel error -re \
-  -f lavfi -i 'testsrc2=size=320x180:rate=25' -t 48 -c:v mpeg2video -bf 0 -b:v 900k \
+timeout 115 ffmpeg -nostdin -loglevel error -re \
+  -f lavfi -i 'testsrc2=size=320x180:rate=25' -t "$sender_seconds" -c:v mpeg2video -bf 0 -b:v 900k \
   -f mpegts 'srt://127.0.0.1:20001?mode=caller&transtype=live&pkt_size=1316' &
 pids+=("$!")
 for _ in {1..14}; do
@@ -68,13 +75,13 @@ done
 test -s "$out/continuity.ts"
 browser_pid=""
 if [[ "${SRT_HISTORY_BROWSER:-}" == 1 ]]; then
-  timeout 65 node "$(dirname "$0")/history-resource-browser.cjs" "$config/config.json" "$out" &
+  timeout 104 node "$(dirname "$0")/history-resource-browser.cjs" "$config/config.json" "$out" &
   browser_pid=$!
   pids+=("$browser_pid")
 fi
 
 python3 - "$state/telemetry.db" "$out" <<'PY'
-import concurrent.futures, json, sqlite3, statistics, subprocess, sys, time, urllib.parse, urllib.request
+import concurrent.futures, json, os, sqlite3, statistics, subprocess, sys, time, urllib.parse, urllib.request
 from pathlib import Path
 
 db, path = sys.argv[1:]
@@ -112,8 +119,9 @@ def query(label, seconds, channel):
 before, rows_before = media_stats(), writes()
 coverage_before = coverage()
 bytes_before = (out / "continuity.ts").stat().st_size
-end_at = time.monotonic() + 21
+end_at = time.monotonic() + (68 if os.getenv("SRT_HISTORY_BROWSER") == "1" else 21)
 results, samples, writes_ms, runtime_stats = [], [], [], []
+control_pid = subprocess.check_output(["docker", "inspect", "-f", "{{.State.Pid}}", "srt-camd"], text=True).strip()
 with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
     with sqlite3.connect(db, timeout=10) as cx:
         cx.execute("CREATE TABLE IF NOT EXISTS qualification_write_probe (samples INTEGER)")
@@ -128,8 +136,11 @@ with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
         writes_ms.append(round((time.perf_counter() - tick) * 1000, 3))
         results.extend([first.result(), second.result()])
         if len(results) <= 2 or len(results) % 6 == 0:
-            runtime_stats.append(json.loads(subprocess.check_output(["docker", "stats", "--no-stream",
-                "--format", "{{json .}}", "srt-camd"], text=True)))
+            gauge = json.loads(subprocess.check_output(["docker", "stats", "--no-stream",
+                "--format", "{{json .}}", "srt-camd"], text=True))
+            status = Path(f"/proc/{control_pid}/status").read_text().splitlines()
+            rss = next(value for value in status if value.startswith("VmRSS:"))
+            runtime_stats.append({**gauge, "rss_kib": int(rss.split()[1])})
         stats = media_stats()
         assert stats["instance_id"] == before["instance_id"] and stats["app"]["conservation_ok"]
         samples.append(stats["latency"]["ingest_to_egress"].get("p99_ms"))

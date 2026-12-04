@@ -186,6 +186,7 @@ export function TelemetryChartsAndStats({ group, legIdx, technical, liveUnavaila
         const res = await api.timeline(group.id, customRange?.from ?? now - windowSec, customRange?.to ?? now, {
           signal: ctrl.signal,
           bypassCache,
+          exactRange: customRange !== null,
         });
         if (active && !ctrl.signal.aborted) {
           setTimeline(prev => customRange ? res : mergeLiveTimeline(res, prev, latestGroup.current, windowSec));

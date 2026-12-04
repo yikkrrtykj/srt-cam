@@ -94,7 +94,7 @@ async function run() {
         await verifyNow(input, "0.50%");
         await verifyNow(output, "0.10%");
         await verifyNow(page.getByTestId("ingress-ts"), /^N\/A$/);
-        await verifyNow(page.getByTestId("partial-data"), "Partial Data");
+        await verifyNow(page.getByTestId("observed-edges"), "Observed Coverage");
         await page.getByRole("button", { name: "1小时", exact: true }).click();
         await verifyNow(card.getByTestId("relay-received"), "1,000");
         assert.equal(timelines, 2);

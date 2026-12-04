@@ -1,5 +1,5 @@
-import { summarizeProtocol, usableNative } from "./lib/historicalTelemetry";
-import { relayPercent } from "./lib/relayDisposition";
+import { summarizeProtocol, usableNative } from "./lib/historicalTelemetry.ts";
+import { relayPercent } from "./lib/relayDisposition.ts";
 import type {
   AlertConfigUpdate,
   AlertConfigView,
@@ -52,7 +52,13 @@ export function setCachedTimeline(
   spanSec: number,
   data: GroupTimelineResponse
 ): void {
-  timelineCache.set(`${groupId}:${spanSec}`, { data, fetchedAt: Date.now() });
+  const key = groupId + ":" + spanSec;
+  timelineCache.delete(key);
+  timelineCache.set(key, { data, fetchedAt: Date.now() });
+  if (timelineCache.size > 16) {
+    const oldest = timelineCache.keys().next().value;
+    if (oldest !== undefined) timelineCache.delete(oldest);
+  }
 }
 
 export const api = {
@@ -68,11 +74,11 @@ export const api = {
     groupId: string,
     fromTS: number,
     toTS: number,
-    opts?: { signal?: AbortSignal; bypassCache?: boolean }
+    opts?: { signal?: AbortSignal; bypassCache?: boolean; exactRange?: boolean }
   ) => {
     const spanSec = Math.max(0, toTS - fromTS);
     const nowSec = Math.floor(Date.now() / 1000);
-    const isRelativeRecent = Math.abs(nowSec - toTS) <= 15;
+    const isRelativeRecent = !opts?.exactRange && Math.abs(nowSec - toTS) <= 15;
     if (!opts?.bypassCache && isRelativeRecent) {
       const cached = getCachedTimeline(groupId, spanSec, 4000);
       if (cached) return cached;
@@ -82,7 +88,7 @@ export const api = {
       opts?.signal ? { signal: opts.signal } : undefined
     );
     if (isRelativeRecent) {
-      timelineCache.set(`${groupId}:${spanSec}`, { data: res, fetchedAt: Date.now() });
+      setCachedTimeline(groupId, spanSec, res);
     }
     return res;
   },

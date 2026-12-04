@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { directionalRange, fieldFindings, relayCoverage, streamState, transportRange } from "../web/src/lib/broadcastTelemetry.ts";
+import { currentBitrate, directionalRange, fieldFindings, relayCoverage, streamState, transportRange } from "../web/src/lib/broadcastTelemetry.ts";
+import { api, getCachedTimeline, setCachedTimeline } from "../web/src/api.ts";
 import { mergeLiveTimeline } from "../web/src/lib/rollingTimeline.ts";
 import { summarizeRelay } from "../web/src/lib/relayDisposition.ts";
 
@@ -119,4 +120,32 @@ test("simultaneous disconnects and a connected but idle receiver do not share a 
   const idle = sample({dst_mbps: 0, fault_code: "DOWNSTREAM_OFFLINE", connection_totals: counts});
   assert.ok(findings(idle).some(f => f.name === "Destination Connected · No Media"));
   assert.ok(!findings(idle).some(f => f.name === "Destination Disconnected"));
+});
+
+test("explicit recent ranges neither consume nor overwrite the rolling window cache", async () => {
+  const id = "exact-recent";
+  const now = Math.floor(Date.now() / 1000);
+  const cached = {from_ts: now - 300, to_ts: now};
+  const exact = {from_ts: now - 305, to_ts: now - 5};
+  setCachedTimeline(id, 300, cached);
+  const fetchBefore = globalThis.fetch;
+  let called = false;
+  globalThis.fetch = async url => {
+    called = true;
+    assert.ok(url.includes("from=" + exact.from_ts + "&to=" + exact.to_ts));
+    return new Response(JSON.stringify(exact));
+  };
+  try {
+    assert.deepEqual(await api.timeline(id, exact.from_ts, exact.to_ts, {exactRange: true}), exact);
+    assert.ok(called);
+    assert.deepEqual(getCachedTimeline(id, 300), cached);
+  } finally {
+    globalThis.fetch = fetchBefore;
+  }
+});
+
+test("Bonding member fallback bitrate does not prove a logical stream", () => {
+  const observed = leg(sample({src_mbps: 10, ingest_bonding: {enabled: true, valid: false}}));
+  assert.equal(currentBitrate(observed, true), null);
+  assert.equal(streamState(group, observed, true).label, "Connected");
 });

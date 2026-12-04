@@ -17,6 +17,17 @@ export function directionAvailable(leg: LegLiveView, input: boolean): boolean {
   return !known || known.status === "ok" || (!connected && known.status === "unavailable");
 }
 
+export function currentBitrate(leg: LegLiveView, input: boolean): number | null {
+  if (!directionAvailable(leg, input)) return null;
+  const s = leg.sample;
+  const group = input ? s.ingest_bonding : s.egress_bonding;
+  if (!group?.enabled) return input ? s.src_mbps : s.dst_mbps;
+  const logical = input ? s.ingest_logical_mbps : s.egress_logical_mbps;
+  if (logical != null && logical > 0) return logical;
+  const native = group.native_group;
+  return group.valid && native?.supported && native.valid ? native.unique_mbps : null;
+}
+
 export function streamState(group: SignalGroupLiveView, leg: LegLiveView, input: boolean): { label: string; tone: Tone } {
   const s = leg.sample;
   if (!group.enabled) return { label: "Stopped", tone: "unknown" };
@@ -26,8 +37,8 @@ export function streamState(group: SignalGroupLiveView, leg: LegLiveView, input:
   if (!directionAvailable(leg, input)) return { label: "Unavailable", tone: "unknown" };
 
   const connected = input ? s.src_connected : s.dst_connected;
-  const mbps = input ? s.src_mbps : s.dst_mbps;
-  if (connected && mbps > 0) return { label: "Streaming", tone: "ok" };
+  const mbps = currentBitrate(leg, input);
+  if (connected && mbps != null && mbps > 0) return { label: "Streaming", tone: "ok" };
   if (connected) return { label: "Connected", tone: "unknown" };
   const hasPreviousConnection = (input ? s.connection_totals?.source_success : s.connection_totals?.destination_success) ?? 0;
   if (hasPreviousConnection > 0) return { label: "Disconnected", tone: group.expected_active ? "bad" : "unknown" };
@@ -130,11 +141,12 @@ export function fieldFindings(group: SignalGroupLiveView, leg: LegLiveView, poin
         if (label === "Unavailable" || label === "Streaming" || (label === "Listening" && !offline)) continue;
         const firstWait = label === "Listening" || (!input && label === "Disconnected" && !(s.connection_totals?.destination_success ?? 0));
         const noMedia = label === "Connected";
+        if (noMedia && currentBitrate(leg, input) == null && !offline) continue;
         current({ segment: input ? "SRT Input" : "SRT Output",
           name: noMedia ? input ? "Source Connected · No Media" : "Destination Connected · No Media"
             : firstWait ? input ? "Waiting for Source" : "Waiting for Receiver" : input ? "Source Stream Interruption" : "Destination Disconnected",
           tone: firstWait || noMedia ? "warn" : "bad",
-          evidence: noMedia ? "会话已连接，当前观测码率为 0。" : label,
+          evidence: noMedia ? currentBitrate(leg, input) == null ? "会话已连接，逻辑媒体码率未知。" : "会话已连接，当前观测码率为 0。" : label,
           check: input ? "确认编码器是否输出、会话状态及计划停播。" : "核对 Decoder 会话、实际重连与接收统计。" });
       }
     }
