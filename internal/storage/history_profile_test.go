@@ -11,7 +11,7 @@ import (
 )
 
 // BenchmarkHistoryQualification measures the three supported qualification windows.
-func BenchmarkTimelineQueryQualification(b *testing.B) {
+func BenchmarkHistoryQualification(b *testing.B) {
 	ctx := context.Background()
 	store, err := Open(filepath.Join(b.TempDir(), "telemetry.db"))
 	if err != nil {
