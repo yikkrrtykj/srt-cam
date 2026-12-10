@@ -11,22 +11,37 @@ export function currentAvailable(leg: LegLiveView): boolean {
 }
 
 export function directionAvailable(leg: LegLiveView, input: boolean): boolean {
-  if (!currentAvailable(leg)) return false;
-  const s = leg.sample;
+  return leg.node_online && observedDirection(leg.sample, input);
+}
+
+function observedDirection(s: ChannelSample, input: boolean): boolean {
+  if (!usableNative(s)) return false;
   const known = input ? s.ingest_stats : s.egress_stats;
   const connected = input ? s.src_connected : s.dst_connected;
   return !known || known.status === "ok" || (!connected && known.status === "unavailable");
 }
 
+export function observedSRTLink(s: ChannelSample, input: boolean): boolean {
+  return observedDirection(s, input) && (input ? s.src_connected : s.dst_connected);
+}
+
 export function currentBitrate(leg: LegLiveView, input: boolean): number | null {
-  if (!directionAvailable(leg, input)) return null;
-  const s = leg.sample;
+  return leg.node_online ? observedBitrate(leg.sample, input) : null;
+}
+
+export function observedBitrate(s: ChannelSample, input: boolean): number | null {
+  if (!observedDirection(s, input)) return null;
   const group = input ? s.ingest_bonding : s.egress_bonding;
   if (!group?.enabled) return input ? s.src_mbps : s.dst_mbps;
   const logical = input ? s.ingest_logical_mbps : s.egress_logical_mbps;
   if (logical != null && logical > 0) return logical;
   const native = group.native_group;
   return group.valid && native?.supported && native.valid ? native.unique_mbps : null;
+}
+
+export function observedRTT(s: ChannelSample, input: boolean): number | null {
+  const rtt = input ? s.src_rtt_ms : s.dst_rtt_ms;
+  return observedSRTLink(s, input) && rtt > 0 ? rtt : null;
 }
 
 export function streamState(group: SignalGroupLiveView, leg: LegLiveView, input: boolean): { label: string; tone: Tone } {

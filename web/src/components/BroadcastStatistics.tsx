@@ -1,7 +1,7 @@
 import type { ReactNode } from "react";
 import { version as frontendVersion } from "../../package.json";
 import type { BondingGroupStatus, ChannelSample, FaultEvent, LegLiveView, SignalGroupLiveView } from "@/types";
-import { currentAvailable, currentBitrate, directionAvailable, directionalRange, fieldFindings, selectedRangeCoverage, streamState, transportRange, type Range, type Tone } from "@/lib/broadcastTelemetry";
+import { currentAvailable, currentBitrate, directionAvailable, directionalRange, fieldFindings, observedRTT, observedSRTLink, selectedRangeCoverage, streamState, transportRange, type Range, type Tone } from "@/lib/broadcastTelemetry";
 import { relayPercent, summarizeRelay } from "@/lib/relayDisposition";
 
 const colors: Record<Tone, string> = { ok: "text-emerald-300", warn: "text-amber-300", bad: "text-red-400", unknown: "text-[#aab4c3]" };
@@ -71,9 +71,7 @@ function Counter({ value, denominator }: { value: number | null; denominator: nu
 function LinkStats({ leg, input, data }: { leg: LegLiveView; input: boolean; data: ReturnType<typeof directionalRange> }) {
   const s = leg.sample;
   const group = input ? s.ingest_bonding : s.egress_bonding;
-  const dir = input ? s.ingest_stats : s.egress_stats;
-  const connected = input ? s.src_connected : s.dst_connected;
-  const fresh = directionAvailable(leg, input) && connected && (!dir || dir.status === "ok");
+  const fresh = leg.node_online && observedSRTLink(s, input);
   const single = fresh && !group?.enabled;
   const bandwidth = positive(input ? s.src_link_bw_mbps : s.dst_max_bw_mbps);
   const counts = (value: number | null) => <Counter value={value} denominator={data.denominator} />;
@@ -81,7 +79,7 @@ function LinkStats({ leg, input, data }: { leg: LegLiveView; input: boolean; dat
     <div className="px-3 pt-1 text-[11px] text-[#aab4c3]">Current</div>
     <Rows rows={[
       { label: input ? "Source Address" : "Destination Address", value: fresh ? (input ? s.src_peer_ip : s.dst_peer_ip) || "N/A" : "N/A" },
-      { label: "RTT", value: ms(fresh ? positive(input ? s.src_rtt_ms : s.dst_rtt_ms) : null) },
+      { label: "RTT", value: ms(leg.node_online ? observedRTT(s, input) : null) },
       { label: "Latency", value: ms(single ? positive(input ? s.src_tsbpd_ms : s.dst_tsbpd_ms) : null) },
       { label: input ? "Receive Buffer" : "Send Buffer", value: ms(single ? (input ? s.src_buf_ms : s.dst_buf_ms) ?? 0 : null) },
       { label: input ? "Link Bandwidth" : "Max Bandwidth", value: rate(single ? bandwidth : null) },
@@ -219,8 +217,15 @@ export function BroadcastStatistics({ group, leg, points, relayPoints, range, lo
   const fresh = currentAvailable(leg);
   const coverage = selectedRangeCoverage(range, relay, input, output, cadence, historyFailed);
   const s = leg.sample;
+  const bounds = loadedRange ? time(loadedRange.from * 1000) + " – " + time(loadedRange.to * 1000) : "";
+  const historyStatus = <>
+    {bounds && <span data-testid="selected-bounds" className={colors.unknown}>Selected Range · {bounds}</span>}
+    {!bounds && !historyFailed && <span className={colors.unknown}>等待历史统计</span>}
+    {historyFailed && <strong data-testid="history-failed" className={colors.warn}>{bounds ? "历史读取失败 · 保留所示范围的上次成功数据" : "历史读取失败 · 无已保留数据"}</strong>}
+  </>;
   if (technical) return <div className="grid min-w-0 gap-2 xl:grid-cols-2" data-testid="technical-diagnostics">
-    <TechnicalDetails leg={leg} relay={relay} relayBytes={relayBytes} range={range} />
+    <div className="flex flex-wrap items-baseline gap-x-3 gap-y-0.5 px-1 text-xs xl:col-span-2">{historyStatus}</div>
+    <TechnicalDetails leg={leg} relay={relay} relayBytes={relayBytes} />
     <TransportStats leg={leg} input={a} output={b} technical />
   </div>;
 
@@ -230,7 +235,6 @@ export function BroadcastStatistics({ group, leg, points, relayPoints, range, lo
   const noErrorsInObservedTS = (a.observations > 0 && a.partial && !a.errors) || (b.observations > 0 && b.partial && !b.errors);
   const healthy = coverage.full && !tsPartial && hasObservedMedia && !findings.length;
   const idle = !historical && fresh && s.src_mbps === 0 && s.dst_mbps === 0;
-  const bounds = loadedRange ? time(loadedRange.from * 1000) + " – " + time(loadedRange.to * 1000) : "";
   return <div className="space-y-2" data-testid="broadcast-statistics">
     <Section title="Fault Diagnostics" scope={historical ? "Selected Range" : "Current / Selected Range"} testId="fault-diagnostics">
       <div className="space-y-1 px-3 py-1.5 text-xs leading-relaxed">
@@ -238,9 +242,7 @@ export function BroadcastStatistics({ group, leg, points, relayPoints, range, lo
           {healthy && <strong data-testid="full-health" className={colors.ok}>Observed media · No reported errors</strong>}
           {!findings.length && !healthy && <span className={colors.unknown}>{idle ? "No media at the observed points" :
             !coverage.hasData ? "Insufficient Telemetry" : "结论仅限已观测范围"}</span>}
-          {bounds && <span data-testid="selected-bounds" className={colors.unknown}>Selected Range · {bounds}</span>}
-          {!bounds && !historyFailed && <span className={colors.unknown}>等待历史统计</span>}
-          {historyFailed && <strong data-testid="history-failed" className={colors.warn}>{bounds ? "历史读取失败 · 保留上方范围的上次成功数据" : "历史读取失败 · 无已保留数据"}</strong>}
+          {historyStatus}
         </div>
         {(coverage.edges || coverage.partial || tsPartial) && <p data-testid="partial-data" className={colors.warn}>
           {coverage.offset && !coverage.partial && !tsPartial ? "Boundary Offset" : "Partial Data"}
@@ -276,7 +278,7 @@ export function BroadcastStatistics({ group, leg, points, relayPoints, range, lo
   </div>;
 }
 
-function TechnicalDetails({ leg, relay, relayBytes, range }: { leg: LegLiveView; relay: Accounting; relayBytes: Accounting; range?: Range }) {
+function TechnicalDetails({ leg, relay, relayBytes }: { leg: LegLiveView; relay: Accounting; relayBytes: Accounting }) {
   const s = leg.sample;
   const host = leg.node_online && leg.host?.ts > 0 ? leg.host : undefined;
   const fresh = currentAvailable(leg);
@@ -305,7 +307,6 @@ function TechnicalDetails({ leg, relay, relayBytes, range }: { leg: LegLiveView;
     </Section>
     <Section title="Application Accounting" scope="Selected Range" testId="relay-accounting">
       <Rows rows={[
-        { label: "Selected Range", value: range ? `${time(range.from * 1000)} – ${time(range.to * 1000)}` : "N/A" },
         { label: "Observed Coverage", id: "relay-coverage", value: relay.from != null && relay.to != null ? `${time(relay.from)} – ${time(relay.to)}` : "N/A" },
         { label: "Opening / Closing Messages", value: `${count(relay.beginning)} / ${count(relay.totals.closing)}` },
         { label: "Opening / Closing Bytes", value: `${count(relayBytes.beginning)} / ${count(relayBytes.totals.closing)}` },

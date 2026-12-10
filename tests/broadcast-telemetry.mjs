@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { currentBitrate, directionalRange, fieldFindings, relayCoverage, selectedRangeCoverage, streamState, transportRange } from "../web/src/lib/broadcastTelemetry.ts";
+import { currentBitrate, directionalRange, fieldFindings, observedBitrate, observedRTT, relayCoverage, selectedRangeCoverage, streamState, transportRange } from "../web/src/lib/broadcastTelemetry.ts";
 import { historicalFindings } from "../web/src/lib/workbenchHistory.ts";
 import { api, getCachedTimeline, setCachedTimeline } from "../web/src/api.ts";
 import { mergeLiveTimeline, retainFailedTimelineLegs } from "../web/src/lib/rollingTimeline.ts";
@@ -31,6 +31,19 @@ test("connection, streaming, listening, expected standby and unavailable are dis
   assert.equal(streamState({...group, expected_active: false}, leg(sample({fault_code: "IDLE_EXPECTED_OFF"})), true).label, "Standby");
   assert.equal(streamState({...group, enabled: false}, leg(sample()), false).label, "Stopped");
   assert.equal(streamState(group, leg(sample(), false), false).label, "Unavailable");
+});
+
+test("historical direction graphs leave gaps and retain observed zero bitrate", () => {
+  const partial = sample({dst_rtt_ms: 0, src_rtt_ms: 197, dst_mbps: 0, egress_stats: {status: "unavailable"}});
+  assert.equal(observedRTT(partial, true), 197);
+  assert.equal(observedRTT(partial, false), null);
+  assert.equal(observedBitrate(partial, true), 8);
+  assert.equal(observedBitrate(partial, false), null);
+  const idle = {...partial, dst_connected: false};
+  assert.equal(observedBitrate(idle, false), 0);
+  assert.equal(observedRTT(idle, false), null);
+  assert.equal(observedBitrate({...partial, stats_stale: true}, true), null);
+  assert.equal(observedRTT({...partial, stats_stale: true}, true), null);
 });
 
 test("only compatible directional protocol samples supply a denominator", () => {

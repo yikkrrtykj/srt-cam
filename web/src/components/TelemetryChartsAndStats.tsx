@@ -5,7 +5,8 @@ import { api, formatTime, getCachedTimeline, setCachedTimeline } from "@/api";
 import { cn } from "@/lib/utils";
 import { mergeLiveTimeline, retainFailedTimelineLegs } from "@/lib/rollingTimeline.ts";
 import { BroadcastStatistics } from "@/components/BroadcastStatistics";
-import { srtSingleDropCount, srtGroupDropCount, srtLostCount, srtRetransCount, usableNative } from "@/lib/historicalTelemetry";
+import { observedBitrate, observedRTT, observedSRTLink } from "@/lib/broadcastTelemetry";
+import { srtSingleDropCount, srtGroupDropCount, srtLostCount, srtRetransCount } from "@/lib/historicalTelemetry";
 
 interface Props {
   group: SignalGroupLiveView;
@@ -55,11 +56,8 @@ function toSeries<T extends { ts: number }>(
 }
 
 function fpsSeriesPoint(s: ChannelSample): number | null {
-  if (!usableNative(s)) return null;
   const fps = s.video_fps ?? 0;
-  if (fps > 0) return Number(fps.toFixed(2));
-  if (s.src_connected && s.src_mbps >= 0.1) return null;
-  return 0;
+  return observedSRTLink(s, true) && fps > 0 ? Number(fps.toFixed(2)) : null;
 }
 
 function legRetransMbps(mbps: number, pkts: number, retrans: number, dtSec: number): number {
@@ -90,11 +88,11 @@ function calcRateAndFpsAxes(samples: ChannelSample[]): {
   let maxFps = 0;
   for (let i = 0; i < samples.length; i++) {
     const s = samples[i];
-    maxRate = Math.max(maxRate, s.src_mbps, s.dst_mbps);
+    maxRate = Math.max(maxRate, observedBitrate(s, true) ?? 0, observedBitrate(s, false) ?? 0);
     const dt = i > 0 ? Math.max(s.ts - samples[i - 1].ts, 2) : 2;
     const r = calcRetransMbps(s, dt);
     if (r != null && r > maxRate) maxRate = r;
-    const f = s.video_fps ?? 0;
+    const f = fpsSeriesPoint(s) ?? 0;
     if (f > maxFps) maxFps = f;
   }
 
@@ -323,9 +321,9 @@ export function TelemetryChartsAndStats({ group, legIdx, technical, liveUnavaila
         itemStyle: { color: COLOR_AMBER },
         lineStyle: { width: 1.5, color: COLOR_AMBER },
         data: toSeries(samples, gapThresholdSec, (s) => {
-          if (!usableNative(s)) return null;
-          if (s.src_tsbpd_ms > 0) leftHasPositive = true;
-          return Number(s.src_tsbpd_ms.toFixed(0));
+          if (!observedSRTLink(s, true) || s.ingest_bonding?.enabled || !(s.src_tsbpd_ms > 0)) return null;
+          leftHasPositive = true;
+          return Number(s.src_tsbpd_ms.toFixed(1));
         }),
       });
     }
@@ -337,7 +335,7 @@ export function TelemetryChartsAndStats({ group, legIdx, technical, liveUnavaila
         itemStyle: { color: COLOR_TEAL },
         lineStyle: { width: 1.5, color: COLOR_TEAL },
         data: toSeries(samples, gapThresholdSec, (s) => {
-          if (!usableNative(s)) return null;
+          if (!observedSRTLink(s, true) || s.ingest_bonding?.enabled) return null;
           const v = s.src_buf_ms ?? 0;
           if (v > 0) leftHasPositive = true;
           return Number(v.toFixed(1));
@@ -348,10 +346,10 @@ export function TelemetryChartsAndStats({ group, legIdx, technical, liveUnavaila
       name: "Send Buffer (ms)", type: "line", showSymbol: false,
       itemStyle: { color: COLOR_EGRESS_DROP }, lineStyle: { width: 1.5, color: COLOR_EGRESS_DROP },
       data: toSeries(samples, gapThresholdSec, (s) => {
-        if (!usableNative(s)) return null;
+        if (!observedSRTLink(s, false) || s.egress_bonding?.enabled) return null;
         const v = s.dst_buf_ms ?? 0;
         if (v > 0) leftHasPositive = true;
-        return v;
+        return Number(v.toFixed(1));
       }),
     });
     if (showRtt) {
@@ -362,8 +360,10 @@ export function TelemetryChartsAndStats({ group, legIdx, technical, liveUnavaila
         itemStyle: { color: COLOR_WHITE },
         lineStyle: { width: 1.7, color: COLOR_WHITE },
         data: toSeries(samples, gapThresholdSec, (s) => {
-          if (s.src_rtt_ms > 0) leftHasPositive = true;
-          return Number(s.src_rtt_ms.toFixed(1));
+          const rtt = observedRTT(s, true);
+          if (rtt == null) return null;
+          leftHasPositive = true;
+          return Number(rtt.toFixed(1));
         }),
       });
     }
@@ -375,8 +375,10 @@ export function TelemetryChartsAndStats({ group, legIdx, technical, liveUnavaila
         itemStyle: { color: COLOR_CYAN },
         lineStyle: { width: 1.3, type: "dashed", color: COLOR_CYAN },
         data: toSeries(samples, gapThresholdSec, (s) => {
-          if (s.dst_rtt_ms > 0) leftHasPositive = true;
-          return Number(s.dst_rtt_ms.toFixed(1));
+          const rtt = observedRTT(s, false);
+          if (rtt == null) return null;
+          leftHasPositive = true;
+          return Number(rtt.toFixed(1));
         }),
       });
     }
@@ -407,13 +409,13 @@ export function TelemetryChartsAndStats({ group, legIdx, technical, liveUnavaila
     const rightSeries: echarts.SeriesOption[] = [];
     if (showRate) {
       rightSeries.push({
-        name: "实时码率 (Mb/s)",
+        name: "Input Bitrate (Mb/s)",
         type: "line",
         showSymbol: false,
         itemStyle: { color: COLOR_TEAL },
         lineStyle: { width: 1.8, color: COLOR_TEAL },
         areaStyle: { color: "rgba(45, 212, 191, 0.12)" },
-        data: toSeries(samples, gapThresholdSec, (s) => Number(s.src_mbps.toFixed(2))),
+        data: toSeries(samples, gapThresholdSec, (s) => observedBitrate(s, true)),
       });
     }
     if (showFps) {
@@ -440,7 +442,7 @@ export function TelemetryChartsAndStats({ group, legIdx, technical, liveUnavaila
     if (showRate) rightSeries.push({
       name: "Output Bitrate (Mb/s)", type: "line", showSymbol: false,
       itemStyle: { color: COLOR_CYAN }, lineStyle: { width: 1.5, color: COLOR_CYAN },
-      data: toSeries(samples, gapThresholdSec, (s) => usableNative(s) ? s.dst_mbps : null),
+      data: toSeries(samples, gapThresholdSec, (s) => observedBitrate(s, false)),
     });
     if (showDropped) {
       for (const ingress of [true, false]) {

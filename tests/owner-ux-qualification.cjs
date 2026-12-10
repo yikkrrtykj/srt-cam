@@ -64,8 +64,7 @@ function apply(sample, overrides, signals) {
   ]));
 }
 
-async function scenario(page, overview, template, leg, mode) {
-  const end = Math.floor(Date.now()/1000);
+async function scenario(page, overview, template, leg, mode, end = Math.floor(Date.now()/1000)) {
   const live = flowingSample(leg, end, 149);
   const dual = {src_rtt_ms: 355, dst_rtt_ms: 372, fault_code: "UPSTREAM_DEGRADED", fault_layer: "upstream"};
   if (mode === "both-rtt") apply(live, dual, observations("input_rtt", "output_rtt"));
@@ -192,9 +191,11 @@ async function run() {
       await page.close();
     }
     await writeFile(join(out,"render-proof.json"),JSON.stringify({fonts,positions,fixture:"150 two-second intervals, synthetic"},null,2));
+    const comparisonTime = new Date(Math.floor(Date.now()/1000)*1000);
     for(const [label,origin] of [["v402",before],["v404",candidate]]) {
       const page = await browser.newPage({viewport:{width:1920,height:1080}});
-      await scenario(page,ov,group,leg,"normal");
+      await page.clock.setFixedTime(comparisonTime);
+      await scenario(page,ov,group,leg,"normal",comparisonTime.getTime()/1000);
       await workbench(page,origin);
       await textMatches(page.getByTestId("relay-received"), /260,\d{3}/);
       await page.screenshot({path:join(out,label+"-same-evidence.png"),fullPage:true});
@@ -248,6 +249,14 @@ async function run() {
         assert.equal(await page.getByTestId("full-health").count(),0);
       }
       await page.screenshot({path:join(out,mode+".png"),fullPage:true});
+      if (mode==="history-failure" || mode==="leg-failure") {
+        const retained = await page.getByTestId("selected-bounds").innerText();
+        await page.getByRole("tab",{name:"Diagnostics"}).click();
+        await textMatches(page.getByTestId("history-failed"),"上次成功数据");
+        assert.equal(await page.getByTestId("selected-bounds").innerText(),retained);
+        await textMatches(page.getByTestId("relay-coverage")," – ");
+        await page.screenshot({path:join(out,mode+"-diagnostics.png"),fullPage:true});
+      }
       await page.close();
       console.log("Owner UX qualification passed:",mode);
     }
