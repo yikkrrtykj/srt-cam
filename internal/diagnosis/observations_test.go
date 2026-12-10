@@ -32,6 +32,10 @@ func TestIndependentDiagnosticsPreserveLegacyPriority(t *testing.T) {
 	check(model.FaultAppEgressError, "relay_io", "input_quality", "output_quality")
 	s.EgressStats = &model.LegTelemetry{Status: "unavailable"}
 	check(model.FaultNoNativeStats, "input_rtt", "output_unavailable")
+	DiagnoseSample(&s, model.HostSample{UDPRcvbufErrors: th.UDPBufDropTrigger}, ctx, th)
+	if s.FaultCode != model.FaultNoNativeStats || s.DiagnosticObservations["relay_udp"].FirstTS != 100 {
+		t.Fatalf("valid Input and host evidence lost behind unavailable Output: %+v", s.DiagnosticObservations)
+	}
 	if _, ok := s.DiagnosticObservations["output_rtt"]; ok {
 		t.Fatal("unavailable Output generated an RTT fault")
 	}

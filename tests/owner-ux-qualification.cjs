@@ -83,6 +83,7 @@ async function scenario(page, overview, template, leg, mode) {
   await page.route("**/api/v1/stream", route => route.fulfill({contentType:"text/event-stream",
     body:"retry: 60000\nevent: overview\ndata: " + JSON.stringify(status) + "\n\n"}));
   let requests = 0;
+  const trace = {};
   await page.route("**/api/v1/timeline/**", route => {
     requests++;
     if (mode === "history-failure" && requests > 1) return route.fulfill({status:503, json:{error:"fixture read failure"}});
@@ -98,13 +99,30 @@ async function scenario(page, overview, template, leg, mode) {
     if (mode === "relay-output") apply(points[70], {...dual,fault_code:"APP_EGRESS_ERROR"}, observations("relay_io", "output_rtt"));
     if (mode === "partial") points = points.slice(14).map(p => ({...p, egress_stats:{status:"unavailable"}}));
     if (mode === "history-recovered") {
-      const stamp = Math.min(to - 10, from + 100);
-      const sample = points[49];
-      apply(sample, {fault_code:"UPSTREAM_OFFLINE",src_connected:false,dst_connected:false}, observations("input_interruption","output_interruption","relay_interruption"));
-      if (to - from > 300) {
-        sample.ts = stamp - 12;
-        sample.timeline_bucket = {samples:2, native_samples:1, fault_ts:stamp, latest_ts:stamp+2};
-        sample.diagnostic_observations = Object.fromEntries(Object.keys(sample.diagnostic_observations).map(k => [k,{first_ts:stamp,last_ts:stamp+2}]));
+      const width = Math.floor((to - from) / 900);
+      const i = width > 1 ? points.findIndex((p, j) => j >= 40 && j < 60 &&
+        Math.floor(p.ts / width) === Math.floor(points[j + 1].ts / width)) : 49;
+      assert.ok(i >= 0);
+      const zeroMedia = { src_connected:false, dst_connected:false, src_mbps:0, dst_mbps:0,
+        ingest_logical_mbps:0, egress_logical_mbps:0, src_rtt_ms:0, dst_rtt_ms:0,
+        src_protocol_packets:0, dst_protocol_packets:0, src_packets:0, dst_packets:0,
+        src_bytes:0, dst_bytes:0, src_lost:0, src_retrans:0, ingest_ts:undefined, egress_ts:undefined,
+        app_rx_ok_pkts:0, app_sent_pkts:0, app_rx_ok_bytes:0, app_sent_bytes:0,
+        ingest_stats:{status:"unavailable"}, egress_stats:{status:"unavailable"} };
+      const disconnected = points[i];
+      const stopped = points[i + 1];
+      trace.disconnected = disconnected.ts;
+      trace.stopped = stopped.ts;
+      apply(disconnected, {...zeroMedia, fault_code:"UPSTREAM_OFFLINE"}, observations("input_interruption","output_interruption"));
+      apply(stopped, {...zeroMedia, has_native_stats:false, process_state:"exited", stats_status:"unavailable",
+        relay_interval_bounds:undefined, fault_code:"CLOUD_PROCESS_DOWN"}, observations("relay_interruption"));
+      if (width > 1) {
+        const bucket = Math.floor(stopped.ts / width) * width;
+        // Only combine the two timed, zero-media records in this scenario.
+        // The SQLite regression verifies production rollup and bucket clipping.
+        points.splice(i,2,{...stopped, ts:bucket, timeline_bucket:{samples:2,native_samples:1,fault_ts:stopped.ts,latest_ts:stopped.ts},
+          diagnostic_observations:{...disconnected.diagnostic_observations,...stopped.diagnostic_observations}});
+        points.sort((a,b)=>a.ts-b.ts);
         for (const [id, code] of [[1,"STREAM_STOPPED"],[2,"DOWNSTREAM_OFFLINE"],[3,"STATS_STALE"]]) {
           events.push({id, node_id:leg.node_id, channel_id:leg.channel_id, signal_group_id:active.id,
             start_ts:from+20*id, end_ts:from+20*id+2, fault_code:code, summary:"test fixture"});
@@ -116,6 +134,7 @@ async function scenario(page, overview, template, leg, mode) {
     return route.fulfill({json:{event_name:overview.event_name,from_ts:from,to_ts:to,group:active,live_group:active,
       direction_label:active.direction_label,events,legs:[{leg,node_name:leg.node_id,samples:points,host:[],sample_interval_sec:2}]}});
   });
+  return trace;
 }
 
 async function verifyFont(page) {
@@ -184,7 +203,7 @@ async function run() {
     for(const mode of ["both-rtt","relay-output","history-recovered","partial","one-sided-ts","bonding","diagnostics","history-failure","leg-failure"]) {
       const page = await browser.newPage({viewport:{width:1920,height:1080}});
       if ((mode === "history-failure" || mode === "leg-failure")) await page.clock.install();
-      await scenario(page,ov,group,leg,mode);
+      const trace = await scenario(page,ov,group,leg,mode);
       await workbench(page,candidate);
       const findings=page.getByTestId("fault-diagnostics");
       await textMatches(page.getByTestId("relay-received"), /[\d,]{4,}/);
@@ -194,12 +213,15 @@ async function run() {
         await textMatches(findings,"Input Transport Interruption");
         await textMatches(findings,"Output Transport Interruption");
         await textMatches(findings,"Relay Interruption");
+        const expectedTime = () => page.evaluate(ts => new Date(ts * 1000).toLocaleString("en-GB", {fractionalSecondDigits:3,hour:"2-digit",minute:"2-digit",second:"2-digit",day:"2-digit",month:"short"}), trace.disconnected);
+        await textMatches(findings.locator("p").filter({hasText:"Input Transport Interruption"}), await expectedTime());
         await textMatches(page.getByLabel("Stream Overview"),"Input Streaming");
         for (const label of ["1小时","24小时"]) {
           await page.getByRole("button",{name:label,exact:true}).click();
           await textMatches(findings,"Recorded incident");
           await textMatches(findings,"Planned Stop");
           await textMatches(findings,"Output Transport Interruption");
+          await textMatches(findings.locator("p").filter({hasText:"Output Transport Interruption"}), await expectedTime());
         }
       }
       if(mode==="partial") {

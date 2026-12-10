@@ -91,7 +91,7 @@ func DiagnoseChannel(
 		sample.DstDropped > 0 ||
 		sample.BufCapped ||
 		(sample.IngestTS != nil && sample.IngestTS.CCErrors > 0)
-	if th.UDPBufDropTrigger > 0 && host.UDPRcvbufErrors >= th.UDPBufDropTrigger && channelHasUDPEvidence {
+	if hostUDPBufferExceeded(host, th) && channelHasUDPEvidence {
 		return model.FaultCloudUDPBufDrop, "cloud",
 			fmt.Sprintf("%s宿主机 UDP 缓冲溢出 (+%d) 且本通道出现丢包/限幅 · %s",
 				tag, host.UDPRcvbufErrors, sample.NodeID)
@@ -227,6 +227,10 @@ func DiagnoseChannel(
 	return model.FaultHealthy, "none",
 		fmt.Sprintf("%s正常 · 推流 %.2f / 拉流 %.2f Mb/s · 时延 %.0f/%.0f ms",
 			tag, sample.SrcMbps, sample.DstMbps, sample.SrcRTTMs, sample.DstRTTMs)
+}
+
+func hostUDPBufferExceeded(host model.HostSample, th config.ThresholdConfig) bool {
+	return th.UDPBufDropTrigger > 0 && host.UDPRcvbufErrors >= th.UDPBufDropTrigger
 }
 
 func protocolStatsMissing(stats *model.LegTelemetry) bool {

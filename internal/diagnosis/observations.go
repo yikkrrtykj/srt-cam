@@ -37,7 +37,12 @@ func DiagnoseSample(s *model.ChannelSample, host model.HostSample, cctx ChannelC
 	if cctx.PrevRestarts >= 0 && s.RestartCount > cctx.PrevRestarts {
 		mark("relay_restart")
 	}
-	if s.FaultCode == model.FaultCloudUDPBufDrop {
+	validInput := directionCountersObserved(s.IngestStats, s.IngestBonding, s.SrcConnected)
+	validOutput := directionCountersObserved(s.EgressStats, s.EgressBonding, s.DstConnected)
+	udpEvidence := s.BufCapped ||
+		validInput && (s.SrcLost > 0 || s.SrcDropped > 0 || (s.IngestTS != nil && s.IngestTS.CCErrors > 0)) ||
+		validOutput && s.DstDropped > 0
+	if hostUDPBufferExceeded(host, th) && udpEvidence {
 		mark("relay_udp")
 	}
 	if s.AppSendErrs > 0 || s.AppConnectErrors > 0 || s.AppRxErrors > 0 {
@@ -108,4 +113,9 @@ func observeDirection(mark func(string), direction string, stats *model.LegTelem
 	if latency > 0 && rtt*4 > latency {
 		mark(direction + "_latency_risk")
 	}
+}
+
+func directionCountersObserved(stats *model.LegTelemetry, bonding *model.BondingGroupStatus, connected bool) bool {
+	return connected && (stats == nil || stats.Status == "" || stats.Status == "ok") &&
+		(bonding == nil || !bonding.Enabled || bonding.Valid)
 }
