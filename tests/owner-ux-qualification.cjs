@@ -89,8 +89,11 @@ async function scenario(page, overview, template, leg, mode) {
     const params = new URL(route.request().url()).searchParams;
     const from = Number(params.get("from"));
     const to = Number(params.get("to"));
+    if (mode === "leg-failure" && requests > 1) return route.fulfill({json:{from_ts:from,to_ts:to,group:active,live_group:active,events:[],
+      legs:[{leg,node_name:leg.node_id,samples:[],host:[],error:"fixture leg unavailable"}]}});
     let points = Array.from({length:150}, (_, i) => flowingSample(leg, from + (i + 1) * 2, i));
     const events = [];
+    if (mode === "one-sided-ts") points = points.map(p => ({...p, egress_ts:undefined}));
     if (mode === "both-rtt") apply(points[70], dual, observations("input_rtt", "output_rtt"));
     if (mode === "relay-output") apply(points[70], {...dual,fault_code:"APP_EGRESS_ERROR"}, observations("relay_io", "output_rtt"));
     if (mode === "partial") points = points.slice(14).map(p => ({...p, egress_stats:{status:"unavailable"}}));
@@ -178,9 +181,9 @@ async function run() {
       await page.screenshot({path:join(out,label+"-same-evidence.png"),fullPage:true});
       await page.close();
     }
-    for(const mode of ["both-rtt","relay-output","history-recovered","partial","bonding","diagnostics","history-failure"]) {
+    for(const mode of ["both-rtt","relay-output","history-recovered","partial","one-sided-ts","bonding","diagnostics","history-failure","leg-failure"]) {
       const page = await browser.newPage({viewport:{width:1920,height:1080}});
-      if (mode === "history-failure") await page.clock.install();
+      if ((mode === "history-failure" || mode === "leg-failure")) await page.clock.install();
       await scenario(page,ov,group,leg,mode);
       await workbench(page,candidate);
       const findings=page.getByTestId("fault-diagnostics");
@@ -203,6 +206,10 @@ async function run() {
         await textMatches(page.getByTestId("partial-data"),"Output 观测不足");
         assert.equal(await page.getByTestId("full-health").count(),0);
       }
+      if(mode==="one-sided-ts") {
+        await textMatches(page.getByTestId("partial-data"),"Output MPEG-TS 暂无观测");
+        assert.equal(await page.getByTestId("full-health").count(),0);
+      }
       if(mode==="bonding") {
         await textMatches(findings,"Bonding Path Degradation");
         await textMatches(findings,"Input Group Drops");
@@ -211,7 +218,7 @@ async function run() {
         await page.getByRole("tab",{name:"Diagnostics"}).click();
         await page.getByTestId("technical-diagnostics").waitFor();
       }
-      if(mode==="history-failure") {
+      if(mode==="history-failure" || mode==="leg-failure") {
         const retained = await page.getByTestId("selected-bounds").innerText();
         await page.clock.fastForward(60_500);
         await textMatches(page.getByTestId("history-failed"),"上次成功数据");

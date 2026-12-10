@@ -399,6 +399,7 @@ export interface FaultEvent {
 
 export interface LegTimeline {
   sample_interval_sec?: number;
+  retained_range?: { from: number; to: number };
   leg: LegConfig;
   node_name: string;
   samples: ChannelSample[];

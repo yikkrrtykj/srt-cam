@@ -98,9 +98,10 @@ export function selectedRangeCoverage(selected: Range | undefined, relay: Return
   input: ReturnType<typeof directionalRange>, output: ReturnType<typeof directionalRange>, cadence: number | undefined,
   readFailed: boolean) {
   const hasData = input.totalSamples > 0;
-  const edges = relayCoverage(relay, selected);
-  // Both comparison endpoints are reported in seconds. Treat an edge
-  // shorter than one *configured* local sample step as a capture offset.
+  const edges = Boolean(selected && relay.from != null && relay.to != null &&
+    (relay.from > selected.from * 1000 || relay.to < selected.to * 1000));
+  // Compare the observed milliseconds to the requested second endpoints.
+  // An edge within one configured local sample step is a capture offset.
   // It still does not qualify the entire selected range as covered.
   const offset = Boolean(edges && cadence && selected && relay.from != null && relay.to != null &&
     relay.state === "verified" && Math.max(relay.from - selected.from * 1000, selected.to * 1000 - relay.to) <= cadence * 1000);
@@ -115,6 +116,7 @@ export interface Finding {
   tone: Tone;
   evidence: string;
   scope?: "Current";
+  incidentId?: number;
   first?: number;
   last?: number;
   timeSource?: "sample" | "legacy" | "incident";

@@ -86,7 +86,7 @@ export function historicalFindings(points: ChannelSample[], events: FaultEvent[]
   const append = (finding: Finding, first: number, last?: number, source: Finding["timeSource"] = "sample") => {
     if (!Number.isFinite(first) || first <= 0 || (last != null && (!Number.isFinite(last) || last < first))) return;
     if (range && (first > range.to || (last ?? Number.POSITIVE_INFINITY) < range.from)) return;
-    const key = [source, finding.segment, finding.name].join("/");
+    const key = [source, finding.segment, finding.name, finding.incidentId].join("/");
     const prev = timed.get(key);
     timed.set(key, { ...finding, timeSource: source, first: Math.min(prev?.first ?? first, first),
       last: prev && (prev.last == null || last == null) ? undefined : Math.max(prev?.last ?? first, last ?? first) });
@@ -114,7 +114,7 @@ export function historicalFindings(points: ChannelSample[], events: FaultEvent[]
   for (const ev of events) {
     if (ev.node_id !== leg.node_id || ev.channel_id !== leg.channel_id) continue;
     const finding = legacyFinding(ev.fault_code);
-    if (finding) append(finding, ev.start_ts, ev.end_ts || undefined, "incident");
+    if (finding) append({ ...finding, incidentId: ev.id }, ev.start_ts, ev.end_ts || undefined, "incident");
   }
   return [...timed.values()];
 }

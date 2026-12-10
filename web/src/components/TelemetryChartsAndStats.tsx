@@ -3,7 +3,7 @@ import * as echarts from "echarts";
 import type { ChannelSample, GroupTimelineResponse, SignalGroupLiveView } from "@/types";
 import { api, formatTime, getCachedTimeline, setCachedTimeline } from "@/api";
 import { cn } from "@/lib/utils";
-import { mergeLiveTimeline } from "@/lib/rollingTimeline.ts";
+import { mergeLiveTimeline, retainFailedTimelineLegs } from "@/lib/rollingTimeline.ts";
 import { BroadcastStatistics } from "@/components/BroadcastStatistics";
 import { srtSingleDropCount, srtGroupDropCount, srtLostCount, srtRetransCount, usableNative } from "@/lib/historicalTelemetry";
 
@@ -189,7 +189,10 @@ export function TelemetryChartsAndStats({ group, legIdx, technical, liveUnavaila
           exactRange: customRange !== null,
         });
         if (active && !ctrl.signal.aborted) {
-          setTimeline(prev => customRange ? res : mergeLiveTimeline(res, prev, latestGroup.current, windowSec));
+          setTimeline(prev => {
+            const loaded = retainFailedTimelineLegs(res, prev);
+            return customRange ? loaded : mergeLiveTimeline(loaded, prev, latestGroup.current, windowSec);
+          });
           setHistoryFailed(false);
         }
       } catch {
@@ -285,13 +288,14 @@ export function TelemetryChartsAndStats({ group, legIdx, technical, liveUnavaila
       textStyle: { color: "#F1F3F6", fontSize: 11.5 },
     };
 
-    const spanSec = customRange ? Math.max(1, customRange.to - customRange.from) : Math.max(timeline.to_ts - timeline.from_ts, windowSec);
+    const chartRange = activeLegHistory.retained_range ?? { from: timeline.from_ts, to: timeline.to_ts };
+    const spanSec = customRange ? Math.max(1, chartRange.to - chartRange.from) : Math.max(chartRange.to - chartRange.from, windowSec);
     const gapThresholdSec = Math.max(30, Math.ceil((spanSec / 600) * 3));
 
     const xAxis = {
       type: "time" as const,
-      min: timeline.from_ts * 1000,
-      max: timeline.to_ts * 1000,
+      min: chartRange.from * 1000,
+      max: chartRange.to * 1000,
       axisLine: { lineStyle: { color: axisColor } },
       axisTick: { show: false },
       axisLabel: {
@@ -532,13 +536,15 @@ export function TelemetryChartsAndStats({ group, legIdx, technical, liveUnavaila
 
   if (!activeLeg) return null;
 
-  const loadedRange = loadedScope === scopeKey && timeline?.group.id === group.id
+  const responseRange = loadedScope === scopeKey && timeline?.group.id === group.id
     ? { from: timeline.from_ts, to: timeline.to_ts } : undefined;
-  const selected = customRange ?? loadedRange;
+  const selected = customRange ?? responseRange;
+  const loadedRange = activeLegHistory?.error ? activeLegHistory.retained_range : responseRange;
+  const relayRange = loadedRange ?? selected;
   const points = activeLegHistory?.samples ?? [];
-  const relayPoints = selected ? points.filter((p) => {
+  const relayPoints = relayRange ? points.filter((p) => {
     const bounds = p.relay_interval_bounds;
-    return !bounds || (bounds.from_ms >= selected.from * 1000 && bounds.to_ms < (selected.to + 1) * 1000);
+    return !bounds || (bounds.from_ms >= relayRange.from * 1000 && bounds.to_ms < (relayRange.to + 1) * 1000);
   }) : [];
 
   const legendBtn = (on: boolean, color: string, label: string, onClick: () => void) => (
@@ -638,7 +644,7 @@ export function TelemetryChartsAndStats({ group, legIdx, technical, liveUnavaila
       <BroadcastStatistics group={group} leg={liveUnavailable ? {
         ...activeLeg, sample: { ...activeLeg.sample, stats_status: "stale", stats_stale: true },
       } : activeLeg} points={points} relayPoints={relayPoints}
-        range={selected} loadedRange={loadedRange} events={loadedRange ? timeline?.events ?? [] : []}
+        range={selected} loadedRange={loadedRange} events={responseRange ? timeline?.events ?? [] : []}
         cadence={activeLegHistory?.sample_interval_sec} historical={customRange !== null} technical={technical}
         historyFailed={historyFailed || Boolean(activeLegHistory?.error)} />
     </div>

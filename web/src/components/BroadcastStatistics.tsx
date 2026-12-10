@@ -218,7 +218,6 @@ export function BroadcastStatistics({ group, leg, points, relayPoints, range, lo
   const relayBytes = summarizeRelay(relayPoints, true);
   const fresh = currentAvailable(leg);
   const coverage = selectedRangeCoverage(range, relay, input, output, cadence, historyFailed);
-  const tsPartial = (a.observations > 0 && a.partial) || (b.observations > 0 && b.partial);
   const s = leg.sample;
   if (technical) return <div className="grid min-w-0 gap-2 xl:grid-cols-2" data-testid="technical-diagnostics">
     <TechnicalDetails leg={leg} relay={relay} relayBytes={relayBytes} range={range} />
@@ -227,6 +226,7 @@ export function BroadcastStatistics({ group, leg, points, relayPoints, range, lo
 
   const findings = fieldFindings(group, leg, points, input, output, a, b, relay, relayBytes, historical, events, range);
   const hasObservedMedia = a.observations > 0 || b.observations > 0 || (relay.received ?? 0) > 0 || (input.packets ?? 0) > 0 || (output.packets ?? 0) > 0;
+  const tsPartial = hasObservedMedia && (a.partial || b.partial || a.observations === 0 || b.observations === 0);
   const noErrorsInObservedTS = (a.observations > 0 && a.partial && !a.errors) || (b.observations > 0 && b.partial && !b.errors);
   const healthy = coverage.full && !tsPartial && hasObservedMedia && !findings.length;
   const idle = !historical && fresh && s.src_mbps === 0 && s.dst_mbps === 0;
@@ -247,9 +247,11 @@ export function BroadcastStatistics({ group, leg, points, relayPoints, range, lo
           {coverage.edges && <span data-testid="observed-edges"> · Observed Coverage {time(relay.from)} – {time(relay.to)}</span>}
           {coverage.partial && input.observedSamples < input.totalSamples && " · Input 观测不足"}
           {coverage.partial && output.observedSamples < output.totalSamples && " · Output 观测不足"}
+          {tsPartial && !a.observations && " · Input MPEG-TS 暂无观测"}
+          {tsPartial && !b.observations && " · Output MPEG-TS 暂无观测"}
           {noErrorsInObservedTS && " · MPEG-TS 已观测数据未见异常，部分时段缺少统计"}
         </p>}
-        {findings.map(({ segment, name, tone, evidence, check, scope, first, last, timeSource }) => <p key={[segment, name, scope, timeSource].join("/")} className="text-[#c7d0dd]">
+        {findings.map(({ segment, name, tone, evidence, check, scope, first, last, timeSource, incidentId }) => <p key={[segment, name, scope, timeSource, incidentId].join("/")} className="text-[#c7d0dd]">
           <strong className={colors[tone]}>{segment} · {name}</strong><span> · {severityLabels[tone]} ·{" "}
             {scope === "Current" ? "Current · " + time(s.sampled_at_ms || s.ts * 1000) : first != null ?
               (timeSource === "incident" ? "Recorded incident" : timeSource === "legacy" ? "Legacy observation" : "Observed sample") +

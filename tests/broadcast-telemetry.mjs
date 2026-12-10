@@ -3,7 +3,7 @@ import test from "node:test";
 import { currentBitrate, directionalRange, fieldFindings, relayCoverage, selectedRangeCoverage, streamState, transportRange } from "../web/src/lib/broadcastTelemetry.ts";
 import { historicalFindings } from "../web/src/lib/workbenchHistory.ts";
 import { api, getCachedTimeline, setCachedTimeline } from "../web/src/api.ts";
-import { mergeLiveTimeline } from "../web/src/lib/rollingTimeline.ts";
+import { mergeLiveTimeline, retainFailedTimelineLegs } from "../web/src/lib/rollingTimeline.ts";
 import { summarizeRelay } from "../web/src/lib/relayDisposition.ts";
 
 const sample = (extra = {}) => ({
@@ -126,7 +126,7 @@ test("simultaneous disconnects and a connected but idle receiver do not share a 
 test("explicit recent ranges neither consume nor overwrite the rolling window cache", async () => {
   const id = "exact-recent";
   const now = Math.floor(Date.now() / 1000);
-  const cached = {from_ts: now - 300, to_ts: now};
+  const cached = {from_ts: now - 300, to_ts: now, legs: []};
   const exact = {from_ts: now - 305, to_ts: now - 5};
   setCachedTimeline(id, 300, cached);
   const fetchBefore = globalThis.fetch;
@@ -157,13 +157,15 @@ test("restore independent observations and legacy incidents without using bucket
   const points = [sample({ts: 10, fault_code: "UPSTREAM_OFFLINE", timeline_bucket:{fault_ts: 12}, diagnostic_observations:{
     input_interruption:{first_ts:12,last_ts:13}, output_interruption:{first_ts:13,last_ts:14}, relay_interruption:{first_ts:14,last_ts:14},
   }}), sample({ts: 16, fault_code: "STREAM_STOPPED", timeline_bucket:{fault_ts: 18}})];
-  const event = {node_id:"n",channel_id:"c",start_ts: 15,end_ts:17,fault_code:"DOWNSTREAM_OFFLINE"};
-  const result = historicalFindings(points, [event, {...event,channel_id:"other",fault_code:"STATS_STALE"}], a, {from:10,to:20});
+  const event = {id:1,node_id:"n",channel_id:"c",start_ts: 15,end_ts:17,fault_code:"DOWNSTREAM_OFFLINE"};
+  const result = historicalFindings(points, [event, {...event,id:2,start_ts:19,end_ts:0},
+    {...event,id:3,channel_id:"other",fault_code:"STATS_STALE"}], a, {from:10,to:20});
   assert.ok(result.some(x=>x.name==="Input Transport Interruption"&&x.first===12&&x.last===13));
   assert.ok(result.some(x=>x.name==="Output Transport Interruption"&&x.first===13&&x.last===14));
   assert.ok(result.some(x=>x.name==="Relay Interruption"&&x.first===14));
   assert.ok(result.some(x=>x.name==="Planned Stop"&&x.first===18&&x.tone==="unknown"));
   assert.ok(result.some(x=>x.timeSource==="incident"&&x.first===15&&x.last===17));
+  assert.ok(result.some(x=>x.incidentId===2&&x.first===19&&x.last===undefined));
   assert.ok(result.every(x=>x.first>=12&&x.name!=="Telemetry Unavailable"));
 });
 
@@ -177,6 +179,20 @@ test("edge offset, direction gaps, thin samples and errors cannot qualify select
   assert.equal(selectedRangeCoverage(r,full,complete,complete,2,true).full,false);
   assert.equal(selectedRangeCoverage(r,{...full,to:18000},complete,complete,2,false).offset,true);
   assert.equal(selectedRangeCoverage(r,{...full,to:18000},complete,complete,2,false).full,false);
+  assert.equal(selectedRangeCoverage(r,{...full,from:10830},complete,complete,2,false).offset,true);
+  assert.equal(selectedRangeCoverage(r,{...full,from:10830},complete,complete,2,false).full,false);
   assert.equal(selectedRangeCoverage(r,{...full,to:17000},complete,complete,2,false).partial,true);
   assert.equal(selectedRangeCoverage(r,{state:"unavailable"},complete,complete,2,false).full,false);
+});
+
+test("per-leg history failure retains only the actual last successful snapshot", () => {
+  const identity = {node_id:"n",channel_id:"c"};
+  const good = {group:{id:"g"},from_ts:10,to_ts:20,legs:[{leg:identity,samples:[sample({ts:19})],host:[]}]};
+  const error = {group:{id:"g"},from_ts:20,to_ts:30,legs:[{leg:identity,samples:[],host:[],error:"unavailable"}]};
+  assert.equal(retainFailedTimelineLegs(error,null).legs[0].retained_range,undefined);
+  const retained=retainFailedTimelineLegs(error,good);
+  assert.deepEqual(retained.legs[0].retained_range,{from:10,to:20});
+  const next=mergeLiveTimeline(retained,null,{id:"g",legs:[{...identity,node_online:true,sample:sample({ts:31})}]},10);
+  assert.deepEqual(next.legs[0].samples.map(s=>s.ts),[19]);
+  assert.deepEqual(retainFailedTimelineLegs(error,next).legs[0].retained_range,{from:10,to:20});
 });

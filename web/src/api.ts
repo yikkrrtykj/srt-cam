@@ -52,6 +52,7 @@ export function setCachedTimeline(
   spanSec: number,
   data: GroupTimelineResponse
 ): void {
+  if (data.legs.some(leg => leg.error)) return;
   const key = groupId + ":" + spanSec;
   timelineCache.delete(key);
   timelineCache.set(key, { data, fetchedAt: Date.now() });

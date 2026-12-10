@@ -1,5 +1,17 @@
 import type { GroupTimelineResponse, SignalGroupLiveView } from "../types";
 
+export function retainFailedTimelineLegs(server: GroupTimelineResponse, prior: GroupTimelineResponse | null): GroupTimelineResponse {
+  if (!prior || prior.group.id !== server.group.id) return server;
+  const legs = server.legs.map(entry => {
+    if (!entry.error) return entry;
+    const previous = prior.legs.find(p => p.leg.node_id === entry.leg.node_id && p.leg.channel_id === entry.leg.channel_id);
+    if (!previous || (previous.error && !previous.retained_range)) return entry;
+    return { ...entry, samples: previous.samples, host: previous.host,
+      retained_range: previous.retained_range ?? { from: prior.from_ts, to: prior.to_ts } };
+  });
+  return { ...server, legs };
+}
+
 export function mergeLiveTimeline(
   server: GroupTimelineResponse,
   prior: GroupTimelineResponse | null,
@@ -15,13 +27,14 @@ export function mergeLiveTimeline(
   let changed = from !== server.from_ts || to !== server.to_ts;
 
   const legs = server.legs.map((entry) => {
+    if (entry.error) return entry;
     const matches = (leg: { node_id: string; channel_id: string }) =>
       leg.node_id === entry.leg.node_id && leg.channel_id === entry.leg.channel_id;
     const current = live.legs.find(matches);
     const previous = matchingPrior?.legs.find(({ leg }) => matches(leg));
     const last = entry.samples.at(-1);
     const after = last?.timeline_bucket?.latest_ts ?? last?.ts ?? from - 1;
-    const replay = previous?.samples.filter(p => !p.timeline_bucket && p.ts > after && p.ts >= from && p.ts <= to) ?? [];
+    const replay = previous?.error ? [] : previous?.samples.filter(p => !p.timeline_bucket && p.ts > after && p.ts >= from && p.ts <= to) ?? [];
     const newer = replay.at(-1)?.ts ?? after;
     if (current?.node_online && current.sample.ts > newer && current.sample.ts >= from && current.sample.ts <= to) {
       replay.push(current.sample);
