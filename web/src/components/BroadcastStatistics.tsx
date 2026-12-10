@@ -215,7 +215,8 @@ export function BroadcastStatistics({ group, leg, points, relayPoints, range, lo
   const relay = summarizeRelay(relayPoints);
   const relayBytes = summarizeRelay(relayPoints, true);
   const fresh = currentAvailable(leg);
-  const coverage = selectedRangeCoverage(range, relay, input, output, cadence, historyFailed);
+  const evidenceRange = loadedRange ?? range;
+  const coverage = selectedRangeCoverage(evidenceRange, relay, input, output, cadence, historyFailed);
   const s = leg.sample;
   const bounds = loadedRange ? time(loadedRange.from * 1000) + " – " + time(loadedRange.to * 1000) : "";
   const historyStatus = <>
@@ -229,7 +230,7 @@ export function BroadcastStatistics({ group, leg, points, relayPoints, range, lo
     <TransportStats leg={leg} input={a} output={b} technical />
   </div>;
 
-  const findings = fieldFindings(group, leg, points, input, output, a, b, relay, relayBytes, historical, events, range);
+  const findings = fieldFindings(group, leg, points, input, output, a, b, relay, relayBytes, historical, events, evidenceRange);
   const hasObservedMedia = a.observations > 0 || b.observations > 0 || (relay.received ?? 0) > 0 || (input.packets ?? 0) > 0 || (output.packets ?? 0) > 0;
   const tsPartial = hasObservedMedia && (a.partial || b.partial || a.observations === 0 || b.observations === 0);
   const noErrorsInObservedTS = (a.observations > 0 && a.partial && !a.errors) || (b.observations > 0 && b.partial && !b.errors);

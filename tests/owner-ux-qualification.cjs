@@ -93,6 +93,12 @@ async function scenario(page, overview, template, leg, mode, end = Math.floor(Da
       legs:[{leg,node_name:leg.node_id,samples:[],host:[],error:"fixture leg unavailable"}]}});
     let points = Array.from({length:150}, (_, i) => flowingSample(leg, from + (i + 1) * 2, i));
     const events = [];
+    if (mode === "history-failure" || mode === "leg-failure") {
+      apply(points[4], {src_rtt_ms:355,fault_code:"UPSTREAM_DEGRADED"}, observations("input_rtt"));
+      points[6].dst_rtt_ms = 372;
+      events.push({id:1,node_id:leg.node_id,channel_id:leg.channel_id,signal_group_id:active.id,
+        start_ts:points[6].ts,end_ts:points[7].ts,fault_code:"DOWNSTREAM_DEGRADED",summary:"test fixture"});
+    }
     if (mode === "one-sided-ts") points = points.map(p => ({...p, egress_ts:undefined}));
     if (mode === "both-rtt") apply(points[70], dual, observations("input_rtt", "output_rtt"));
     if (mode === "relay-output") apply(points[70], {...dual,fault_code:"APP_EGRESS_ERROR"}, observations("relay_io", "output_rtt"));
@@ -243,9 +249,13 @@ async function run() {
       }
       if(mode==="history-failure" || mode==="leg-failure") {
         const retained = await page.getByTestId("selected-bounds").innerText();
+        await textMatches(findings,"Input RTT Elevated");
+        await textMatches(findings,"Output Network Degradation");
         await page.clock.fastForward(60_500);
         await textMatches(page.getByTestId("history-failed"),"上次成功数据");
         assert.equal(await page.getByTestId("selected-bounds").innerText(),retained);
+        await textMatches(findings,"Input RTT Elevated");
+        await textMatches(findings,"Output Network Degradation");
         assert.equal(await page.getByTestId("full-health").count(),0);
       }
       await page.screenshot({path:join(out,mode+".png"),fullPage:true});

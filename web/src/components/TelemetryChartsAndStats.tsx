@@ -542,6 +542,7 @@ export function TelemetryChartsAndStats({ group, legIdx, technical, liveUnavaila
     ? { from: timeline.from_ts, to: timeline.to_ts } : undefined;
   const selected = customRange ?? responseRange;
   const loadedRange = activeLegHistory?.error ? activeLegHistory.retained_range : responseRange;
+  const events = activeLegHistory?.retained_events ?? (responseRange ? timeline?.events ?? [] : []);
   const relayRange = loadedRange ?? selected;
   const points = activeLegHistory?.samples ?? [];
   const relayPoints = relayRange ? points.filter((p) => {
@@ -646,7 +647,7 @@ export function TelemetryChartsAndStats({ group, legIdx, technical, liveUnavaila
       <BroadcastStatistics group={group} leg={liveUnavailable ? {
         ...activeLeg, sample: { ...activeLeg.sample, stats_status: "stale", stats_stale: true },
       } : activeLeg} points={points} relayPoints={relayPoints}
-        range={selected} loadedRange={loadedRange} events={responseRange ? timeline?.events ?? [] : []}
+        range={selected} loadedRange={loadedRange} events={events}
         cadence={activeLegHistory?.sample_interval_sec} historical={customRange !== null} technical={technical}
         historyFailed={historyFailed || Boolean(activeLegHistory?.error)} />
     </div>

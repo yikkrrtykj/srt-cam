@@ -200,12 +200,22 @@ test("edge offset, direction gaps, thin samples and errors cannot qualify select
 
 test("per-leg history failure retains only the actual last successful snapshot", () => {
   const identity = {node_id:"n",channel_id:"c"};
-  const good = {group:{id:"g"},from_ts:10,to_ts:20,legs:[{leg:identity,samples:[sample({ts:19})],host:[]}]};
-  const error = {group:{id:"g"},from_ts:20,to_ts:30,legs:[{leg:identity,samples:[],host:[],error:"unavailable"}]};
+  const priorIncident = {...identity,id:1,start_ts:11,end_ts:13,fault_code:"DOWNSTREAM_OFFLINE"};
+  const good = {group:{id:"g"},from_ts:10,to_ts:20,events:[priorIncident,{...priorIncident,channel_id:"other"}],
+    legs:[{leg:identity,sample_interval_sec:2,host:[],samples:[sample({ts:19, diagnostic_observations:{
+      input_interruption:{first_ts:19,last_ts:19},
+    }})]}]};
+  const error = {group:{id:"g"},from_ts:20,to_ts:30,events:[],legs:[{leg:identity,samples:[],host:[],error:"unavailable"}]};
   assert.equal(retainFailedTimelineLegs(error,null).legs[0].retained_range,undefined);
   const retained=retainFailedTimelineLegs(error,good);
-  assert.deepEqual(retained.legs[0].retained_range,{from:10,to:20});
+  const retainedLeg=retained.legs[0];
+  assert.deepEqual(retainedLeg.retained_range,{from:10,to:20});
+  assert.deepEqual(retainedLeg.retained_events,[priorIncident]);
+  assert.equal(retainedLeg.sample_interval_sec,2);
+  const observed=historicalFindings(retainedLeg.samples,retainedLeg.retained_events,identity,retainedLeg.retained_range);
+  assert.deepEqual(observed.map(f=>[f.first,f.timeSource]),[[19,"sample"],[11,"incident"]]);
   const next=mergeLiveTimeline(retained,null,{id:"g",legs:[{...identity,node_online:true,sample:sample({ts:31})}]},10);
   assert.deepEqual(next.legs[0].samples.map(s=>s.ts),[19]);
   assert.deepEqual(retainFailedTimelineLegs(error,next).legs[0].retained_range,{from:10,to:20});
+  assert.deepEqual(retainFailedTimelineLegs(error,next).legs[0].retained_events,[priorIncident]);
 });

@@ -6,8 +6,10 @@ export function retainFailedTimelineLegs(server: GroupTimelineResponse, prior: G
     if (!entry.error) return entry;
     const previous = prior.legs.find(p => p.leg.node_id === entry.leg.node_id && p.leg.channel_id === entry.leg.channel_id);
     if (!previous || (previous.error && !previous.retained_range)) return entry;
-    return { ...entry, samples: previous.samples, host: previous.host,
-      retained_range: previous.retained_range ?? { from: prior.from_ts, to: prior.to_ts } };
+    const retainedEvents = previous.retained_events ?? prior.events?.filter(event =>
+      event.node_id === entry.leg.node_id && event.channel_id === entry.leg.channel_id) ?? [];
+    return { ...entry, samples: previous.samples, host: previous.host, sample_interval_sec: previous.sample_interval_sec,
+      retained_range: previous.retained_range ?? { from: prior.from_ts, to: prior.to_ts }, retained_events: retainedEvents };
   });
   return { ...server, legs };
 }
