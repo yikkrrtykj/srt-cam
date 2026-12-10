@@ -156,7 +156,9 @@ WITH bucket_samples AS (
 		SUM(json_extract(ext, '$.app_interval_accounting.byte_imbalance')) AS interval_byte_imbalance,
 		MAX(queue_peak) AS queue_peak, SUM(CASE WHEN native_valid THEN ingest_ts_cc_errors ELSE 0 END) AS ingest_cc,
 		SUM(CASE WHEN native_valid THEN egress_ts_cc_errors ELSE 0 END) AS egress_cc,
-		MAX(CASE WHEN native_valid THEN ingest_ts_cc_errors + egress_ts_cc_errors ELSE 0 END) AS peak_cc
+		MAX(CASE WHEN native_valid THEN ingest_ts_cc_errors + egress_ts_cc_errors ELSE 0 END) AS peak_cc,
+		json_group_array(json_extract(ext, '$.diagnostic_observations')) FILTER (
+			WHERE json_type(ext, '$.diagnostic_observations') = 'object') AS diagnostic_observations
 	FROM observed_samples GROUP BY bucket_ts
 )
 SELECT a.bucket_ts, l.node_id, l.channel_id, l.mode, l.process_state, l.restart_count, l.uptime_sec,
@@ -217,7 +219,8 @@ SELECT a.bucket_ts, l.node_id, l.channel_id, l.mode, l.process_state, l.restart_
 		'adaptation_only_pkts', a.egress_adaptation_only_pkts,
 		'null_packets', a.egress_null_packets,
 		'non_ts_payloads', a.egress_non_ts_payloads,
-		'partial_ts_bytes', a.egress_partial_ts_bytes) END
+		'partial_ts_bytes', a.egress_partial_ts_bytes) END,
+	NULLIF(a.diagnostic_observations, '[]')
 FROM aggregate AS a
 JOIN channel_samples AS l ON l.rowid = (
 	SELECT rowid FROM channel_samples WHERE node_id = ?3 AND channel_id = ?4 AND ts = a.latest_ts

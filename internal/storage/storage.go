@@ -21,6 +21,7 @@ import (
 // v4ExtBlob persists structured V4.0.1 telemetry payloads cleanly alongside numeric SQLite columns
 // without schema bloat, preserving bidirectional Bonding, MPEG-TS CC details, and latency percentiles.
 type v4ExtBlob struct {
+	DiagnosticObservations  model.DiagnosticObservations `json:"diagnostic_observations,omitempty"`
 	AppIntervalAccounting   *model.AppIntervalAccounting `json:"app_interval_accounting,omitempty"`
 	AppConservationKnown    bool                         `json:"app_conservation_known,omitempty"`
 	QueueDropClasses        *model.QueueDropClasses      `json:"queue_drop_classes,omitempty"`
@@ -56,6 +57,7 @@ type v4ExtBlob struct {
 
 func encodeV4Ext(c model.ChannelSample) string {
 	b := v4ExtBlob{
+		DiagnosticObservations:  c.DiagnosticObservations,
 		AppIntervalAccounting:   c.AppIntervalAccounting,
 		AppConservationKnown:    c.AppConservationKnown,
 		QueueDropClasses:        c.QueueDropClasses,
@@ -103,6 +105,7 @@ func decodeV4Ext(raw string, c *model.ChannelSample) {
 	if err := json.Unmarshal([]byte(raw), &b); err != nil {
 		return
 	}
+	c.DiagnosticObservations = b.DiagnosticObservations
 	c.QueueDropClasses = b.QueueDropClasses
 	c.RelayIntervalBounds = b.RelayIntervalBounds
 	c.ConnectionChanges = b.ConnectionChanges
@@ -141,6 +144,27 @@ func decodeV4Ext(raw string, c *model.ChannelSample) {
 	c.IngestTS = b.IngestTS
 	c.EgressTS = b.EgressTS
 	c.EngineLatency = b.EngineLatency
+}
+
+func mergeDiagnosticHistory(raw string) (model.DiagnosticObservations, error) {
+	var observations []model.DiagnosticObservations
+	if err := json.Unmarshal([]byte(raw), &observations); err != nil {
+		return nil, err
+	}
+	var out model.DiagnosticObservations
+	for _, observed := range observations {
+		for code, span := range observed {
+			if out == nil {
+				out = make(model.DiagnosticObservations)
+			}
+			if prev, ok := out[code]; ok {
+				span.FirstTS = min(prev.FirstTS, span.FirstTS)
+				span.LastTS = max(prev.LastTS, span.LastTS)
+			}
+			out[code] = span
+		}
+	}
+	return out, nil
 }
 
 // Store wraps a pure-Go SQLite database in WAL mode for 7-day telemetry and evidence retention.
@@ -535,7 +559,7 @@ func queryChannelInterval(ctx context.Context, reader timelineReader, nodeID, ch
 		var modeStr, fcStr, extJSON string
 		var srcConn, dstConn, hasStats, enc, bufCap, consOK int
 		var inCC, outCC int64
-		var inHistoryTS, outHistoryTS sql.NullString
+		var inHistoryTS, outHistoryTS, diagnosticHistory sql.NullString
 		var ingestEvidence, egressEvidence string
 		columns := []any{
 			&c.Timestamp, &c.NodeID, &c.ChannelID, &modeStr, &c.ProcessState, &c.RestartCount, &c.UptimeSec,
@@ -551,6 +575,9 @@ func queryChannelInterval(ctx context.Context, reader timelineReader, nodeID, ch
 		if bucket > 1 {
 			h := &model.TimelineBucket{}
 			columns = append(columns, &h.Samples, &h.NativeSamples, &h.AppConservationSamples, &h.LatestTS, &h.FaultTS, &h.InstanceChanged, &ingestEvidence, &egressEvidence, &inHistoryTS, &outHistoryTS)
+			if bucketSQL == historyBucketsSQL {
+				columns = append(columns, &diagnosticHistory)
+			}
 			c.TimelineBucket = h
 		}
 		err := rows.Scan(columns...)
@@ -567,6 +594,12 @@ func queryChannelInterval(ctx context.Context, reader timelineReader, nodeID, ch
 		c.BufCapped = bufCap != 0
 		c.AppConservationOK = consOK != 0
 		decodeV4Ext(extJSON, &c)
+		if diagnosticHistory.Valid {
+			c.DiagnosticObservations, err = mergeDiagnosticHistory(diagnosticHistory.String)
+			if err != nil {
+				return nil, fmt.Errorf("decode diagnostic history: %w", err)
+			}
+		}
 		if c.TimelineBucket != nil {
 			if err := json.Unmarshal([]byte(ingestEvidence), &c.TimelineBucket.IngestEvidence); err != nil {
 				return nil, fmt.Errorf("decode ingest history evidence: %w", err)

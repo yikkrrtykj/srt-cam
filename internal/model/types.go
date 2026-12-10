@@ -244,9 +244,18 @@ type TimelineBucket struct {
 	InstanceChanged        bool                `json:"instance_changed,omitempty"`
 }
 
+// ObservationSpan bounds actual samples carrying the same diagnosis. It does not imply continuous failure between samples.
+type ObservationSpan struct {
+	FirstTS int64 `json:"first_ts"`
+	LastTS  int64 `json:"last_ts"`
+}
+
+type DiagnosticObservations map[string]ObservationSpan
+
 // ChannelSample is a single point-in-time telemetry snapshot for one physical channel leg.
 // It powers Layer 1 (upstream), Layer 2 (process/host), Layer 3 (downstream), and Layer 4 (diagnosis).
 type ChannelSample struct {
+	DiagnosticObservations  DiagnosticObservations `json:"diagnostic_observations,omitempty"`
 	AppIntervalAccounting   *AppIntervalAccounting `json:"app_interval_accounting,omitempty"`
 	QueueDropClasses        *QueueDropClasses      `json:"queue_drop_classes,omitempty"`
 	RelayIntervalBounds     *RelayIntervalBounds   `json:"relay_interval_bounds,omitempty"`
@@ -309,6 +318,7 @@ type ChannelSample struct {
 	DstNAKCount           int64   `json:"dst_nak_count"`
 	DstBytes              int64   `json:"dst_bytes,omitempty"`
 	DstBufMs              float64 `json:"dst_buf_ms,omitempty"`
+	DstTSBPDMs            float64 `json:"dst_tsbpd_ms,omitempty"`
 	DstLinkBWMbps         float64 `json:"dst_link_bw_mbps,omitempty"`
 	DstMaxBWMbps          float64 `json:"dst_max_bw_mbps,omitempty"`
 	DstReconnects         int64   `json:"dst_reconnects,omitempty"`

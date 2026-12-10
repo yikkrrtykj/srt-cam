@@ -25,6 +25,7 @@ cleanup() {
   fi
   git -C "$root" worktree remove --force "$scratch/base" >/dev/null 2>&1 || true
   git -C "$root" worktree remove --force "$scratch/compat" >/dev/null 2>&1 || true
+  git -C "$root" worktree remove --force "$scratch/compare" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
 
@@ -211,7 +212,23 @@ SRT_CAM_ENGINE_IMAGE="$new_engine" docker compose -p "$project" -f "$compose" up
 check_engines "$new_engine_id" srt-engine/4.0.2
 send_media upgraded-again
 check_telemetry_isolation
-if [[ -n "${SRT_HISTORY_RESOURCE_DIR:-}" ]]; then
+if [[ -n "${SRT_COMPARE_CONTROL_PLANE:-}" ]]; then
+  comparison="srt-camd:qualification-v4.0.3"
+  git -C "$root" worktree add --detach "$scratch/compare" "$SRT_COMPARE_CONTROL_PLANE"
+  docker build -f "$scratch/compare/deploy/Dockerfile.camd" -t "$comparison" "$scratch/compare"
+  export SRT_HISTORY_FIXTURE_END=$(($(date +%s) - 180))
+  export SRT_HISTORY_BROWSER=1
+  current_state=$state
+  docker rm -f srt-camd
+  mkdir "$scratch/v403-state"
+  sqlite3 "$state/telemetry.db" ".backup '$scratch/v403-state/telemetry.db'"
+  state="$scratch/v403-state"
+  start_camd "$comparison"
+  bash "$root/tests/history-resource.sh" "$state" "$config" "$SRT_HISTORY_RESOURCE_DIR/v403"
+  state=$current_state
+  start_camd "$new_camd"
+  bash "$root/tests/history-resource.sh" "$state" "$config" "$SRT_HISTORY_RESOURCE_DIR/v404"
+elif [[ -n "${SRT_HISTORY_RESOURCE_DIR:-}" ]]; then
   bash "$root/tests/history-resource.sh" "$state" "$config" "$SRT_HISTORY_RESOURCE_DIR"
 fi
 docker rm -f srt-camd

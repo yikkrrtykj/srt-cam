@@ -405,6 +405,7 @@ func (t *EngineDeltaTracker) Apply(channelID string, cur EngineStats, sample *mo
 	}
 	sample.DstRTTMs = cur.Egress.RTTMs
 	sample.DstBufMs = cur.Egress.BufMs
+	sample.DstTSBPDMs = cur.Egress.TSBPDMs
 	sample.DstLinkBWMbps = cur.Egress.LinkBWMbps
 	sample.DstMaxBWMbps = cur.Egress.MaxBWMbps
 	sample.DstPackets = delta(cur.Egress.PktTotal, prev.Egress.PktTotal)

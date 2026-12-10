@@ -55,7 +55,8 @@ export function DiagnosisPanel({ group, highRttMs, cleanView, onToggleCleanView,
     try {
       const res = await api.timeline(group.id, fromTS, toTS, {
         signal: ctrl.signal,
-        bypassCache: bypassCache || fromOverride !== undefined || toOverride !== undefined,
+        bypassCache,
+        exactRange: fromOverride !== undefined || toOverride !== undefined,
       });
       if (!ctrl.signal.aborted) {
         setData(res);

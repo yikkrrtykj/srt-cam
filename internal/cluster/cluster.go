@@ -19,9 +19,9 @@ import (
 
 // PeerTimelinePayload is the response returned by a peer node's GET /api/peer/timeline endpoint.
 type PeerTimelinePayload struct {
-	NodeID   string                `json:"node_id"`
-	Channel  []model.ChannelSample `json:"channel"`
-	Host     []model.HostSample    `json:"host"`
+	NodeID  string                `json:"node_id"`
+	Channel []model.ChannelSample `json:"channel"`
+	Host    []model.HostSample    `json:"host"`
 }
 
 // Manager polls arbitrary N peer VPS nodes and proxies timeline/restart calls cleanly.
@@ -552,7 +552,7 @@ func (m *Manager) simulateDemoPeers(sheet config.EventSheet) {
 						s.SrcRetrans = 1
 					}
 				}
-				code, layer, summary := diagnosis.DiagnoseChannel(s, host, diagnosis.ChannelContext{
+				diagnosis.DiagnoseSample(&s, host, diagnosis.ChannelContext{
 					SignalName:     grp.Name,
 					DirectionLabel: sheet.DirectionLabel(grp.Direction),
 					Carrier:        leg.Carrier,
@@ -562,9 +562,6 @@ func (m *Manager) simulateDemoPeers(sheet config.EventSheet) {
 					ExpectedActive: grp.ExpectedActive,
 					PrevRestarts:   0,
 				}, m.cfg.Thresholds)
-				s.FaultCode = code
-				s.FaultLayer = layer
-				s.FaultSummary = summary
 				chans[leg.ChannelID] = s
 			}
 		}

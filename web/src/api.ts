@@ -1,3 +1,5 @@
+import { summarizeProtocol, usableNative } from "./lib/historicalTelemetry.ts";
+import { relayPercent } from "./lib/relayDisposition.ts";
 import type {
   AlertConfigUpdate,
   AlertConfigView,
@@ -50,7 +52,14 @@ export function setCachedTimeline(
   spanSec: number,
   data: GroupTimelineResponse
 ): void {
-  timelineCache.set(`${groupId}:${spanSec}`, { data, fetchedAt: Date.now() });
+  if (data.legs.some(leg => leg.error)) return;
+  const key = groupId + ":" + spanSec;
+  timelineCache.delete(key);
+  timelineCache.set(key, { data, fetchedAt: Date.now() });
+  if (timelineCache.size > 16) {
+    const oldest = timelineCache.keys().next().value;
+    if (oldest !== undefined) timelineCache.delete(oldest);
+  }
 }
 
 export const api = {
@@ -66,11 +75,11 @@ export const api = {
     groupId: string,
     fromTS: number,
     toTS: number,
-    opts?: { signal?: AbortSignal; bypassCache?: boolean }
+    opts?: { signal?: AbortSignal; bypassCache?: boolean; exactRange?: boolean }
   ) => {
     const spanSec = Math.max(0, toTS - fromTS);
     const nowSec = Math.floor(Date.now() / 1000);
-    const isRelativeRecent = Math.abs(nowSec - toTS) <= 15;
+    const isRelativeRecent = !opts?.exactRange && Math.abs(nowSec - toTS) <= 15;
     if (!opts?.bypassCache && isRelativeRecent) {
       const cached = getCachedTimeline(groupId, spanSec, 4000);
       if (cached) return cached;
@@ -80,7 +89,7 @@ export const api = {
       opts?.signal ? { signal: opts.signal } : undefined
     );
     if (isRelativeRecent) {
-      timelineCache.set(`${groupId}:${spanSec}`, { data: res, fetchedAt: Date.now() });
+      setCachedTimeline(groupId, spanSec, res);
     }
     return res;
   },
@@ -384,46 +393,26 @@ export interface ChannelLossSummary {
 }
 
 export function channelLossSummary(leg?: LegLiveView): ChannelLossSummary {
-  if (!leg || !leg.node_online) {
-    return { text: "-", tone: "idle", lost: 0, drops: 0, detail: "管理遥测不可达" };
+  if (!leg?.node_online || !usableNative(leg.sample)) {
+    return { text: "N/A", tone: "idle", lost: 0, drops: 0, detail: "管理遥测不可达或媒体统计未经验证" };
   }
-  const s = leg.sample;
-  if (s.fault_code === "STREAM_STOPPED" || (!s.src_connected && s.src_mbps < 0.1)) {
-    return { text: "0.0%", tone: "idle", lost: 0, drops: 0, detail: "当前无流传输" };
-  }
-
-  const upTotal = (s.src_packets ?? 0) + s.src_lost;
-  const downTotal = (s.dst_packets ?? 0) + s.dst_lost;
-  const upPct = upTotal > 0 ? (s.src_lost / upTotal) * 100 : 0;
-  const downPct = downTotal > 0 ? (s.dst_lost / downTotal) * 100 : 0;
-  const drops = s.src_dropped + s.dst_dropped;
-  const worstIsDown = downPct > upPct;
-  const worstLost = worstIsDown ? s.dst_lost : s.src_lost;
-  const worstPct = worstIsDown ? downPct : upPct;
-  const dropBase = Math.max(upTotal, downTotal, 1);
-  const dropPct = (drops / dropBase) * 100;
-
-  const detail = `入站丢包 ${s.src_lost}/${upTotal} (${upPct.toFixed(2)}%) 弃包 ${s.src_dropped} · 出站丢包 ${s.dst_lost}/${downTotal} (${downPct.toFixed(2)}%) 弃包 ${s.dst_dropped}`;
-
-  if (drops > 0) {
-    return {
-      text: `弃${drops} (${dropPct.toFixed(1)}%)`,
-      tone: "crit",
-      lost: s.src_lost + s.dst_lost,
-      drops,
-      detail,
-    };
-  }
-  if (worstLost > 0) {
-    return {
-      text: `${worstLost} (${worstPct.toFixed(1)}%)`,
-      tone: "warn",
-      lost: s.src_lost + s.dst_lost,
-      drops: 0,
-      detail,
-    };
-  }
-  return { text: "0 (0.0%)", tone: "ok", lost: 0, drops: 0, detail };
+  const pair = [summarizeProtocol([leg.sample], true), summarizeProtocol([leg.sample], false)];
+  const pct = (n: number | null, denominator: number | null) =>
+    n != null && denominator != null ? relayPercent(n, denominator) : "N/A";
+  const directions = pair.map((m, i) => ({ ...m, direction: i === 0 ? "Input" : "Output" }));
+  const detail = directions.map(m => [m.direction, "Lost " + (m.lost ?? "N/A"), pct(m.lost, m.denominator),
+    "Dropped " + (m.singleDropped ?? "N/A"), pct(m.singleDropped, m.denominator),
+    ...(m.groupDropped != null ? ["Group Drops " + m.groupDropped] : [])].join(" ")).join(" · ");
+  const lost = pair.reduce((n, m) => n + (m.lost ?? 0), 0);
+  const drops = pair.reduce((n, m) => n + (m.singleDropped ?? 0) + (m.groupDropped ?? 0), 0);
+  const groupDrop = directions.find(m => (m.groupDropped ?? 0) > 0);
+  if (groupDrop) return { text: groupDrop.direction + " Group " + groupDrop.groupDropped, tone: "crit", lost, drops, detail };
+  const oneDrop = directions.find(m => (m.singleDropped ?? 0) > 0);
+  if (oneDrop) return { text: oneDrop.direction + " " + oneDrop.singleDropped + " (" + pct(oneDrop.singleDropped, oneDrop.denominator) + ")", tone: "crit", lost, drops, detail };
+  const worst = directions.reduce((a, b) => (b.lost ?? 0) / (b.denominator ?? 1) > (a.lost ?? 0) / (a.denominator ?? 1) ? b : a);
+  if (lost > 0) return { text: worst.direction + " " + worst.lost + " (" + pct(worst.lost, worst.denominator) + ")", tone: "warn", lost, drops, detail };
+  const known = pair.every(m => m.denominator != null && m.lost === 0);
+  return { text: known ? "0 (0.00%)" : "N/A", tone: known ? "ok" : "idle", lost, drops, detail };
 }
 
 export function resolveNodeHost(nodes: { node_id: string; public_ip: string }[], nodeId: string): string {

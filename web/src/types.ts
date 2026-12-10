@@ -136,7 +136,10 @@ export interface TimelineLegEvidence {
   ts_observed_samples: number;
 }
 
+export interface ObservationSpan { first_ts: number; last_ts: number; }
+
 export interface ChannelSample {
+  diagnostic_observations?: Record<string, ObservationSpan>;
   queue_drop_classes?: QueueDropClasses;
   relay_interval_bounds?: RelayIntervalBounds;
   connection_changes?: ConnectionCounts;
@@ -209,6 +212,7 @@ export interface ChannelSample {
   dst_nak_count: number;
   dst_bytes?: number;
   dst_buf_ms?: number;
+  dst_tsbpd_ms?: number;
   dst_link_bw_mbps?: number;
   dst_max_bw_mbps?: number;
   dst_reconnects?: number;
@@ -394,6 +398,9 @@ export interface FaultEvent {
 }
 
 export interface LegTimeline {
+  sample_interval_sec?: number;
+  retained_range?: { from: number; to: number };
+  retained_events?: FaultEvent[];
   leg: LegConfig;
   node_name: string;
   samples: ChannelSample[];
