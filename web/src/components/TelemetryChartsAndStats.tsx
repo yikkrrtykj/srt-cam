@@ -213,14 +213,14 @@ export function TelemetryChartsAndStats({ group, legIdx, technical, liveUnavaila
 
   // Reconcile SQLite and live samples without restarting the SSE stream.
   useEffect(() => {
-    if (customRange || loadedScope !== scopeKey || liveUnavailable) return;
+    if (customRange || loadedScope !== scopeKey || liveUnavailable || historyFailed) return;
     setTimeline(prev => {
       if (!prev || prev.group.id !== group.id) return prev;
       const next = mergeLiveTimeline(prev, null, group, windowSec);
       if (next !== prev) setCachedTimeline(group.id, windowSec, next);
       return next;
     });
-  }, [group, windowSec, customRange, loadedScope, scopeKey, liveUnavailable]);
+  }, [group, windowSec, customRange, loadedScope, scopeKey, liveUnavailable, historyFailed]);
 
   useEffect(() => {
     return () => {
@@ -532,8 +532,9 @@ export function TelemetryChartsAndStats({ group, legIdx, technical, liveUnavaila
 
   if (!activeLeg) return null;
 
-  const selected = customRange ?? (loadedScope === scopeKey && timeline
-    ? { from: timeline.from_ts, to: timeline.to_ts } : undefined);
+  const loadedRange = loadedScope === scopeKey && timeline?.group.id === group.id
+    ? { from: timeline.from_ts, to: timeline.to_ts } : undefined;
+  const selected = customRange ?? loadedRange;
   const points = activeLegHistory?.samples ?? [];
   const relayPoints = selected ? points.filter((p) => {
     const bounds = p.relay_interval_bounds;
@@ -637,7 +638,9 @@ export function TelemetryChartsAndStats({ group, legIdx, technical, liveUnavaila
       <BroadcastStatistics group={group} leg={liveUnavailable ? {
         ...activeLeg, sample: { ...activeLeg.sample, stats_status: "stale", stats_stale: true },
       } : activeLeg} points={points} relayPoints={relayPoints}
-        range={selected} historical={customRange !== null} technical={technical} historyFailed={historyFailed} />
+        range={selected} loadedRange={loadedRange} events={loadedRange ? timeline?.events ?? [] : []}
+        cadence={activeLegHistory?.sample_interval_sec} historical={customRange !== null} technical={technical}
+        historyFailed={historyFailed || Boolean(activeLegHistory?.error)} />
     </div>
   );
 }

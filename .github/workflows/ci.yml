@@ -39,6 +39,11 @@ jobs:
           go vet ./...
           go test -race -count=1 ./...
           CGO_ENABLED=0 go build -o /tmp/srt-camd ./cmd/srt-camd
+      - name: Install Chromium evidence fonts on the runner
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq fonts-noto-cjk
+          fc-match :lang=zh-cn
       - name: Browser smoke for wall and history workbench
         run: |
           npm install --prefix "$RUNNER_TEMP/srt-browser" --no-audit --no-fund playwright@1.56.1
@@ -79,6 +84,9 @@ jobs:
           PLAYWRIGHT_PACKAGE="$RUNNER_TEMP/srt-browser/node_modules/playwright" SRT_V404_FIXTURES=1 \
             SRT_CAMD=/tmp/srt-camd SRT_V402_CAMD=/tmp/srt-camd-v402 SRT_V403_CAMD=/tmp/srt-camd-v403 \
             WORKBENCH_EVIDENCE="$RUNNER_TEMP/workbench-evidence/v404" node tests/broadcast-workbench.cjs
+          PLAYWRIGHT_PACKAGE="$RUNNER_TEMP/srt-browser/node_modules/playwright" \
+            SRT_CAMD=/tmp/srt-camd SRT_V402_CAMD=/tmp/srt-camd-v402 \
+            WORKBENCH_EVIDENCE="$RUNNER_TEMP/workbench-evidence/owner-ux" node tests/owner-ux-qualification.cjs
       - name: Compare one-hour and 24-hour SQLite queries on this runner
         if: github.event_name == 'push'
         shell: bash

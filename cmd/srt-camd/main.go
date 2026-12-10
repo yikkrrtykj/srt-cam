@@ -452,7 +452,7 @@ func seedDemoHistory(ctx context.Context, store *storage.Store, cfg config.NodeC
 						s.PathMedium = "LO"
 					}
 				}
-				code, layer, summary := diagnosis.DiagnoseChannel(s, host, diagnosis.ChannelContext{
+				diagnosis.DiagnoseSample(&s, host, diagnosis.ChannelContext{
 					SignalName:     grp.Name,
 					DirectionLabel: sheet.DirectionLabel(grp.Direction),
 					Carrier:        leg.Carrier,
@@ -461,9 +461,6 @@ func seedDemoHistory(ctx context.Context, store *storage.Store, cfg config.NodeC
 					ExpectedActive: grp.ExpectedActive,
 					PrevRestarts:   0,
 				}, cfg.Thresholds)
-				s.FaultCode = code
-				s.FaultLayer = layer
-				s.FaultSummary = summary
 				batch = append(batch, s)
 			}
 		}

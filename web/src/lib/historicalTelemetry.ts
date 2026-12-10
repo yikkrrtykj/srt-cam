@@ -63,6 +63,7 @@ export function summarizeProtocol(points: ChannelSample[], ingress: boolean) {
   const denominator = comparable && attempts > 0 ? attempts : null;
   return {
     lost, retrans, singleDropped, groupDropped, groupSamples, belated, denominator,
+    observedSamples: singleSamples + groupDropSamples, totalSamples: total,
     partial: [lost, retrans, singleDropped, groupDropped, belated].some(n => n != null) &&
       singleSamples + groupDropSamples < total,
   };

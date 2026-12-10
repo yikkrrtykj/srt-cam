@@ -43,24 +43,25 @@ type OverviewResponse struct {
 
 // LegTimeline bundles synchronized Layer 1/2/3/4 history for one physical leg in a signal group.
 type LegTimeline struct {
-	Leg     config.LegConfig      `json:"leg"`
-	Node    string                `json:"node_name"`
-	Samples []model.ChannelSample `json:"samples"`
-	Host    []model.HostSample    `json:"host"`
-	Error   string                `json:"error,omitempty"`
+	SampleIntervalSec int                   `json:"sample_interval_sec,omitempty"`
+	Leg               config.LegConfig      `json:"leg"`
+	Node              string                `json:"node_name"`
+	Samples           []model.ChannelSample `json:"samples"`
+	Host              []model.HostSample    `json:"host"`
+	Error             string                `json:"error,omitempty"`
 }
 
 // GroupTimelineResponse powers the 4-layer synchronized timeline and primary/backup overlay view.
 type GroupTimelineResponse struct {
-	EventName      string                   `json:"event_name"`
-	FromTS         int64                    `json:"from_ts"`
-	ToTS           int64                    `json:"to_ts"`
-	HighRTTMs      float64                  `json:"high_rtt_ms"`
-	Group          config.SignalGroupConfig `json:"group"`
-	DirectionLabel string                   `json:"direction_label"`
+	EventName      string                    `json:"event_name"`
+	FromTS         int64                     `json:"from_ts"`
+	ToTS           int64                     `json:"to_ts"`
+	HighRTTMs      float64                   `json:"high_rtt_ms"`
+	Group          config.SignalGroupConfig  `json:"group"`
+	DirectionLabel string                    `json:"direction_label"`
 	LiveGroup      model.SignalGroupLiveView `json:"live_group"`
-	Legs           []LegTimeline            `json:"legs"`
-	Events         []model.FaultEvent       `json:"events"`
+	Legs           []LegTimeline             `json:"legs"`
+	Events         []model.FaultEvent        `json:"events"`
 }
 
 // LogsFunc fetches recent raw logs for a single local channel container.
@@ -380,20 +381,20 @@ func BuildSignalGroupViews(sheet config.EventSheet, allNodes map[string]model.No
 
 		sev, summary, protector := diagnosis.EvaluateSignalGroup(grp, legs)
 		out = append(out, model.SignalGroupLiveView{
-			ID:                grp.ID,
-			Name:              grp.Name,
-			Direction:         grp.Direction,
-			DirectionLabel:    sheet.DirectionLabel(grp.Direction),
-			RedundancyType:    grp.RedundancyType,
-			Enabled:           enabled,
-			ExpectedActive:    grp.ExpectedActive,
-			Notes:             grp.Notes,
-			Severity:          sev,
-			Summary:           summary,
-			ProtectedBy:       protector,
-			ProductionSwitch:  "unknown",
-			MediaContinuity:   "unknown",
-			Legs:              legs,
+			ID:               grp.ID,
+			Name:             grp.Name,
+			Direction:        grp.Direction,
+			DirectionLabel:   sheet.DirectionLabel(grp.Direction),
+			RedundancyType:   grp.RedundancyType,
+			Enabled:          enabled,
+			ExpectedActive:   grp.ExpectedActive,
+			Notes:            grp.Notes,
+			Severity:         sev,
+			Summary:          summary,
+			ProtectedBy:      protector,
+			ProductionSwitch: "unknown",
+			MediaContinuity:  "unknown",
+			Legs:             legs,
 		})
 	}
 	return out
@@ -636,6 +637,7 @@ func (s *Server) handleTimeline(w http.ResponseWriter, r *http.Request, _ string
 			lt := LegTimeline{Leg: l, Node: l.NodeID}
 			if l.NodeID == s.cfg.NodeID {
 				lt.Node = localDisplayName
+				lt.SampleIntervalSec = s.cfg.SampleIntervalSec
 				chs, err := s.store.QueryChannelTimeline(r.Context(), l.NodeID, l.ChannelID, fromTS, toTS, 900)
 				if err != nil {
 					lt.Error = err.Error()

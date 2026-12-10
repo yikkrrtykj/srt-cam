@@ -42,3 +42,9 @@ SRT 百分比仅用于同一引擎实例、同一普通 SRT 契约且全部样�
 | Socket Buffer Requested / Effective | `src_buf_req_bytes` / `src_buf_eff_bytes`、`dst_buf_req_bytes` / `dst_buf_eff_bytes`；`buf_capped` | 无同义项 | 字节 · Current | 操作系统套接字容量，与 SRT 缓冲时间不同。 |
 
 SRT-CAM 仅观测本机接收、内部转发和发送。远端接收、解码、Corrupted Frames、SDI 输出以及制作端实际切换需要现场确认。
+
+## 故障观测字段与覆盖
+
+`diagnostic_observations` 是 srt-camd 生成的可选字段。每个键表示独立的本机观测，例如 `input_rtt`、`output_rtt`、`relay_io`、`input_path`、`input_group_drop`，或某一方向的会话中断。它沿用已有关注阈值，与旧版 `fault_code` 并存。成员路径和组级媒体采用不同计数口径。
+
+原始采样的 `first_ts` 和 `last_ts` 相同。历史聚合保留实际首末观测时刻，区间含义为“曾观察到”，不度量持续时长。旧记录的 `timeline_bucket.fault_ts` 只属于其所选故障，事件表的 `start_ts` / `end_ts` 只属于该已记录事件。页面不把聚合桶起点视为故障开始。

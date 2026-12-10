@@ -213,10 +213,7 @@ func (c *Collector) CollectOnce(ctx context.Context, sheet config.EventSheet) (m
 			ExpectedActive: entry.grp.ExpectedActive,
 			PrevRestarts:   prevR,
 		}
-		code, layer, summary := diagnosis.DiagnoseChannel(sample, hostSample, cctx, c.currentThresholds())
-		sample.FaultCode = code
-		sample.FaultLayer = layer
-		sample.FaultSummary = summary
+		diagnosis.DiagnoseSample(&sample, hostSample, cctx, c.currentThresholds())
 
 		channelsMap[cid] = sample
 		samples = append(samples, sample)
@@ -685,10 +682,7 @@ func (c *Collector) collectDemo(sheet config.EventSheet) (model.NodeLiveStatus, 
 				ExpectedActive: grp.ExpectedActive,
 				PrevRestarts:   0,
 			}
-			code, layer, summary := diagnosis.DiagnoseChannel(s, hostSample, cctx, c.currentThresholds())
-			s.FaultCode = code
-			s.FaultLayer = layer
-			s.FaultSummary = summary
+			diagnosis.DiagnoseSample(&s, hostSample, cctx, c.currentThresholds())
 
 			channelsMap[leg.ChannelID] = s
 			samples = append(samples, s)

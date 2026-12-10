@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { currentBitrate, directionalRange, fieldFindings, relayCoverage, streamState, transportRange } from "../web/src/lib/broadcastTelemetry.ts";
+import { currentBitrate, directionalRange, fieldFindings, relayCoverage, selectedRangeCoverage, streamState, transportRange } from "../web/src/lib/broadcastTelemetry.ts";
+import { historicalFindings } from "../web/src/lib/workbenchHistory.ts";
 import { api, getCachedTimeline, setCachedTimeline } from "../web/src/api.ts";
 import { mergeLiveTimeline } from "../web/src/lib/rollingTimeline.ts";
 import { summarizeRelay } from "../web/src/lib/relayDisposition.ts";
@@ -148,4 +149,34 @@ test("Bonding member fallback bitrate does not prove a logical stream", () => {
   const observed = leg(sample({src_mbps: 10, ingest_bonding: {enabled: true, valid: false}}));
   assert.equal(currentBitrate(observed, true), null);
   assert.equal(streamState(group, observed, true).label, "Connected");
+});
+
+test("restore independent observations and legacy incidents without using bucket or current state as event time", () => {
+  const a = leg(sample({ts: 50, src_connected: true, dst_connected: true}));
+  a.node_id = "n"; a.channel_id = "c";
+  const points = [sample({ts: 10, fault_code: "UPSTREAM_OFFLINE", timeline_bucket:{fault_ts: 12}, diagnostic_observations:{
+    input_interruption:{first_ts:12,last_ts:13}, output_interruption:{first_ts:13,last_ts:14}, relay_interruption:{first_ts:14,last_ts:14},
+  }}), sample({ts: 16, fault_code: "STREAM_STOPPED", timeline_bucket:{fault_ts: 18}})];
+  const event = {node_id:"n",channel_id:"c",start_ts: 15,end_ts:17,fault_code:"DOWNSTREAM_OFFLINE"};
+  const result = historicalFindings(points, [event, {...event,channel_id:"other",fault_code:"STATS_STALE"}], a, {from:10,to:20});
+  assert.ok(result.some(x=>x.name==="Input Transport Interruption"&&x.first===12&&x.last===13));
+  assert.ok(result.some(x=>x.name==="Output Transport Interruption"&&x.first===13&&x.last===14));
+  assert.ok(result.some(x=>x.name==="Relay Interruption"&&x.first===14));
+  assert.ok(result.some(x=>x.name==="Planned Stop"&&x.first===18&&x.tone==="unknown"));
+  assert.ok(result.some(x=>x.timeSource==="incident"&&x.first===15&&x.last===17));
+  assert.ok(result.every(x=>x.first>=12&&x.name!=="Telemetry Unavailable"));
+});
+
+test("edge offset, direction gaps, thin samples and errors cannot qualify selected range health", () => {
+  const r={from:10,to:20};
+  const full={from:10000,to:20000,state:"verified"};
+  const complete={observedSamples:5,totalSamples:5};
+  const noOut={observedSamples:0,totalSamples:5};
+  assert.equal(selectedRangeCoverage(r,full,complete,complete,2,false).full,true);
+  assert.equal(selectedRangeCoverage(r,full,complete,noOut,2,false).partial,true);
+  assert.equal(selectedRangeCoverage(r,full,complete,complete,2,true).full,false);
+  assert.equal(selectedRangeCoverage(r,{...full,to:18000},complete,complete,2,false).offset,true);
+  assert.equal(selectedRangeCoverage(r,{...full,to:18000},complete,complete,2,false).full,false);
+  assert.equal(selectedRangeCoverage(r,{...full,to:17000},complete,complete,2,false).partial,true);
+  assert.equal(selectedRangeCoverage(r,{state:"unavailable"},complete,complete,2,false).full,false);
 });

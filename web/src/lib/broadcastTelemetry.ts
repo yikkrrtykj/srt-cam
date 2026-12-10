@@ -1,5 +1,6 @@
-import type { ChannelSample, LegLiveView, SignalGroupLiveView, TSContinuitySample } from "../types";
+import type { FaultEvent, ChannelSample, LegLiveView, SignalGroupLiveView, TSContinuitySample } from "../types";
 import { summarizeProtocol, tsHistory, usableNative } from "./historicalTelemetry.ts";
+import { historicalFindings, observationFinding } from "./workbenchHistory.ts";
 import { summarizeRelay } from "./relayDisposition.ts";
 
 export type Tone = "ok" | "warn" | "bad" | "unknown";
@@ -93,12 +94,30 @@ export function relayCoverage(accounting: ReturnType<typeof summarizeRelay>, sel
     Math.floor(accounting.to / 1000) < selected.to;
 }
 
+export function selectedRangeCoverage(selected: Range | undefined, relay: ReturnType<typeof summarizeRelay>,
+  input: ReturnType<typeof directionalRange>, output: ReturnType<typeof directionalRange>, cadence: number | undefined,
+  readFailed: boolean) {
+  const hasData = input.totalSamples > 0;
+  const edges = relayCoverage(relay, selected);
+  // Both comparison endpoints are reported in seconds. Treat an edge
+  // shorter than one *configured* local sample step as a capture offset.
+  // It still does not qualify the entire selected range as covered.
+  const offset = Boolean(edges && cadence && selected && relay.from != null && relay.to != null &&
+    relay.state === "verified" && Math.max(relay.from - selected.from * 1000, selected.to * 1000 - relay.to) <= cadence * 1000);
+  const directionalGap = input.observedSamples < input.totalSamples || output.observedSamples < output.totalSamples;
+  const partial = hasData && (directionalGap || relay.state !== "verified" || (edges && !offset));
+  return { hasData, edges, offset, partial, full: Boolean(selected && hasData && !edges && !partial && !readFailed) };
+}
+
 export interface Finding {
   segment: "SRT Input" | "Relay" | "SRT Output" | "Telemetry";
   name: string;
   tone: Tone;
   evidence: string;
   scope?: "Current";
+  first?: number;
+  last?: number;
+  timeSource?: "sample" | "legacy" | "incident";
   check: string;
 }
 
@@ -122,11 +141,19 @@ function historyFinding(results: Finding[], input: boolean, d: ReturnType<typeof
 export function fieldFindings(group: SignalGroupLiveView, leg: LegLiveView, points: ChannelSample[],
   input: ReturnType<typeof directionalRange>, output: ReturnType<typeof directionalRange>,
   inputTS: ReturnType<typeof transportRange>, outputTS: ReturnType<typeof transportRange>,
-  relay: ReturnType<typeof summarizeRelay>, relayBytes: ReturnType<typeof summarizeRelay>, historical: boolean) {
+  relay: ReturnType<typeof summarizeRelay>, relayBytes: ReturnType<typeof summarizeRelay>, historical: boolean,
+  events: FaultEvent[] = [], range?: Range) {
   const results: Finding[] = [];
   const current = (finding: Finding) => results.push({ ...finding, scope: "Current" });
   const s = leg.sample;
-  if (!historical) {
+  const observations = s.diagnostic_observations;
+  if (!historical && leg.node_online && observations && !s.stats_stale && s.stats_status !== "stale") {
+    for (const code of Object.keys(observations)) {
+      const finding = observationFinding(code, s);
+      if (finding) current(finding);
+    }
+  }
+  if (!historical && (!observations || s.stats_stale || s.stats_status === "stale" || !leg.node_online)) {
     if (!leg.node_online || (!currentAvailable(leg) && !["IDLE_EXPECTED_OFF", "CLOUD_PROCESS_DOWN", "STREAM_STOPPED"].includes(s.fault_code))) {
       if (group.enabled) current({ segment: "Telemetry", name: "Insufficient Telemetry", tone: "unknown",
         evidence: leg.node_online ? "本机媒体统计不可用或已过期。" : "VPS 管理遥测不可达。", check: "先确认管理链路和采集时刻，再以解码器画面确认媒体。" });
@@ -169,7 +196,7 @@ export function fieldFindings(group: SignalGroupLiveView, leg: LegLiveView, poin
     evidence: "应用媒体消息或字节守恒校验存在差异。", check: "打开 Diagnostics，比较期初、期末、在途和实例记录。" });
 
   if (!historical && currentAvailable(leg)) {
-    for (const g of [s.ingest_bonding, s.egress_bonding]) {
+    for (const g of observations ? [] : [s.ingest_bonding, s.egress_bonding]) {
       if (!g?.enabled || !g.valid || g.group_state !== "degraded") continue;
       current({ segment: g.direction === "ingest" ? "SRT Input" : "SRT Output", name: "Bonding Path Degradation", tone: "warn",
         evidence: "成员路径状态异常，组级媒体以独立观测为准。", check: "核对成员 RTT、丢包和组级唯一媒体、组弃包。" });
@@ -183,31 +210,6 @@ export function fieldFindings(group: SignalGroupLiveView, leg: LegLiveView, poin
         check: "检查发送 socket 与解码器会话。" });
     }
   }
-  const recorded = new Map<string, { point: ChannelSample; finding: Finding }>();
-  for (const point of points) {
-    if (point.stats_stale && !point.timeline_bucket?.native_samples) continue;
-    const fault = point.fault_summary;
-    if (!fault) continue;
-    const code = point.fault_code;
-    let finding: Finding | undefined;
-    if (code === "UPSTREAM_DEGRADED" || code === "DOWNSTREAM_DEGRADED") {
-      const ingress = code === "UPSTREAM_DEGRADED";
-      finding = { segment: ingress ? "SRT Input" : "SRT Output", name: ingress ? "Input Network Degradation" : "Output Network Degradation",
-        tone: "warn", evidence: fault, check: "对照同段码率、RTT、缓冲和实际弃包，并检查另一端设备。" };
-    } else if (code === "CLOUD_PROCESS_RESTARTED" || code === "APP_EGRESS_ERROR") {
-      finding = { segment: "Relay", name: code === "CLOUD_PROCESS_RESTARTED" ? "Engine Restart Observed" : "Application I/O Error",
-        tone: "warn", evidence: fault, check: "核对实例 ID、服务日志、套接字与接收端画面。" };
-    } else if (code === "CLOUD_UDP_BUF_DROP") {
-      finding = { segment: "Relay", name: "VPS UDP Errors", tone: "warn", evidence: fault,
-        check: "核对主机 UDP 计数、CPU、队列和其他通道的同一时段。" };
-    }
-    if (finding) recorded.set(finding.name, { point, finding });
-  }
-  for (const { point, finding } of recorded.values()) {
-    if (!results.some(r => r.name === finding.name)) {
-      const observed = point.timeline_bucket?.fault_ts ?? point.ts;
-      results.push({ ...finding, evidence: `${new Date(observed * 1000).toLocaleTimeString("en-GB")} · ${finding.evidence}` });
-    }
-  }
+  results.push(...historicalFindings(points, events, leg, range));
   return results;
 }
