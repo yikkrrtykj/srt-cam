@@ -349,6 +349,7 @@ export interface LegLiveView {
   out_port: number;
   target_addr?: string;
   node_online: boolean;
+  clock_skew_ms?: number;
   sample: ChannelSample;
   host: HostSample;
 }
@@ -500,7 +501,6 @@ export interface LocalNodeView {
   display_name: string;
   region: string;
   public_ip: string;
-  cluster_token: string;
 }
 
 export interface PeerNodeView {

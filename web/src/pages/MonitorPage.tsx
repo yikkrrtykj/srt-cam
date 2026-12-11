@@ -26,6 +26,7 @@ import {
   resolveNodeHost,
 } from "@/api";
 import { RouteThumbnail } from "@/components/RouteThumbnail";
+import { WallDualTelemetry, wallGroupStatus, wallPreviewLeg, wallRouteTelemetry, wallRoutes, type WallPreview } from "@/components/WallDualTelemetry";
 import { StreamOverview } from "@/components/BroadcastStatistics";
 import { TelemetryChartsAndStats } from "@/components/TelemetryChartsAndStats";
 import { DiagnosisPanel } from "@/components/DiagnosisPanel";
@@ -39,9 +40,10 @@ import { TallyDot } from "@/components/ui/badge";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
 import { copyToClipboard } from "@/lib/clipboard";
+import { currentBitrate, directionAvailable, observedRTT } from "@/lib/broadcastTelemetry";
 
 type ViewMode = "workbench" | "multiviewer";
-type SubTab = "realtime" | "diagnosis" | "technical" | "logs";
+type SubTab = "realtime" | "diagnosis" | "technical" | "compare" | "logs";
 type FilterMode = "all" | "alerts" | "venue_to_hub" | "hub_to_venue";
 
 interface Props {
@@ -114,6 +116,7 @@ export function MonitorPage({
   const [busyToggleId, setBusyToggleId] = useState<string | null>(null);
   const [powerBusyId, setPowerBusyId] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState("");
+  const [wallPreviews, setWallPreviews] = useState<Record<string, WallPreview>>({});
   const [stopConfirm, setStopConfirm] = useState<{
     groupId: string;
     signalName: string;
@@ -141,6 +144,21 @@ export function MonitorPage({
   const hasVenueToHub = overview.groups.some((g) => g.direction === "venue_to_hub");
   const hasHubToVenue = overview.groups.some((g) => g.direction === "hub_to_venue");
   const hasMultipleDirections = hasVenueToHub && hasHubToVenue;
+  const highRttMs = overview.high_rtt_ms && overview.high_rtt_ms > 0 ? overview.high_rtt_ms : 250;
+
+  const wallStatus = useMemo(() => new Map(overview.groups.map(group => {
+    const routes = wallRoutes(group);
+    const primary = routes && wallRouteTelemetry(routes.primary, group.enabled, liveUnavailable, highRttMs);
+    const backup = routes && wallRouteTelemetry(routes.backup, group.enabled, liveUnavailable, highRttMs);
+    const status = primary && backup ? wallGroupStatus(group, primary, backup) : groupStatusMeta(group);
+    return [group.id, { primary, backup, status }] as const;
+  })), [overview.groups, liveUnavailable, highRttMs]);
+
+  const alertGroups = useMemo(() => new Set(overview.groups.filter(g => {
+    if (!g.enabled || g.severity === "IDLE" || g.severity === "STOPPED") return false;
+    const tone = wallStatus.get(g.id)?.status.tone;
+    return g.severity !== "HEALTHY" || (viewMode === "multiviewer" && (tone === "warn" || tone === "crit"));
+  }).map(g => g.id)), [overview.groups, viewMode, wallStatus]);
 
   useEffect(() => {
     if (!hasMultipleDirections && (filter === "venue_to_hub" || filter === "hub_to_venue")) {
@@ -148,17 +166,7 @@ export function MonitorPage({
     }
   }, [hasMultipleDirections, filter]);
 
-  const alertGroupsCount = useMemo(
-    () =>
-      overview.groups.filter(
-        (g) =>
-          g.enabled &&
-          g.severity !== "HEALTHY" &&
-          g.severity !== "IDLE" &&
-          g.severity !== "STOPPED"
-      ).length,
-    [overview.groups]
-  );
+  const alertGroupsCount = alertGroups.size;
 
   const onlineGroupsCount = useMemo(
     () =>
@@ -172,16 +180,7 @@ export function MonitorPage({
     const kw = search.trim().toLowerCase();
     return overview.groups.filter((g) => {
       if (filter === "alerts") {
-        if (
-          !(
-            g.enabled &&
-            g.severity !== "HEALTHY" &&
-            g.severity !== "IDLE" &&
-            g.severity !== "STOPPED"
-          )
-        ) {
-          return false;
-        }
+        if (!alertGroups.has(g.id)) return false;
       } else if (filter === "venue_to_hub" || filter === "hub_to_venue") {
         if (g.direction !== filter) return false;
       }
@@ -199,7 +198,7 @@ export function MonitorPage({
         )
       );
     });
-  }, [overview.groups, filter, search]);
+  }, [overview.groups, filter, search, alertGroups]);
 
   const activeGroup = useMemo(() => {
     if (filtered.length === 0) return overview.groups[0] ?? null;
@@ -209,6 +208,10 @@ export function MonitorPage({
   useEffect(() => {
     setLegIdx(0);
   }, [activeGroup?.id]);
+
+  useEffect(() => {
+    if (subTab === "compare" && (!activeGroup || !wallRoutes(activeGroup))) setSubTab("realtime");
+  }, [subTab, activeGroup]);
 
   // Keyboard ↑ / ↓ quick signal switching in Workbench mode
   useEffect(() => {
@@ -306,7 +309,6 @@ export function MonitorPage({
     setViewMode("workbench");
   }
 
-  const highRttMs = overview.high_rtt_ms && overview.high_rtt_ms > 0 ? overview.high_rtt_ms : 250;
 
   // Fullscreen evidence snapshot mode
   if (cleanView && activeGroup) {
@@ -350,7 +352,7 @@ export function MonitorPage({
     "--wall-cols": String(wallGrid.cols),
     "--wall-rows": String(wallGrid.rows),
     "--wall-gap": isTvWall ? "8px" : "10px",
-    "--wall-umd": compactWallTile ? "64px" : "76px",
+    "--wall-umd": `${(compactWallTile ? 64 : 76) + (filtered.some(wallRoutes) ? 27 : 0)}px`,
   } as CSSProperties;
 
   return (
@@ -702,6 +704,7 @@ export function MonitorPage({
                           { id: "realtime", label: "实时监看" },
                           { id: "diagnosis", label: "历史趋势" },
                           { id: "technical", label: "Diagnostics" },
+                          ...(wallRoutes(activeGroup) ? [{ id: "compare", label: "主备 Compare" } as const] : []),
                           { id: "logs", label: "通信记录" },
                         ] as const
                       ).map((t) => (
@@ -724,7 +727,7 @@ export function MonitorPage({
                     </div>
 
                     <div className="flex items-center gap-2 py-1.5">
-                      {activeGroup.legs.length >= 2 && (
+                      {activeGroup.legs.length >= 2 && subTab !== "compare" && (
                         <div className="inline-flex items-center rounded-md border border-[#232730] bg-[#0B0D10] p-0.5">
                           {activeGroup.legs.map((leg, i) => (
                             <button
@@ -749,7 +752,7 @@ export function MonitorPage({
                       <Button
                         variant="outline"
                         size="xs"
-                        disabled={!activeGroup.enabled}
+                        disabled={!activeGroup.enabled || subTab === "compare"}
                         onClick={() =>
                           setRestartTarget({
                             nodeId: activeLeg.node_id,
@@ -767,11 +770,12 @@ export function MonitorPage({
                 </div>
 
                 {/* Inline Workspace Body — ZERO Page Jumps */}
-                {(subTab === "realtime" || subTab === "technical") && (
+                {(subTab === "realtime" || subTab === "technical" || subTab === "compare") && (
                   <TelemetryChartsAndStats
                     group={activeGroup}
                     legIdx={legIdx}
                     technical={subTab === "technical"}
+                    compare={subTab === "compare"}
                     liveUnavailable={liveUnavailable}
                   />
                 )}
@@ -832,18 +836,21 @@ export function MonitorPage({
                 style={wallFitToViewport ? wallGridStyle : undefined}
               >
                 {filtered.map((g) => {
-                  const leg = displayLegOf(g);
-                  const st = groupStatusMeta(g);
+                  const routes = wallRoutes(g);
+                  const previewChoice = wallPreviews[g.id] ?? "auto";
+                  const leg = routes ? wallPreviewLeg(routes, previewChoice) : displayLegOf(g);
+                  const reading = wallStatus.get(g.id);
+                  const { primary, backup } = reading ?? {};
+                  const st = reading?.status ?? groupStatusMeta(g);
                   const selected = activeGroup?.id === g.id;
-                  const s = leg?.sample;
-                  const flowing = g.enabled && !!leg?.node_online && (s?.src_mbps ?? 0) >= 0.1;
-                  const fps = formatVideoFps(leg);
-                  const audio = formatAudioSummary(leg);
-                  const loss = channelLossSummary(leg);
-                  const rttText =
-                    flowing && s && s.src_rtt_ms > 0
-                      ? `${s.src_rtt_ms.toFixed(0)} ms`
-                      : "-";
+                  const observedLeg = !routes && g.enabled && !liveUnavailable && leg &&
+                    directionAvailable(leg, true) ? leg : undefined;
+                  const mbps = observedLeg ? currentBitrate(observedLeg, true) : null;
+                  const rtt = observedLeg ? observedRTT(observedLeg.sample, true) : null;
+                  const flowing = mbps != null && mbps >= 0.1;
+                  const fps = formatVideoFps(observedLeg);
+                  const audio = formatAudioSummary(observedLeg);
+                  const loss = channelLossSummary(observedLeg);
                   const borderTone =
                     st.tone === "crit"
                       ? "border-[#5E2326]"
@@ -862,7 +869,7 @@ export function MonitorPage({
                       onClick={() => onSelectGroupId(g.id)}
                       onDoubleClick={() => openInWorkbench(g.id)}
                       onKeyDown={(e) => {
-                        if (e.key === "Enter") openInWorkbench(g.id);
+                        if (e.target === e.currentTarget && e.key === "Enter") openInWorkbench(g.id);
                       }}
                       className={cn(
                         "group flex flex-col min-h-0 overflow-hidden rounded-md bg-[#111316] text-left transition-all cursor-pointer border select-none",
@@ -872,6 +879,9 @@ export function MonitorPage({
                     >
                       {/* Live 16:9 Preview Monitor (fills remaining tile height without clipping UMD) */}
                       <div
+                        data-testid="wall-preview"
+                        data-node={leg?.node_id}
+                        data-channel={leg?.channel_id}
                         className={cn(
                           "relative w-full bg-[#0B0D11] overflow-hidden",
                           wallFitToViewport && "md:flex-1 md:min-h-0"
@@ -879,13 +889,30 @@ export function MonitorPage({
                       >
                         {leg && (
                           <RouteThumbnail
+                            key={JSON.stringify([leg.node_id, leg.channel_id])}
                             leg={leg}
                             label={g.name}
                             variant="wall"
                             className={wallFitToViewport ? undefined : "md:aspect-video md:h-auto"}
                           />
                         )}
-                        {g.legs.length >= 2 && leg && leg !== g.legs[0] && (
+                        {routes && (
+                          <select aria-label={`${g.name} 预览线路`}
+                            title={`仅切换预览 · 当前画面 ${leg?.role === "backup" ? "Backup" : "Primary"}`}
+                            className="absolute left-2 top-2 max-w-[90px] rounded border border-[#3A4150] bg-[#0A0B0D]/90 px-1 py-0.5 text-[10px] text-[#E6E9EF]"
+                            value={previewChoice}
+                            onClick={e => e.stopPropagation()}
+                            onDoubleClick={e => e.stopPropagation()}
+                            onChange={e => {
+                              const choice = e.target.value as WallPreview;
+                              setWallPreviews(choices => ({ ...choices, [g.id]: choice }));
+                            }}>
+                            <option value="auto">Auto{leg?.role === "backup" ? " · B" : ""}</option>
+                            <option value="primary">Primary</option>
+                            <option value="backup">Backup</option>
+                          </select>
+                        )}
+                        {!routes && g.legs.length >= 2 && leg && leg !== g.legs[0] && (
                           <span className="absolute left-2 top-2 rounded bg-[#0A0B0D]/80 border border-[#3A4150] px-1.5 py-0.5 text-[10px] font-medium text-[#FBBF24]">
                             备路画面
                           </span>
@@ -910,6 +937,10 @@ export function MonitorPage({
                             {g.name}
                           </span>
                           <span
+                            data-testid="wall-group-status"
+                            title={primary && backup ? [groupStatusMeta(g).label,
+                              primary.state.issue && `Primary · ${primary.state.issue}`,
+                              backup.state.issue && `Backup · ${backup.state.issue}`].filter(Boolean).join(" · ") : undefined}
                             className={cn(
                               "shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium leading-none",
                               st.tone === "ok"
@@ -926,7 +957,7 @@ export function MonitorPage({
                         </div>
 
                         <div className="flex items-center gap-1.5 shrink-0">
-                          {g.legs.length >= 2 && (
+                          {!routes && g.legs.length >= 2 && (
                             <div className="inline-flex items-center gap-1 text-[10px] text-[#8B94A5]">
                               {g.legs.map((l, idx) => (
                                 <span
@@ -955,19 +986,21 @@ export function MonitorPage({
                       </div>
 
                       {/* Row 2: OBS-Style Crisp 5-Column Direct Telemetry Strip (码率 / 视频 / 音频 / 丢包率 / 时延) */}
-                      <div
+                      {primary && backup ? <WallDualTelemetry primary={primary} backup={backup} compact={compactWallTile} /> : <div
                         data-testid="wall-telemetry-strip"
                         className="shrink-0 grid grid-cols-[minmax(0,0.8fr)_minmax(0,1.75fr)_minmax(0,1.5fr)_minmax(0,0.8fr)_minmax(0,0.65fr)] divide-x divide-[#1C2029] border-t border-[#1A1E26] bg-[#0D0F13]"
                       >
                         <WallMetricCell
                           label="码率"
-                          value={s ? `${s.src_mbps.toFixed(1)} Mb/s` : "-"}
+                          value={mbps != null ? `${mbps.toFixed(1)} Mb/s` : "N/A"}
+                          title="当前入站媒体码率"
                           tone={flowing ? "active" : "idle"}
                           compact={compactWallTile}
                         />
                         <WallMetricCell
                           label="视频"
                           value={compactWallTile ? fps.compactFullText : fps.fullText}
+                          title={`当前入站视频 · ${fps.tooltip}`}
                           tone={
                             fps.text !== "-" && fps.text !== "探测中"
                               ? "active"
@@ -978,6 +1011,7 @@ export function MonitorPage({
                         <WallMetricCell
                           label="音频"
                           value={compactWallTile ? audio.compactFullText : audio.fullText}
+                          title={`当前入站音频 · ${audio.tooltip}`}
                           tone={
                             audio.tone === "warn"
                               ? "warn"
@@ -990,30 +1024,24 @@ export function MonitorPage({
                         <WallMetricCell
                           label="丢包率"
                           value={loss.text}
-                          tone={
-                            loss.tone === "crit"
-                              ? "crit"
-                              : loss.tone === "warn"
-                              ? "warn"
-                              : flowing
-                              ? "ok"
-                              : "idle"
-                          }
+                          title={loss.detail}
+                          tone={loss.tone}
                           compact={compactWallTile}
                         />
                         <WallMetricCell
                           label="时延"
-                          value={rttText}
+                          value={rtt != null ? `${rtt.toFixed(0)} ms` : "N/A"}
+                          title="当前入站 SRT 会话 RTT"
                           tone={
-                            flowing && s && s.src_rtt_ms >= highRttMs
+                            rtt != null && rtt >= highRttMs
                               ? "warn"
-                              : flowing
+                              : rtt != null
                               ? "active"
                               : "idle"
                           }
                           compact={compactWallTile}
                         />
-                      </div>
+                      </div>}
                     </div>
                   );
                 })}
@@ -1053,11 +1081,13 @@ export function MonitorPage({
 function WallMetricCell({
   label,
   value,
+  title,
   tone = "idle",
   compact = false,
 }: {
   label: string;
   value: string;
+  title?: string;
   tone?: "active" | "ok" | "warn" | "crit" | "idle";
   compact?: boolean;
 }) {
@@ -1073,7 +1103,7 @@ function WallMetricCell({
       : "text-[#636C7C]";
 
   return (
-    <div className={cn("min-w-0", compact ? "px-1.5 py-1" : "px-2 py-1.5")}>
+    <div title={title} className={cn("min-w-0", compact ? "px-1.5 py-1" : "px-2 py-1.5")}>
       <div
         className={cn(
           "leading-none text-[#687182]",
@@ -1089,7 +1119,7 @@ function WallMetricCell({
           valCls
         )}
       >
-        {value}
+        {value === "-" || value === "探测中" ? "N/A" : value}
       </div>
     </div>
   );

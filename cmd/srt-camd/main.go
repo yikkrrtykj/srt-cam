@@ -120,7 +120,7 @@ func main() {
 		if *cfgPath != "" {
 			diskCfg, err := config.LoadNodeConfig(*cfgPath)
 			if err != nil {
-				diskCfg = cfg
+				return err
 			}
 			diskCfg.Feishu = feishu
 			diskCfg.Thresholds = th
@@ -136,7 +136,7 @@ func main() {
 		if *cfgPath != "" {
 			diskCfg, err := config.LoadNodeConfig(*cfgPath)
 			if err != nil {
-				diskCfg = cfg
+				return err
 			}
 			diskCfg.DisplayName = displayName
 			diskCfg.Region = region

@@ -127,9 +127,10 @@ export const api = {
         body: JSON.stringify({ confirm_channel_id: confirmChannelId }),
       }
     ),
-  channelLogs: (nodeId: string, channelId: string, tail: number, hideStats: boolean) =>
+  channelLogs: (nodeId: string, channelId: string, tail: number, hideStats: boolean, signal?: AbortSignal) =>
     reqJSON<ChannelLogsResponse>(
-      `/api/v1/channels/${encodeURIComponent(nodeId)}/${encodeURIComponent(channelId)}/logs?tail=${tail}&hide_stats=${hideStats ? "1" : "0"}`
+      `/api/v1/channels/${encodeURIComponent(nodeId)}/${encodeURIComponent(channelId)}/logs?tail=${tail}&hide_stats=${hideStats ? "1" : "0"}`,
+      { signal }
     ),
   auditLogs: () => reqJSON<{ entries: AuditEntry[] }>("/api/v1/audit"),
   getAlertConfig: () => reqJSON<AlertConfigView>("/api/v1/alerts/config"),
@@ -202,7 +203,7 @@ function formatAudioChannelsLabel(ch?: string): string {
   return ch!.trim();
 }
 
-function compactResolution(res?: string): string {
+export function compactResolution(res?: string): string {
   const v = (res || "").trim().toLowerCase();
   if (v === "3840x2160") return "4K";
   if (v === "1920x1080") return "1080p";
@@ -387,32 +388,21 @@ export function formatAudioSummary(leg?: LegLiveView): {
 export interface ChannelLossSummary {
   text: string;
   tone: BroadcastTone;
-  lost: number;
-  drops: number;
   detail: string;
 }
 
 export function channelLossSummary(leg?: LegLiveView): ChannelLossSummary {
   if (!leg?.node_online || !usableNative(leg.sample)) {
-    return { text: "N/A", tone: "idle", lost: 0, drops: 0, detail: "管理遥测不可达或媒体统计未经验证" };
+    return { text: "N/A", tone: "idle", detail: "最近采样 · 入站 SRT 统计不可用" };
   }
-  const pair = [summarizeProtocol([leg.sample], true), summarizeProtocol([leg.sample], false)];
-  const pct = (n: number | null, denominator: number | null) =>
-    n != null && denominator != null ? relayPercent(n, denominator) : "N/A";
-  const directions = pair.map((m, i) => ({ ...m, direction: i === 0 ? "Input" : "Output" }));
-  const detail = directions.map(m => [m.direction, "Lost " + (m.lost ?? "N/A"), pct(m.lost, m.denominator),
-    "Dropped " + (m.singleDropped ?? "N/A"), pct(m.singleDropped, m.denominator),
-    ...(m.groupDropped != null ? ["Group Drops " + m.groupDropped] : [])].join(" ")).join(" · ");
-  const lost = pair.reduce((n, m) => n + (m.lost ?? 0), 0);
-  const drops = pair.reduce((n, m) => n + (m.singleDropped ?? 0) + (m.groupDropped ?? 0), 0);
-  const groupDrop = directions.find(m => (m.groupDropped ?? 0) > 0);
-  if (groupDrop) return { text: groupDrop.direction + " Group " + groupDrop.groupDropped, tone: "crit", lost, drops, detail };
-  const oneDrop = directions.find(m => (m.singleDropped ?? 0) > 0);
-  if (oneDrop) return { text: oneDrop.direction + " " + oneDrop.singleDropped + " (" + pct(oneDrop.singleDropped, oneDrop.denominator) + ")", tone: "crit", lost, drops, detail };
-  const worst = directions.reduce((a, b) => (b.lost ?? 0) / (b.denominator ?? 1) > (a.lost ?? 0) / (a.denominator ?? 1) ? b : a);
-  if (lost > 0) return { text: worst.direction + " " + worst.lost + " (" + pct(worst.lost, worst.denominator) + ")", tone: "warn", lost, drops, detail };
-  const known = pair.every(m => m.denominator != null && m.lost === 0);
-  return { text: known ? "0 (0.00%)" : "N/A", tone: known ? "ok" : "idle", lost, drops, detail };
+  const { lost, denominator, singleDropped, groupDropped } = summarizeProtocol([leg.sample], true);
+  // Zero protocol packets are omitted from the live API and cannot prove the sampling denominator.
+  const known = (leg.sample.src_protocol_packets ?? 0) > 0 && denominator != null && lost != null;
+  const text = known ? relayPercent(lost, denominator) : "N/A";
+  const tone = (singleDropped ?? 0) > 0 || (groupDropped ?? 0) > 0 ? "crit"
+    : !known ? "idle" : lost > 0 ? "warn" : "ok";
+  const detail = `最近采样 · 入站 SRT 检测丢失 ${lost ?? "N/A"} 包 · 最终弃包 ${singleDropped ?? groupDropped ?? "N/A"}`;
+  return { text, tone, detail };
 }
 
 export function resolveNodeHost(nodes: { node_id: string; public_ip: string }[], nodeId: string): string {

@@ -68,6 +68,24 @@
   font-variant-numeric: tabular-nums;
 }
 
+.wall-route-table {
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.2;
+}
+
+.wall-route-table :is(th, td) {
+  padding: 0 4px;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.wall-route-table th:first-child { text-align: left; }
+.wall-route-table thead { height: 15px; }
+.wall-route-table thead th { font-weight: 400; }
+.wall-route-table tbody th { font-weight: 500; }
+.wall-route-table-compact tbody tr { height: 23px; }
+
 @media (min-width: 768px) {
   .tv-wall-stage {
     container-type: size;

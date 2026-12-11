@@ -206,8 +206,8 @@ function BondingStats({ group, input, drops, available }: { group?: BondingGroup
   </div>;
 }
 
-interface Props { group: SignalGroupLiveView; leg: LegLiveView; points: ChannelSample[]; relayPoints: ChannelSample[]; range?: Range; loadedRange?: Range; cadence?: number; events: FaultEvent[]; historical: boolean; technical: boolean; historyFailed: boolean; }
-export function BroadcastStatistics({ group, leg, points, relayPoints, range, loadedRange, cadence, events, historical, technical, historyFailed }: Props) {
+interface Props { group: SignalGroupLiveView; leg: LegLiveView; points: ChannelSample[]; relayPoints: ChannelSample[]; range?: Range; loadedRange?: Range; cadence?: number; events: FaultEvent[]; historical: boolean; technical: boolean; historyFailed: boolean; comparison?: boolean; }
+export function BroadcastStatistics({ group, leg, points, relayPoints, range, loadedRange, cadence, events, historical, technical, historyFailed, comparison }: Props) {
   const input = directionalRange(points, true);
   const output = directionalRange(points, false);
   const a = transportRange(points, true);
@@ -263,7 +263,7 @@ export function BroadcastStatistics({ group, leg, points, relayPoints, range, lo
         </p>)}
       </div>
     </Section>
-    <div className="grid min-w-0 gap-2 lg:grid-cols-2 2xl:grid-cols-4">
+    <div className={`grid min-w-0 gap-2 lg:grid-cols-2 ${comparison ? "" : "2xl:grid-cols-4"}`}>
       <LinkStats leg={leg} input data={input} />
       <LinkStats leg={leg} input={false} data={output} />
       <RelayStats leg={leg} relay={relay} relayBytes={relayBytes} />

@@ -275,7 +275,7 @@ func TestAPIAuthOverviewRestartAndEventSheet(t *testing.T) {
 		t.Fatalf("PUT nodes/local = %d %s", recLocal.Code, recLocal.Body.String())
 	}
 
-	reqAddPeer := httptest.NewRequest(http.MethodPost, "/api/v1/nodes/peers", bytes.NewBufferString(`{"node_id":"vps-2","display_name":"香港备节点","region":"HongKong","public_ip":"198.51.100.12","api_url":"http://198.51.100.12:18080/"}`))
+	reqAddPeer := httptest.NewRequest(http.MethodPost, "/api/v1/nodes/peers", bytes.NewBufferString(`{"node_id":"vps-2","display_name":"香港备节点","region":"HongKong","public_ip":"198.51.100.12","api_url":"https://vps2.example.org/","api_token":"peer-secret"}`))
 	reqAddPeer.AddCookie(cookie)
 	recAddPeer := httptest.NewRecorder()
 	handler.ServeHTTP(recAddPeer, reqAddPeer)
@@ -375,6 +375,7 @@ func TestAPIAuthOverviewRestartAndEventSheet(t *testing.T) {
 	// Peer channel-power endpoint accepts Bearer cluster token
 	reqPeerPow := httptest.NewRequest(http.MethodPost, "/api/peer/channel-power", bytes.NewBufferString(`{"channel_id":"srt-cam1","action":"start","operator":"admin"}`))
 	reqPeerPow.Header.Set("Authorization", "Bearer peer-secret")
+	reqPeerPow.Header.Set(cluster.PeerNodeHeader, cfg.NodeID)
 	recPeerPow := httptest.NewRecorder()
 	handler.ServeHTTP(recPeerPow, reqPeerPow)
 	if recPeerPow.Code != http.StatusOK {

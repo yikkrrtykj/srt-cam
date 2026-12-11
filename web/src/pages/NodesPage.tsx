@@ -21,47 +21,7 @@ interface Props {
   onNodesChanged: () => void;
 }
 
-function shQuote(val: string): string {
-  return `'${val.replace(/'/g, `'\\''`)}'`;
-}
-
-function extractPort(apiURL: string): string {
-  try {
-    const u = new URL(apiURL);
-    if (u.port) return u.port;
-    return u.protocol === "https:" ? "443" : "80";
-  } catch {
-    return "18080";
-  }
-}
-
-function buildPeerInstallCmd(opts: {
-  nodeId: string;
-  displayName: string;
-  region: string;
-  publicIP: string;
-  apiURL: string;
-  clusterToken: string;
-}): string {
-  const id = opts.nodeId.trim() || "vps-2";
-  const name = opts.displayName.trim() || id;
-  const port = extractPort(opts.apiURL.trim());
-  const args = [
-    `--node-id ${shQuote(id)}`,
-    `--name ${shQuote(name)}`,
-  ];
-  if (opts.region.trim()) args.push(`--region ${shQuote(opts.region.trim())}`);
-  if (opts.publicIP.trim()) args.push(`--public-ip ${shQuote(opts.publicIP.trim())}`);
-  args.push(`--port ${port}`);
-  if (opts.clusterToken.trim()) {
-    args.push(`--cluster-token ${shQuote(opts.clusterToken.trim())}`);
-  }
-  args.push("--up");
-  return [
-    `git clone https://github.com/yikkrrtykj/srt-cam.git ~/srt-cam 2>/dev/null || (cd ~/srt-cam && git pull --ff-only origin main)`,
-    `cd ~/srt-cam && docker build -f deploy/Dockerfile.camd -t srt-camd:v4 . && bash scripts/init-node.sh ${args.join(" ")}`,
-  ].join("\n");
-}
+const peerConfigCheck = "srt-camd check-config --config /etc/srt-cam/config.json --events /etc/srt-cam/event-sheet.json";
 
 export function NodesPage({ nodes, onNodesChanged }: Props) {
   const [audits, setAudits] = useState<AuditEntry[]>([]);
@@ -179,7 +139,7 @@ export function NodesPage({ nodes, onNodesChanged }: Props) {
       });
       setNodesCfg(updated);
       setPeerDialogOpen(false);
-      toast.success(`服务器 ${peerNodeId.trim()} 已保存；在新服务器粘贴一键接入命令后几秒即自动上线`);
+      toast.success(`已保存远端服务器 ${peerNodeId.trim()}`);
       onNodesChanged();
       void loadAll();
     } catch (err) {
@@ -202,17 +162,7 @@ export function NodesPage({ nodes, onNodesChanged }: Props) {
   }
 
   const localId = nodesCfg?.local.node_id;
-  const localToken = nodesCfg?.local.cluster_token || "";
   const peerById = new Map((nodesCfg?.peers ?? []).map((p) => [p.node_id, p]));
-
-  const livePeerInstallCmd = buildPeerInstallCmd({
-    nodeId: peerNodeId,
-    displayName: peerName,
-    region: peerRegion,
-    publicIP: peerIP,
-    apiURL: peerURL || (peerIP.trim() ? `http://${peerIP.trim()}:18080` : "http://IP:18080"),
-    clusterToken: peerToken.trim() || localToken,
-  });
 
   return (
     <div className="mx-auto max-w-[1280px] p-4 lg:p-6 space-y-5">
@@ -220,7 +170,7 @@ export function NodesPage({ nodes, onNodesChanged }: Props) {
         <div>
           <h1 className="text-[16px] font-semibold text-[#F1F3F6]">中转服务器与播控记录</h1>
           <p className="mt-0.5 text-[12px] text-[#8B94A5]">
-            在此填入新服务器 IP 并复制一键接入命令，新机运行后自动上线并可在通道配置中分配主备路由。
+            添加已运行的远端控制面，随后在通道配置中分配主备路由。
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -244,23 +194,6 @@ export function NodesPage({ nodes, onNodesChanged }: Props) {
               中转服务器 ({nodes.length})
             </h2>
           </div>
-          {localToken && (
-            <button
-              type="button"
-              onClick={() => void copyText("cluster-tok", "集群互联密钥", localToken)}
-              className="inline-flex items-center gap-1.5 text-[11.5px] text-[#8B94A5] hover:text-[#F1F3F6] cursor-pointer"
-            >
-              <span>集群互联密钥：</span>
-              <code className="tabular text-[#C8CFD9]">
-                {localToken.slice(0, 6)}••••{localToken.slice(-4)}
-              </code>
-              {copiedKey === "cluster-tok" ? (
-                <Check className="h-3.5 w-3.5 text-[#4ADE80]" />
-              ) : (
-                <Copy className="h-3.5 w-3.5" />
-              )}
-            </button>
-          )}
         </div>
         <div className="overflow-x-auto">
           <table className="w-full text-left text-[12px]">
@@ -330,15 +263,8 @@ export function NodesPage({ nodes, onNodesChanged }: Props) {
                             onClick={() =>
                               void copyText(
                                 rowCmdKey,
-                                `${peerMeta.node_id} 一键接入命令`,
-                                buildPeerInstallCmd({
-                                  nodeId: peerMeta.node_id,
-                                  displayName: peerMeta.display_name,
-                                  region: peerMeta.region,
-                                  publicIP: peerMeta.public_ip,
-                                  apiURL: peerMeta.api_url,
-                                  clusterToken: localToken,
-                                })
+                                "配置核验命令",
+                                peerConfigCheck
                               )
                             }
                           >
@@ -347,7 +273,7 @@ export function NodesPage({ nodes, onNodesChanged }: Props) {
                             ) : (
                               <Terminal className="h-3 w-3" />
                             )}
-                            接入命令
+                            核验命令
                           </Button>
                           <Button variant="ghost" size="xs" onClick={() => openEditPeer(peerMeta)}>
                             编辑
@@ -475,7 +401,7 @@ export function NodesPage({ nodes, onNodesChanged }: Props) {
           <DialogHeader>
             <DialogTitle>{editingPeerId ? `编辑服务器 (${editingPeerId})` : "添加中转服务器"}</DialogTitle>
             <DialogDescription>
-              填好新服务器 IP 后保存，再直接复制下方自动生成的接入命令粘贴到新服务器终端运行即可自动上线。
+              填入远端节点标识、管理地址及该节点的 Cluster Token。公网管理地址使用 HTTPS。
             </DialogDescription>
           </DialogHeader>
 
@@ -515,13 +441,7 @@ export function NodesPage({ nodes, onNodesChanged }: Props) {
                 <Input
                   className="tabular"
                   value={peerIP}
-                  onChange={(e) => {
-                    const v = e.target.value;
-                    setPeerIP(v);
-                    if (!editingPeerId && v.trim()) {
-                      setPeerURL(`http://${v.trim()}:18080`);
-                    }
-                  }}
+                  onChange={(e) => setPeerIP(e.target.value)}
                   placeholder="例如：198.51.100.12"
                 />
               </div>
@@ -534,19 +454,19 @@ export function NodesPage({ nodes, onNodesChanged }: Props) {
                   className="tabular"
                   value={peerURL}
                   onChange={(e) => setPeerURL(e.target.value)}
-                  placeholder="http://服务器IP:18080"
+                  placeholder="https://vps2.example.com"
                 />
               </div>
               <div className="space-y-1">
                 <label className="text-[12px] text-[#98A1B0]">
-                  集群密钥（留空自动同本机）
+                  远端 Cluster Token
                 </label>
                 <Input
                   type="password"
                   className="tabular"
                   value={peerToken}
                   onChange={(e) => setPeerToken(e.target.value)}
-                  placeholder="通常留空即可"
+                  placeholder={editingPeerId ? "留空保留现有令牌" : "输入远端令牌"}
                 />
               </div>
             </div>
@@ -556,23 +476,23 @@ export function NodesPage({ nodes, onNodesChanged }: Props) {
               <div className="flex items-center justify-between border-b border-[#1B1F27] bg-[#13161B] px-3 py-1.5">
                 <span className="inline-flex items-center gap-1.5 text-[11.5px] font-medium text-[#D3D8E0]">
                   <Terminal className="h-3.5 w-3.5 text-[#8B94A5]" />
-                  新服务器一键接入命令（已自动填入 IP 与集群密钥）
+                  VPS 配置核验
                 </span>
                 <Button
                   variant="secondary"
                   size="xs"
-                  onClick={() => void copyText("modal-cmd", "新服务器接入命令", livePeerInstallCmd)}
+                  onClick={() => void copyText("modal-cmd", "配置核验命令", peerConfigCheck)}
                 >
                   {copiedKey === "modal-cmd" ? (
                     <Check className="h-3 w-3 text-[#4ADE80]" />
                   ) : (
                     <Copy className="h-3 w-3" />
                   )}
-                  {copiedKey === "modal-cmd" ? "已复制" : "一键复制"}
+                  {copiedKey === "modal-cmd" ? "已复制" : "复制命令"}
                 </Button>
               </div>
               <pre className="p-3 font-mono text-[11px] leading-relaxed text-[#B8C0CE] whitespace-pre-wrap break-all select-all m-0">
-                {livePeerInstallCmd}
+                {peerConfigCheck}
               </pre>
             </div>
           </div>
