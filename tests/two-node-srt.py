@@ -194,6 +194,7 @@ class Route:
 
 def qualify(args, scratch, resources, checks):
     output = args.output
+    media_epoch = time.monotonic()
 
     def stop(proc):
         if proc.poll() is None:
@@ -238,6 +239,7 @@ def qualify(args, scratch, resources, checks):
             "-re", "-f", "lavfi", "-i", f"sine=frequency={400 + route.index * 30 + 10 * route.backup}",
             "-c:v", "libx264", "-threads", "1", "-preset", "ultrafast", "-tune", "zerolatency",
             "-g", "10", "-c:a", "aac", "-b:a", "48k", "-muxrate", f"{rate}k", "-f", "mpegts",
+            "-output_ts_offset", f"{time.monotonic() - media_epoch:.3f}",
             f"srt://127.0.0.1:{route.sender_port}?pkt_size=1316&latency=350000"],
             output / f"{route.prefix}-sender.log")
 
@@ -368,18 +370,32 @@ def qualify(args, scratch, resources, checks):
         groups = current()
         return groups if bool(linked(groups, "vps-1")) == a and bool(linked(groups, "vps-2")) == b else None
 
+    def receiver_progress(label, active_routes):
+        before = {route.prefix: route.decoded() for route in active_routes}
+        def observe():
+            counts = {route.prefix: route.decoded() for route in active_routes}
+            return counts if all(all(end > start + 3 for start, end in zip(before[key], current))
+                                 for key, current in counts.items()) else None
+        after = wait_for(label, observe)
+        return {"before": before, "after": after}
+
     stop(primary[0].sender)
     wait_for("primary loss while backup continues", lambda: media_state(False, True))
+    backup_during_primary_failure = receiver_progress("backup decodes during primary interruption", [backup[0]])
     start_sender(primary[0])
     wait_for("primary recovery", all_linked)
     stop(backup[0].sender)
     wait_for("backup loss while primary continues", lambda: media_state(True, False))
+    primary_during_backup_failure = receiver_progress("primary decodes during backup interruption", [primary[0]])
     stop(primary[0].sender)
     wait_for("both ingress routes interrupted", lambda: media_state(False, False))
     start_sender(primary[0])
     start_sender(backup[0])
     wait_for("both paths recover", all_linked)
-    passed("Independent primary, backup and simultaneous source interruptions and recovery")
+    media_after_recovery = receiver_progress("six receivers decode after source reconnection", routes)
+    passed("Independent primary, backup and simultaneous source interruptions and recovery",
+           primary=primary_during_backup_failure, backup=backup_during_primary_failure,
+           recovered=media_after_recovery)
 
     runtimes["vps-2"].delay = 12
     def stale_peer():
@@ -398,20 +414,16 @@ def qualify(args, scratch, resources, checks):
     wait_for("fresh remote sample recovery", all_linked, 50)
     passed("Reachable stale telemetry is withheld and recovers")
 
-    counts = [r.decoded()[0] for r in backup]
     stop(local)
-    wait_for("remote receivers continue with primary monitor stopped",
-             lambda: all(r.decoded()[0] > c + 5 for r, c in zip(backup, counts)))
+    primary_down = receiver_progress("remote receivers continue after primary monitor exits", backup)
     local = start_control("vps-1")
     stop(remote)
     wait_for("remote control offline", lambda: not current().get("program-2", {}).get("vps-2", {}).get("node_online"))
-    counts = [r.decoded()[0] for r in backup[1:]]
-    wait_for("remote media continues with remote control offline",
-             lambda: all(r.decoded()[0] > c + 5 for r, c in zip(backup[1:], counts)))
+    remote_down = receiver_progress("remote media continues after remote control exits", backup)
     remote = start_control("vps-2")
     wait_for("remote node recovers", all_linked)
     passed("Control-plane outages and restart preserve remote media and peer recovery",
-           decoded={r.prefix: r.decoded() for r in routes}, single_core=args.single_core,
+           primary_down=primary_down, remote_down=remote_down, single_core=args.single_core,
            control_cpu_affinity={node: sorted(os.sched_getaffinity(proc.pid))
                                  for node, proc in (("vps-1", local), ("vps-2", remote))})
 
