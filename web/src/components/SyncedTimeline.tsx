@@ -198,8 +198,10 @@ export const SyncedTimeline = forwardRef<SyncedTimelineHandle, Props>(function S
     const timeAligned = (node: string, channel: string) => Math.abs(data.live_group?.legs.find(leg =>
       leg.node_id === node && leg.channel_id === channel)?.clock_skew_ms ?? 0) < 2000;
     const visibleLegs = data.legs.filter(({ leg, error }) => !error && timeAligned(leg.node_id, leg.channel_id));
-    const primaryLeg = visibleLegs.find(({ leg }) => leg.role === "primary" || leg.role === "single");
-    const backupLeg = showBackupOverlay ? visibleLegs.find(({ leg }) => leg.role === "backup") : undefined;
+    const primaryLeg = data.legs.length === 1 ? visibleLegs[0]
+      : visibleLegs.find(({ leg }) => leg.role === "primary");
+    const backupLeg = data.legs.length > 1 && showBackupOverlay
+      ? visibleLegs.find(({ leg }) => leg.role === "backup") : undefined;
 
     const spanSec = Math.max(data.to_ts - data.from_ts, 300);
     const gapThresholdSec = Math.max(30, Math.ceil((spanSec / 600) * 3));

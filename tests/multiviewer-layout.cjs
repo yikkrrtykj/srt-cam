@@ -129,6 +129,8 @@ async function run() {
         else assert.deepEqual(layout, a[index]);
       }
       assert.equal(await after.page.getByTestId("wall-route").count(), paired ? count * 2 : 0);
+      assert.equal(await after.page.getByTestId("wall-preview").count(), count);
+      assert.ok(after.requests.every(([, path]) => !path.startsWith("/api/v1/timeline/")));
       assert.ok(b.every(tile => tile.y + tile.height <= viewport.height + 1), "tile clipped at viewport edge");
       await after.page.getByTestId("wall-tile").first().getByRole("img").waitFor();
       await before.page.getByTestId("wall-tile").first().getByRole("img").waitFor();
