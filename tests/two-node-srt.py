@@ -68,7 +68,8 @@ class RuntimeHandler(http.server.BaseHTTPRequestHandler):
             time.sleep(self.server.delay)
         route = self.server.routes.get(parts[2]) if len(parts) == 4 else None
         if not route:
-            self.send_error(404)
+            with contextlib.suppress(BrokenPipeError):
+                self.send_error(404)
             return
         if parts[3] == "json":
             running = route.engine.poll() is None
@@ -112,7 +113,8 @@ class PeerLinkHandler(http.server.BaseHTTPRequestHandler):
             body = response.read()
             self.send_response(response.status)
             for name, value in response.getheaders():
-                if name.lower() in ("content-type", "x-srt-node-id", "x-srt-channel-id", "x-srt-server-time-ms"):
+                if name.lower() in ("content-type", "content-encoding", "x-srt-node-id",
+                                    "x-srt-channel-id", "x-srt-server-time-ms"):
                     self.send_header(name, value)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
@@ -306,7 +308,14 @@ def qualify(args, scratch, resources, checks):
         groups = current()
         return groups if all(linked(groups, r.node, f"program-{r.index}") for r in routes) else None
 
-    live = wait_for("three programs / six live SRT routes", all_linked, 60)
+    try:
+        live = wait_for("three programs / six live SRT routes", all_linked, 60)
+    except AssertionError:
+        (output / "startup-overview.json").write_text(json.dumps(payload(port, "/api/v1/overview"), indent=2))
+        for route in routes:
+            raw = payload(route.ingest + 8000, "/v1/stats")
+            (output / f"{route.prefix}-startup-native.json").write_text(json.dumps(raw, indent=2))
+        raise
     wait_for("all six receivers decode video and audio", lambda: all(min(r.decoded()) >= 10 for r in routes), 60)
     evidence = {}
     for i in range(1, 4):
