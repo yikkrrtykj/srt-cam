@@ -250,7 +250,8 @@ def qualify(args, scratch, resources, checks):
         start_sender(route)
         route.receiver = launch(["ffmpeg", "-hide_banner", "-loglevel", "info", "-nostdin", "-y",
             "-threads", "1", "-i", f"srt://127.0.0.1:{route.egress}?latency=350000",
-            "-map", "0:v:0", "-map", "0:a:0", "-threads", "1", "-f", "framecrc", route.crc],
+            "-map", "0:v:0", "-map", "0:a:0", "-threads", "1", "-flush_packets", "1",
+            "-f", "framecrc", route.crc],
             output / f"{route.prefix}-receiver.log")
 
     events = scratch / "event-sheet.json"
@@ -316,7 +317,11 @@ def qualify(args, scratch, resources, checks):
             raw = payload(route.ingest + 8000, "/v1/stats")
             (output / f"{route.prefix}-startup-native.json").write_text(json.dumps(raw, indent=2))
         raise
-    wait_for("all six receivers decode video and audio", lambda: all(min(r.decoded()) >= 10 for r in routes), 60)
+    try:
+        wait_for("all six receivers decode video and audio", lambda: all(min(r.decoded()) >= 10 for r in routes), 60)
+    except AssertionError:
+        print("Receiver counters before process shutdown:", {r.prefix: r.decoded() for r in routes}, flush=True)
+        raise
     evidence = {}
     for i in range(1, 4):
         legs = live[f"program-{i}"]
