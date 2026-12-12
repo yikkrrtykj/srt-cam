@@ -86,6 +86,24 @@
 .wall-route-table tbody th { font-weight: 500; }
 .wall-route-table-compact tbody tr { height: 23px; }
 
+/* Each route keeps its own accessible section. Share row heights across routes
+   so a wrapped warning or peer timeout cannot push downstream metrics out of sync. */
+@media (min-width: 80rem) {
+  .route-compare > section,
+  .route-compare .broadcast-stats,
+  .route-compare .broadcast-metrics {
+    display: grid;
+    grid-template-rows: subgrid;
+    row-gap: inherit;
+  }
+  .route-compare > section { grid-row: span 6; }
+  .route-compare .broadcast-stats { grid-row: span 5; }
+  .route-compare .broadcast-metrics { grid-row: span 2; }
+  /* Reserve the optional bonding row even when only one node has bonding. */
+  .route-compare .broadcast-stats > p:last-child { grid-row: 5; }
+  .route-compare > section > *, .route-compare .broadcast-stats > * { margin-block: 0; }
+}
+
 @media (min-width: 768px) {
   .tv-wall-stage {
     container-type: size;

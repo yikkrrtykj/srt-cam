@@ -660,7 +660,7 @@ export function TelemetryChartsAndStats({ group, legIdx, technical, compare = fa
         </div>
         </section>}
       </div>
-      {paired ? <div data-testid="route-compare" className="grid min-w-0 gap-3 xl:grid-cols-2">
+      {paired ? <div data-testid="route-compare" className="route-compare grid min-w-0 gap-x-3 gap-y-2 xl:grid-cols-2">
         {([["Primary", paired.primary], ["Backup", paired.backup]] as const).map(([role, leg]) =>
           <section key={role} data-testid="compare-route" data-role={leg.role} className="min-w-0 space-y-2">
             <div className="rounded-md border border-[#292e38] bg-[#111316] px-3 py-2">

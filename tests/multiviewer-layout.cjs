@@ -19,16 +19,16 @@ function fixture(overview, count, paired) {
       ...leg, role, node_id: nodeId, node_name: backup ? "VPS-B" : "VPS-A", channel_id: channelId, node_online: true,
       sample: {
         ...leg.sample, node_id: nodeId, channel_id: channelId, instance_id: `${nodeId}/${channelId}`,
-        has_native_stats: true, stats_status: "ok", stats_stale: false, fault_code: "HEALTHY",
+        has_native_stats: true, stats_status: "ok", stats_stale: false, fault_code: "HEALTHY", process_state: "running",
         src_connected: true, dst_connected: true, src_mbps: backup ? 9.12 : 9.15, dst_mbps: 8,
-        src_rtt_ms: backup ? 211 : 197, dst_rtt_ms: 899,
-        src_lost: backup ? 8 : 12, dst_lost: 500, src_dropped: 0, dst_dropped: 0,
+        src_rtt_ms: backup ? 211 : 197, dst_rtt_ms: paired ? 85 : 899,
+        src_lost: backup ? 8 : 12, dst_lost: paired ? 0 : 500, src_dropped: 0, dst_dropped: 0,
         protocol_counters_version: 1, src_protocol_packets: backup ? 9992 : 9988, dst_protocol_packets: 10000,
         ingest_stats: { status: "ok" }, egress_stats: { status: "ok" },
         ingest_bonding: undefined, egress_bonding: undefined, encrypted: false,
         video_resolution: "1920x1080", video_codec: "H.264", video_fps: 60,
         audio_tracks: 1, audio_codec: "aac", audio_channels: "stereo", audio_sample_rate: 48000,
-        app_send_errs: 0, app_queue_drops: 0,
+        app_send_errs: 0, app_queue_drops: 0, app_sent_pkts: 1240, queue_drop_classes: undefined,
       },
     };
   };
@@ -130,6 +130,12 @@ async function run() {
       }
       assert.equal(await after.page.getByTestId("wall-route").count(), paired ? count * 2 : 0);
       assert.equal(await after.page.getByTestId("wall-preview").count(), count);
+      if (!paired) {
+        for (const view of [before, after]) {
+          await textMatches(view.page.getByTestId("wall-telemetry-strip"), "Output 500 (5.00%)");
+        }
+        await textMatches(after.page.getByTestId("wall-group-status"), "线路异常");
+      }
       assert.ok(after.requests.every(([, path]) => !path.startsWith("/api/v1/timeline/")));
       assert.ok(b.every(tile => tile.y + tile.height <= viewport.height + 1), "tile clipped at viewport edge");
       await after.page.getByTestId("wall-tile").first().getByRole("img").waitFor();
@@ -169,7 +175,7 @@ async function run() {
         assert.equal(await abnormal.locator('[data-route="primary"]').getAttribute("data-tone"), "ok");
         assert.equal(await abnormal.locator('[data-route="backup"] [data-metric="rtt"]').getAttribute("data-tone"), "warn");
         assert.equal(await abnormal.locator('[data-route="primary"] [data-metric="rtt"]').getAttribute("data-tone"), "active");
-        assert.equal(await abnormal.getByTestId("wall-route-issue").getAttribute("aria-label"), "Relay 发送失败");
+        assert.match(await abnormal.getByTestId("wall-route-issue").getAttribute("aria-label"), /转发 发送失败 1/);
         const unknown = after.page.getByTestId("wall-tile").nth(2);
         await textMatches(unknown, "遥测未知");
         assert.deepEqual(await unknown.locator('[data-route="primary"] td').allTextContents(), Array(5).fill("N/A"));
@@ -193,6 +199,28 @@ async function run() {
       await after.page.close();
       console.log("Multiviewer Chromium layout passed:", count);
     }
+    for (const [changes, expected] of [
+      [{ dst_lost: 500 }, "Output 500 (5.00%)"],
+      [{ dst_lost: 0, dst_dropped: 7 }, "Output 7 (0.07%)"],
+      [{ dst_lost: 3 }, "Output 3 (0.03%)"],
+      [{ src_lost: 12, src_protocol_packets: 9988, dst_lost: 3 }, "Input 12 (0.12%)"],
+      [{ dst_lost: 0, dst_protocol_packets: undefined }, "N/A"],
+      [{ dst_lost: 3, dst_protocol_packets: undefined }, "Output 3 (N/A)"],
+      [{ dst_lost: 3, stats_stale: true }, "N/A"],
+      [{ dst_lost: 3, ingest_stats: { status: "invalid" } }, "Output 3 (0.03%)"],
+      [{ dst_lost: 500, fault_code: "NO_NATIVE_STATS", ingest_stats: { status: "unavailable" } }, "Output 500 (5.00%)"],
+      [{ dst_lost: 500, fault_code: "NO_NATIVE_STATS", process_state: "unknown" }, "N/A"],
+      [{ dst_lost: 0, dst_dropped: 7, fault_code: "NO_NATIVE_STATS", ingest_stats: { status: "stale" } }, "Output 7 (0.07%)"],
+      [{ dst_lost: 0 }, "0 (0.00%)"],
+    ]) {
+      const single = fixture(overview, 1, false);
+      Object.assign(single.groups[0].legs[0].sample, { src_lost: 0, src_protocol_packets: 10000, dst_rtt_ms: 60 }, changes);
+      const { page } = await openWall(browser, origin, single);
+      const cell = page.getByTestId("wall-telemetry-strip").locator("> div").nth(3);
+      assert.equal(await cell.locator("> div").last().textContent(), expected);
+      await page.close();
+    }
+
     const mixed = fixture(overview, 6, true);
     const backups = mixed.groups.map(group => group.legs[0]);
     Object.assign(backups[0], { node_online: false });
@@ -212,9 +240,10 @@ async function run() {
     await textMatches(tiles.nth(1).getByTestId("wall-group-status"), "备路异常");
     assert.equal(await tiles.nth(2).getByTestId("wall-preview").getAttribute("data-node"), "backup-vps");
     assert.equal(await metric(2, "loss").textContent(), "N/A");
+    await textMatches(tiles.nth(2).locator('[data-route="backup"]').getByTestId("wall-route-issue"), "IN");
     assert.deepEqual(await tiles.nth(3).locator('[data-route="backup"] td').allTextContents(), Array(5).fill("N/A"));
     assert.equal(await metric(4, "loss").textContent(), "0.00%");
-    assert.equal(await tiles.nth(4).locator('[data-route="backup"]').getByTestId("wall-route-issue").getAttribute("aria-label"), "出站 SRT 弃包");
+    assert.equal(await tiles.nth(4).locator('[data-route="backup"]').getByTestId("wall-route-issue").getAttribute("aria-label"), "出站 弃包 7");
     await textMatches(tiles.nth(4).getByTestId("wall-group-status"), "主备异常");
     await tiles.nth(4).screenshot({ path: join(output, "v405-both-routes-abnormal.png") });
     assert.equal(await tiles.nth(5).getByTestId("wall-route").count(), 0);
@@ -223,10 +252,54 @@ async function run() {
     assert.equal(await tiles.filter({ hasText: "Signal 2" }).count(), 1);
     await extra.page.close();
 
-    const comparison = await openWall(browser, origin, fixture(overview, 3, true));
+    // Even below the server's alert threshold, a non-zero Output reading must
+    // be discoverable without changing the independent Input percentage.
+    const isolated = fixture(overview, 1, true);
+    const [remote, local] = isolated.groups[0].legs;
+    Object.assign(remote.sample, { src_lost: 0, dst_lost: 3 });
+    const low = await openWall(browser, origin, isolated);
+    await textMatches(low.page.getByTestId("wall-group-status"), "备路异常");
+    await textMatches(low.page.getByTestId("wall-route-issue"), "OUT");
+    await textMatches(low.page.locator('[data-route="backup"] [data-metric="loss"]'), "0.00%");
+    await low.page.close();
+    Object.assign(remote.sample, { fault_code: "NO_NATIVE_STATS", ingest_stats: { status: "unavailable" }, dst_dropped: 7 });
+    Object.assign(local.sample, { fault_code: "APP_EGRESS_ERROR", app_rx_errors: 2, app_connect_errors: 3 });
+    const partial = await openWall(browser, origin, isolated);
+    await partial.page.getByTestId("wall-tile").getByRole("button", { name: "详情" }).click();
+    const partialRows = partial.page.getByTestId("live-routes");
+    await textMatches(partialRows.locator('[data-role="backup"]'), "遥测未知");
+    await textMatches(partialRows.locator('[data-role="backup"]'), "弃包 7");
+    await textMatches(partialRows.locator('[data-role="primary"]'), "接收失败 2");
+    await textMatches(partialRows.locator('[data-role="primary"]'), "出站连接失败 3");
+    await partial.page.close();
+    Object.assign(local.sample, { fault_code: "HEALTHY", app_rx_errors: 0, app_connect_errors: 0 });
+    Object.assign(remote.sample, { stats_stale: true, dst_lost: 500, app_send_errs: 99 });
+    Object.assign(local.sample, { src_dropped: 12, app_queue_drops: 7, queue_drop_classes: { waiting_pkts: 7 } });
+    const stale = await openWall(browser, origin, isolated, { width: 390, height: 844 });
+    await stale.page.getByTestId("wall-tile").getByRole("button", { name: "详情" }).click();
+    const strips = stale.page.getByTestId("live-routes");
+    await textMatches(strips.locator('[data-role="backup"]'), "遥测过期");
+    await textMatches(strips.locator('[data-role="primary"]'), "弃包 12");
+    await textMatches(strips.locator('[data-role="primary"]'), "待拉流丢弃 7");
+    assert.doesNotMatch(await strips.innerText(), /发送失败 99|检测丢失 500/);
+    assert.ok(await strips.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+    await strips.screenshot({ path: join(output, "v405-live-stale-mobile.png") });
+    await stale.page.close();
+
+    const live = fixture(overview, 3, true);
+    const [backupLeg, primaryLeg] = live.groups[0].legs;
+    Object.assign(backupLeg.sample, { src_lost: 0, dst_lost: 3, app_send_errs: 1 });
+    Object.assign(primaryLeg.sample, { src_lost: 0, dst_lost: 500, dst_rtt_ms: 899 });
+    const comparison = await openWall(browser, origin, live);
+    const first = comparison.page.getByTestId("wall-tile").first();
+    await textMatches(first.getByTestId("wall-group-status"), "主备异常");
+    await textMatches(first.locator('[data-route="primary"] [data-metric="loss"]'), "0.00%");
+    await textMatches(first.locator('[data-route="primary"]').getByTestId("wall-route-issue"), "OUT");
+    await first.screenshot({ path: join(output, "v405-output-warning.png") });
     let historyRequests = 0;
     let omitBackup = false;
     const comparisonGroup = fixture(overview, 3, true).groups[0];
+    for (const leg of comparisonGroup.legs) Object.assign(leg.sample, { dst_lost: 500, dst_rtt_ms: 899 });
     await comparison.page.route("**/api/v1/timeline/**", route => {
       historyRequests++;
       const q = new URL(route.request().url()).searchParams;
@@ -241,7 +314,24 @@ async function run() {
         })),
       }});
     });
-    await comparison.page.getByTestId("wall-tile").first().getByRole("button", { name: "详情" }).click();
+    await first.getByRole("button", { name: "详情" }).click();
+    const routes = comparison.page.getByTestId("live-routes");
+    const livePrimary = routes.locator('[data-role="primary"]');
+    const liveBackup = routes.locator('[data-role="backup"]');
+    await textMatches(livePrimary, "检测丢失 500 包 (5.00%)");
+    await textMatches(livePrimary, "RTT 899 ms");
+    await textMatches(liveBackup, "发送失败 1");
+    await textMatches(liveBackup, "检测丢失 3 包 (0.03%)");
+    await livePrimary.click();
+    assert.equal(await livePrimary.getAttribute("aria-pressed"), "true");
+    await textMatches(comparison.page.getByTestId("network-ingress"), "197.0 ms");
+    await comparison.page.getByTestId("transmission-charts").locator("canvas").first().waitFor();
+    await routes.screenshot({ path: join(output, "v405-live-detail.png") });
+    await comparison.page.screenshot({ path: join(output, "v405-live-routes.png") });
+    await liveBackup.click();
+    assert.equal(await liveBackup.getAttribute("aria-pressed"), "true");
+    await textMatches(comparison.page.getByTestId("network-ingress"), "211.0 ms");
+    assert.ok(comparison.requests.every(([method]) => method === "GET"));
     await comparison.page.getByRole("tab", { name: "主备 Compare" }).click();
     const compare = comparison.page.getByTestId("route-compare");
     await textMatches(compare.locator('[data-role="primary"]'), "9.15 Mb/s");
@@ -249,13 +339,34 @@ async function run() {
     await textMatches(compare.locator('[data-role="primary"]'), "VPS-A");
     await compare.locator('[data-role="backup"]').getByTestId("network-egress").waitFor();
     await comparison.page.screenshot({ path: join(output, "v405-compare.png"), fullPage: true });
-    assert.equal(historyRequests, 1);
+    assert.equal(historyRequests, 1, "realtime, route selection and Compare share one history request");
+    const alignment = [];
+    async function checkAlignment(scenario) {
+      for (const width of [1920, 1440, 1280]) {
+        await comparison.page.setViewportSize({ width, height: 1080 });
+        const offsets = await compare.evaluate(async el => {
+          await document.fonts.ready;
+          await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+          return Object.fromEntries(["fault-diagnostics", "network-ingress", "network-egress", "relay-disposition", "mpeg-ts"].map(id => {
+            const [a,b] = el.querySelectorAll('[data-testid="' + id + '"]');
+            return [id, Math.abs(a.getBoundingClientRect().top - b.getBoundingClientRect().top)];
+          }));
+        });
+        assert.ok(Object.values(offsets).every(diff => diff <= 1), JSON.stringify({ scenario, width, offsets }));
+        alignment.push({ scenario, width, offsets });
+      }
+      await comparison.page.setViewportSize(viewport);
+    }
+    await checkAlignment("normal");
     omitBackup = true;
     await Promise.all([
       comparison.page.waitForResponse(response => response.url().includes("/api/v1/timeline/")),
       comparison.page.getByRole("button", { name: "15分钟" }).click(),
     ]);
     await compare.locator('[data-role="backup"]').getByTestId("history-failed").waitFor();
+    await checkAlignment("peer-timeout");
+    await comparison.page.screenshot({path:join(output, "v405-compare-timeout.png")});
+    await writeFile(join(output, "compare-alignment.json"), JSON.stringify(alignment, null, 2));
     omitBackup = false;
     await comparison.page.getByRole("tab", { name: "历史趋势" }).click();
     await comparison.page.getByText("叠加备路曲线").waitFor();

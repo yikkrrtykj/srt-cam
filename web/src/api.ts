@@ -391,18 +391,40 @@ export interface ChannelLossSummary {
   detail: string;
 }
 
+export function directionLoss(leg: LegLiveView, input: boolean) {
+  const s = leg.sample;
+  const status = (input ? s.ingest_stats : s.egress_stats)?.status;
+  const available = leg.node_online && usableNative(s) &&
+    (!status || status === "ok" || status === "unsupported");
+  const m = available ? summarizeProtocol([s], input) : null;
+  const lost = m?.lost ?? null;
+  const drops = m?.singleDropped ?? m?.groupDropped ?? null;
+  // A missing packet counter must not turn a positive Lost count into a synthetic 100%.
+  const packets = input ? s.src_protocol_packets : s.dst_protocol_packets;
+  const denominator = (packets ?? 0) > 0 ? m?.denominator ?? null : null;
+  const percent = (value: number | null) =>
+    denominator != null && value != null ? relayPercent(value, denominator) : "N/A";
+  const direction = input ? "Input" : "Output";
+  const detail = `${direction} 检测丢失 ${lost ?? "N/A"} 包 (${percent(lost)}) · 最终弃包 ${drops ?? "N/A"} 包`;
+  const tone: BroadcastTone = drops ? "crit" : lost ? "warn" : denominator && lost === 0 ? "ok" : "idle";
+  return { direction, lost, drops, denominator, percent, detail, tone, group: m?.groupDropped != null };
+}
+
+// Single-route tiles retain the V4.0.4 priority. Never add counters from opposite directions.
 export function channelLossSummary(leg?: LegLiveView): ChannelLossSummary {
-  if (!leg?.node_online || !usableNative(leg.sample)) {
-    return { text: "N/A", tone: "idle", detail: "最近采样 · 入站 SRT 统计不可用" };
-  }
-  const { lost, denominator, singleDropped, groupDropped } = summarizeProtocol([leg.sample], true);
-  // Zero protocol packets are omitted from the live API and cannot prove the sampling denominator.
-  const known = (leg.sample.src_protocol_packets ?? 0) > 0 && denominator != null && lost != null;
-  const text = known ? relayPercent(lost, denominator) : "N/A";
-  const tone = (singleDropped ?? 0) > 0 || (groupDropped ?? 0) > 0 ? "crit"
-    : !known ? "idle" : lost > 0 ? "warn" : "ok";
-  const detail = `最近采样 · 入站 SRT 检测丢失 ${lost ?? "N/A"} 包 · 最终弃包 ${singleDropped ?? groupDropped ?? "N/A"}`;
-  return { text, tone, detail };
+  if (!leg) return { text: "N/A", tone: "idle", detail: "最近采样 · SRT 统计不可用" };
+  const pair = [directionLoss(leg, true), directionLoss(leg, false)];
+  const detail = "最近采样 · " + pair.map(m => m.detail).join(" · ");
+  const drop = pair.find(m => m.group && m.drops) ?? pair.find(m => m.drops);
+  if (drop) return {
+    text: drop.group ? `${drop.direction} Group ${drop.drops}` : `${drop.direction} ${drop.drops} (${drop.percent(drop.drops)})`,
+    tone: "crit", detail,
+  };
+  const ratio = (m: typeof pair[number]) => m.denominator ? (m.lost ?? 0) / m.denominator : -1;
+  const worst = pair.filter(m => (m.lost ?? 0) > 0).sort((a, b) => ratio(b) - ratio(a))[0];
+  if (worst) return { text: `${worst.direction} ${worst.lost} (${worst.percent(worst.lost)})`, tone: "warn", detail };
+  const known = pair.every(m => m.tone === "ok");
+  return { text: known ? "0 (0.00%)" : "N/A", tone: known ? "ok" : "idle", detail };
 }
 
 export function resolveNodeHost(nodes: { node_id: string; public_ip: string }[], nodeId: string): string {

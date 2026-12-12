@@ -26,7 +26,7 @@ import {
   resolveNodeHost,
 } from "@/api";
 import { RouteThumbnail } from "@/components/RouteThumbnail";
-import { WallDualTelemetry, wallGroupStatus, wallPreviewLeg, wallRouteTelemetry, wallRoutes, type WallPreview } from "@/components/WallDualTelemetry";
+import { LiveRouteSummary, WallDualTelemetry, wallGroupStatus, wallPreviewLeg, wallRouteTelemetry, wallRoutes, type WallPreview } from "@/components/WallDualTelemetry";
 import { StreamOverview } from "@/components/BroadcastStatistics";
 import { TelemetryChartsAndStats } from "@/components/TelemetryChartsAndStats";
 import { DiagnosisPanel } from "@/components/DiagnosisPanel";
@@ -150,15 +150,24 @@ export function MonitorPage({
     const routes = wallRoutes(group);
     const primary = routes && wallRouteTelemetry(routes.primary, group.enabled, liveUnavailable, highRttMs);
     const backup = routes && wallRouteTelemetry(routes.backup, group.enabled, liveUnavailable, highRttMs);
+    const single = !routes && displayLegOf(group);
+    const readings = primary && backup ? [primary, backup] : single ?
+      [wallRouteTelemetry(single, group.enabled, liveUnavailable, highRttMs)] : [];
     const status = primary && backup ? wallGroupStatus(group, primary, backup) : groupStatusMeta(group);
-    return [group.id, { primary, backup, status }] as const;
+    const state = readings[0]?.state;
+    if (!routes && state?.issue && status.tone === "ok") {
+      return [group.id, { primary, backup, readings, status: {
+        label: state.unknown ? "遥测未知" : "线路异常", tone: state.tone,
+      } }] as const;
+    }
+    return [group.id, { primary, backup, readings, status }] as const;
   })), [overview.groups, liveUnavailable, highRttMs]);
 
   const alertGroups = useMemo(() => new Set(overview.groups.filter(g => {
     if (!g.enabled || g.severity === "IDLE" || g.severity === "STOPPED") return false;
     const tone = wallStatus.get(g.id)?.status.tone;
-    return g.severity !== "HEALTHY" || (viewMode === "multiviewer" && (tone === "warn" || tone === "crit"));
-  }).map(g => g.id)), [overview.groups, viewMode, wallStatus]);
+    return g.severity !== "HEALTHY" || tone === "warn" || tone === "crit";
+  }).map(g => g.id)), [overview.groups, wallStatus]);
 
   useEffect(() => {
     if (!hasMultipleDirections && (filter === "venue_to_hub" || filter === "hub_to_venue")) {
@@ -339,7 +348,8 @@ export function MonitorPage({
     activeGroup && activeGroup.legs.length > 0
       ? activeGroup.legs[legIdx < activeGroup.legs.length ? legIdx : 0]
       : undefined;
-  const activeStatus = activeGroup ? groupStatusMeta(activeGroup) : null;
+  const activeReading = activeGroup && wallStatus.get(activeGroup.id);
+  const activeStatus = activeGroup ? activeReading?.status ?? groupStatusMeta(activeGroup) : null;
   const hostAddr = activeLeg ? resolveNodeHost(overview.nodes, activeLeg.node_id) : "";
   const pushUrl = activeLeg ? `srt://${hostAddr}:${activeLeg.in_port}` : "";
   const pullUrl = activeLeg ? `srt://${hostAddr}:${activeLeg.out_port}` : "";
@@ -533,7 +543,7 @@ export function MonitorPage({
               ) : (
                 filtered.map((g) => {
                   const leg = displayLegOf(g);
-                  const st = groupStatusMeta(g);
+                  const st = wallStatus.get(g.id)?.status ?? groupStatusMeta(g);
                   const selected = activeGroup?.id === g.id;
                   const s = leg?.sample;
                   const isFlowing = g.enabled && !!leg?.node_online && (s?.src_mbps ?? 0) >= 0.1;
@@ -564,7 +574,9 @@ export function MonitorPage({
                           </span>
                         </div>
                         <div className="tabular mt-0.5 truncate text-[11px] text-[#7C8596]">
-                          {isFlowing && s ? (
+                          {st.tone === "warn" || st.tone === "crit" ? (
+                            <span className="text-amber-300">{st.label}</span>
+                          ) : isFlowing && s ? (
                             <>
                               {s.src_mbps.toFixed(1)} Mb/s
                               {fps.text !== "-" && fps.text !== "探测中" ? ` · ${fps.text}` : ""}
@@ -741,7 +753,7 @@ export function MonitorPage({
                                   : "text-[#7C8596] hover:text-[#D1D7E2]"
                               )}
                             >
-                              <TallyDot tone={legTone(leg)} className="h-1.5 w-1.5" />
+                              <TallyDot tone={activeReading?.readings.find(r => r.leg === leg)?.state.tone ?? legTone(leg)} className="h-1.5 w-1.5" />
                               {leg.role === "primary" ? "主路" : leg.role === "backup" ? "备路" : "单路"}
                               {leg.carrier ? ` · ${leg.carrier}` : ""}
                             </button>
@@ -770,6 +782,10 @@ export function MonitorPage({
                 </div>
 
                 {/* Inline Workspace Body — ZERO Page Jumps */}
+                {subTab === "realtime" && activeReading && (
+                  <LiveRouteSummary readings={activeReading.readings} selected={activeLeg}
+                    onSelect={leg => setLegIdx(activeGroup.legs.indexOf(leg))} />
+                )}
                 {(subTab === "realtime" || subTab === "technical" || subTab === "compare") && (
                   <TelemetryChartsAndStats
                     group={activeGroup}
@@ -843,14 +859,14 @@ export function MonitorPage({
                   const { primary, backup } = reading ?? {};
                   const st = reading?.status ?? groupStatusMeta(g);
                   const selected = activeGroup?.id === g.id;
-                  const observedLeg = !routes && g.enabled && !liveUnavailable && leg &&
+                  const observedLeg = !routes && !reading?.readings[0]?.unavailable && leg &&
                     directionAvailable(leg, true) ? leg : undefined;
                   const mbps = observedLeg ? currentBitrate(observedLeg, true) : null;
                   const rtt = observedLeg ? observedRTT(observedLeg.sample, true) : null;
                   const flowing = mbps != null && mbps >= 0.1;
                   const fps = formatVideoFps(observedLeg);
                   const audio = formatAudioSummary(observedLeg);
-                  const loss = channelLossSummary(observedLeg);
+                  const loss = channelLossSummary(!routes && !reading?.readings[0]?.unavailable ? leg : undefined);
                   const borderTone =
                     st.tone === "crit"
                       ? "border-[#5E2326]"
@@ -940,7 +956,7 @@ export function MonitorPage({
                             data-testid="wall-group-status"
                             title={primary && backup ? [groupStatusMeta(g).label,
                               primary.state.issue && `Primary · ${primary.state.issue}`,
-                              backup.state.issue && `Backup · ${backup.state.issue}`].filter(Boolean).join(" · ") : undefined}
+                              backup.state.issue && `Backup · ${backup.state.issue}`].filter(Boolean).join(" · ") : reading?.readings[0]?.state.issue}
                             className={cn(
                               "shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium leading-none",
                               st.tone === "ok"

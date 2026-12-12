@@ -236,7 +236,7 @@ export function BroadcastStatistics({ group, leg, points, relayPoints, range, lo
   const noErrorsInObservedTS = (a.observations > 0 && a.partial && !a.errors) || (b.observations > 0 && b.partial && !b.errors);
   const healthy = coverage.full && !tsPartial && hasObservedMedia && !findings.length;
   const idle = !historical && fresh && s.src_mbps === 0 && s.dst_mbps === 0;
-  return <div className="space-y-2" data-testid="broadcast-statistics">
+  return <div className="broadcast-stats space-y-2" data-testid="broadcast-statistics">
     <Section title="Fault Diagnostics" scope={historical ? "Selected Range" : "Current / Selected Range"} testId="fault-diagnostics">
       <div className="space-y-1 px-3 py-1.5 text-xs leading-relaxed">
         <div className="flex flex-wrap items-baseline gap-x-3 gap-y-0.5">
@@ -263,7 +263,7 @@ export function BroadcastStatistics({ group, leg, points, relayPoints, range, lo
         </p>)}
       </div>
     </Section>
-    <div className={`grid min-w-0 gap-2 lg:grid-cols-2 ${comparison ? "" : "2xl:grid-cols-4"}`}>
+    <div className={`broadcast-metrics grid min-w-0 gap-2 lg:grid-cols-2 ${comparison ? "" : "2xl:grid-cols-4"}`}>
       <LinkStats leg={leg} input data={input} />
       <LinkStats leg={leg} input={false} data={output} />
       <RelayStats leg={leg} relay={relay} relayBytes={relayBytes} />
