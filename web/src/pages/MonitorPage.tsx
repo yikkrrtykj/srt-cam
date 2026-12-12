@@ -40,7 +40,7 @@ import { TallyDot } from "@/components/ui/badge";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
 import { copyToClipboard } from "@/lib/clipboard";
-import { currentBitrate, directionAvailable, observedRTT } from "@/lib/broadcastTelemetry";
+import { currentBitrate, currentRTT, directionAvailable } from "@/lib/broadcastTelemetry";
 
 type ViewMode = "workbench" | "multiviewer";
 type SubTab = "realtime" | "diagnosis" | "technical" | "compare" | "logs";
@@ -148,25 +148,18 @@ export function MonitorPage({
 
   const wallStatus = useMemo(() => new Map(overview.groups.map(group => {
     const routes = wallRoutes(group);
-    const primary = routes && wallRouteTelemetry(routes.primary, group.enabled, liveUnavailable, highRttMs);
-    const backup = routes && wallRouteTelemetry(routes.backup, group.enabled, liveUnavailable, highRttMs);
+    const primary = routes && wallRouteTelemetry(routes.primary, group, liveUnavailable, highRttMs);
+    const backup = routes && wallRouteTelemetry(routes.backup, group, liveUnavailable, highRttMs);
     const single = !routes && displayLegOf(group);
     const readings = primary && backup ? [primary, backup] : single ?
-      [wallRouteTelemetry(single, group.enabled, liveUnavailable, highRttMs)] : [];
-    const status = primary && backup ? wallGroupStatus(group, primary, backup) : groupStatusMeta(group);
-    const state = readings[0]?.state;
-    if (!routes && state?.issue && status.tone === "ok") {
-      return [group.id, { primary, backup, readings, status: {
-        label: state.unknown ? "遥测未知" : "线路异常", tone: state.tone,
-      } }] as const;
-    }
+      [wallRouteTelemetry(single, group, liveUnavailable, highRttMs)] : [];
+    const status = wallGroupStatus(group, readings[0], readings[1]);
     return [group.id, { primary, backup, readings, status }] as const;
   })), [overview.groups, liveUnavailable, highRttMs]);
 
   const alertGroups = useMemo(() => new Set(overview.groups.filter(g => {
-    if (!g.enabled || g.severity === "IDLE" || g.severity === "STOPPED") return false;
     const tone = wallStatus.get(g.id)?.status.tone;
-    return g.severity !== "HEALTHY" || tone === "warn" || tone === "crit";
+    return g.enabled && (tone === "warn" || tone === "crit");
   }).map(g => g.id)), [overview.groups, wallStatus]);
 
   useEffect(() => {
@@ -862,7 +855,7 @@ export function MonitorPage({
                   const observedLeg = !routes && !reading?.readings[0]?.unavailable && leg &&
                     directionAvailable(leg, true) ? leg : undefined;
                   const mbps = observedLeg ? currentBitrate(observedLeg, true) : null;
-                  const rtt = observedLeg ? observedRTT(observedLeg.sample, true) : null;
+                  const rtt = observedLeg ? currentRTT(observedLeg, true) : null;
                   const flowing = mbps != null && mbps >= 0.1;
                   const fps = formatVideoFps(observedLeg);
                   const audio = formatAudioSummary(observedLeg);
@@ -954,7 +947,7 @@ export function MonitorPage({
                           </span>
                           <span
                             data-testid="wall-group-status"
-                            title={primary && backup ? [groupStatusMeta(g).label,
+                            title={primary && backup ? [st.label,
                               primary.state.issue && `Primary · ${primary.state.issue}`,
                               backup.state.issue && `Backup · ${backup.state.issue}`].filter(Boolean).join(" · ") : reading?.readings[0]?.state.issue}
                             className={cn(

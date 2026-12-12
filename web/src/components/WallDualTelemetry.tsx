@@ -1,6 +1,7 @@
 import { directionLoss, compactResolution, formatAudioSummary, formatVideoFps, groupStatusMeta, legTone, type BroadcastTone } from "@/api";
 import { TallyDot } from "@/components/ui/badge";
-import { currentAvailable, currentBitrate, directionAvailable, observedRTT } from "@/lib/broadcastTelemetry";
+import { currentAvailable, currentBitrate, currentObservations, currentRTT, directionAvailable, isLiveSample, successfulConnections } from "@/lib/broadcastTelemetry";
+import { srtRetransCount } from "@/lib/historicalTelemetry";
 import { cn } from "@/lib/utils";
 import type { LegLiveView, SignalGroupLiveView } from "@/types";
 
@@ -30,41 +31,62 @@ const valueTone: Record<MetricTone, string> = {
   active: "text-[#E6E9EF]",
 };
 
-function linkReading(leg: LegLiveView, input: boolean, threshold: number) {
-  if (!directionAvailable(leg, input)) return null;
+function linkReading(leg: LegLiveView, input: boolean, threshold: number, observations: ReturnType<typeof currentObservations>) {
+  const has = (key: string) => observations?.has((input ? "input_" : "output_") + key);
+  if (has("unavailable") || !directionAvailable(leg, input)) return null;
   const s = leg.sample;
   const loss = directionLoss(leg, input);
   const mbps = currentBitrate(leg, input);
-  const rtt = observedRTT(s, input);
-  const highRtt = rtt != null && rtt >= threshold;
+  const rtt = currentRTT(leg, input);
+  const highRtt = has("rtt") || (rtt != null && rtt >= threshold);
   const connected = input ? s.src_connected : s.dst_connected;
   const offline = s.fault_code === (input ? "UPSTREAM_OFFLINE" : "DOWNSTREAM_OFFLINE");
   const degraded = s.fault_code === (input ? "UPSTREAM_DEGRADED" : "DOWNSTREAM_DEGRADED");
+  const previous = offline && !connected && !has("waiting") && !has("interruption") ? successfulConnections(s, input) : undefined;
+  const interrupted = has("interruption") || (previous ?? 0) > 0;
+  const waiting = has("waiting") || previous === 0;
+  const absent = interrupted ? "连接中断" : waiting ? (input ? "等待推流" : "待拉流") :
+    has("idle") ? "已连接无流量" : offline ? (connected ? "无流量" : "未连接") : "";
+  // Only the node knows which configured quality threshold was reached.
+  const quality = has("quality");
+  const retrans = quality ? srtRetransCount(s, input) : null;
+  const dropped = loss.drops || has("drop") || has("group_drop");
   const flags = [
-    offline && (connected ? "无流量" : input ? "未连接" : leg.target_addr ? "未连接" : "待拉流"),
-    loss.drops && `弃包 ${loss.drops}`,
+    absent,
+    dropped && (loss.drops ? `弃包 ${loss.drops}` : "最终弃包"),
     loss.lost && `检测丢失 ${loss.lost} 包 (${loss.percent(loss.lost)})`,
-    highRtt && `RTT ${rtt.toFixed(0)} ms`,
-    degraded && "链路波动",
+    retrans && `重传 ${retrans} 包`,
+    quality && !loss.lost && !retrans && "丢包或重传异常",
+    highRtt && (rtt == null ? "RTT 偏高" : `RTT ${rtt.toFixed(0)} ms`),
+    has("latency_risk") && "时延余量风险",
+    has("path") && "成员路径异常",
   ].filter(Boolean);
-  const tone: MetricTone = loss.drops || (offline && input) ? "crit" : flags.length ? "warn" : "active";
-  const text = flags.join(" · ") || (!connected ? "未连接" :
+  if (degraded && (!observations || !flags.length)) flags.push("链路波动");
+  const tone: MetricTone = dropped || interrupted || (offline && input && !waiting) ? "crit" : flags.length ? "warn" : "active";
+  const text = flags.join(" · ") || (s.fault_code === "IDLE_EXPECTED_OFF" ? "待机" : !connected ? "未连接" :
     [mbps != null && `${mbps.toFixed(2)} Mb/s`, rtt != null && `${rtt.toFixed(0)} ms`].filter(Boolean).join(" · ") || "N/A");
   // Input Lost already has its own visible metric. Output has no separate wall column.
-  const issue = offline || degraded || loss.drops || highRtt || ((!input || !loss.denominator) && loss.lost);
-  return { loss, mbps, rtt, highRtt, text, tone, issue: issue ? text : "" };
+  const issue = absent || degraded || quality || dropped || highRtt || has("latency_risk") || has("path") ||
+    ((!input || !loss.denominator) && loss.lost);
+  return { loss, mbps, rtt, highRtt, text, tone, waiting, interrupted, issue: issue ? text : "" };
 }
 
-export function wallRouteTelemetry(leg: LegLiveView, enabled: boolean, liveUnavailable: boolean, highRttMs: number) {
+export function wallRouteTelemetry(leg: LegLiveView, group: SignalGroupLiveView, liveUnavailable: boolean, highRttMs: number) {
   const s = leg.sample;
-  const stopped = s.fault_code === "STREAM_STOPPED" || s.fault_code === "CLOUD_PROCESS_DOWN";
-  const unavailable = !enabled ? "已停止" : liveUnavailable ? "实时遥测中断" :
+  const observations = group.enabled && !liveUnavailable ? currentObservations(leg) : undefined;
+  const stopped = s.fault_code === "CLOUD_PROCESS_DOWN" || observations?.has("relay_interruption");
+  const unavailable = !group.enabled ? "已停止" : liveUnavailable ? "实时遥测中断" :
     !leg.node_online || s.fault_code === "NODE_UNREACHABLE" ? "节点遥测不可达" :
-    stopped ? "引擎未运行" : s.stats_stale || s.fault_code === "STATS_STALE" ? "遥测过期" :
+    s.stats_stale || s.stats_status === "stale" || s.fault_code === "STATS_STALE" ? "遥测过期" :
+    !isLiveSample(leg) ? "遥测未知" :
+    s.fault_code === "STREAM_STOPPED" || observations?.has("planned_stop") ? "已停止" :
+    observations?.has("relay_inactive") || (!group.expected_active && stopped) ? "待机" :
+    stopped ? "引擎未运行" :
     // NO_NATIVE_STATS can describe just one direction on a fresh, valid node.
-    !currentAvailable(leg) || (s.fault_code === "NO_NATIVE_STATS" && s.process_state !== "running") ? "遥测未知" : "";
-  const ingress = unavailable ? null : linkReading(leg, true, highRttMs);
-  const egress = unavailable ? null : linkReading(leg, false, highRttMs);
+    !currentAvailable(leg) || observations?.has("telemetry_unavailable") ? "遥测未知" : "";
+  const idle = unavailable === "已停止" || unavailable === "待机";
+  const ingress = unavailable ? null : linkReading(leg, true, highRttMs, observations);
+  const egress = unavailable ? null : linkReading(leg, false, highRttMs, observations);
   const failures = s.app_send_errs ?? 0;
   const waiting = s.queue_drop_classes?.waiting_pkts ?? 0;
   const drops = Math.max(0, (s.app_queue_drops ?? 0) - waiting);
@@ -73,12 +95,19 @@ export function wallRouteTelemetry(leg: LegLiveView, enabled: boolean, liveUnava
     s.app_rx_errors && `接收失败 ${s.app_rx_errors}`,
     s.app_connect_errors && `出站连接失败 ${s.app_connect_errors}`,
   ].filter(Boolean).join(" · ");
-  const relayIssue = unavailable ? "" : relayErrors ||
-    (s.fault_code === "APP_EGRESS_ERROR" ? s.fault_summary || "转发异常" : "");
+  const relayIssue = unavailable ? "" : [
+    relayErrors,
+    observations?.has("relay_io") && !failures && !s.app_rx_errors && !s.app_connect_errors && "收发接口异常",
+    observations?.has("relay_queue") && !drops && "队列丢弃",
+    (observations?.has("relay_udp") || s.fault_code === "CLOUD_UDP_BUF_DROP") && "UDP 缓冲异常",
+    (observations?.has("relay_restart") || s.fault_code === "CLOUD_PROCESS_RESTARTED") && "引擎重启",
+  ].filter(Boolean).join(" · ") || (s.fault_code === "APP_EGRESS_ERROR" ? s.fault_summary || "转发异常" : "");
+  const relayCritical = !!relayIssue && !!(relayErrors || observations?.has("relay_queue") ||
+    observations?.has("relay_io") || s.fault_code === "APP_EGRESS_ERROR");
   const relay = relayIssue || (waiting ? `待拉流丢弃 ${waiting}` :
     s.app_sent_pkts != null ? `本机已提交 ${s.app_sent_pkts} 条` :
     s.app_send_errs != null && s.app_queue_drops != null ? "发送失败 0 · 队列丢弃 0" : "N/A");
-  const diagnostic = legTone(leg);
+  const diagnostic = ingress?.waiting && s.fault_code === "UPSTREAM_OFFLINE" ? "warn" : legTone(leg);
   const flags = [
     ingress?.issue && "入站 " + ingress.issue,
     relayIssue && "转发 " + relayIssue,
@@ -86,32 +115,52 @@ export function wallRouteTelemetry(leg: LegLiveView, enabled: boolean, liveUnava
     !ingress && "入站遥测未知", !egress && "出站遥测未知",
   ].filter(Boolean);
   const fallback = diagnostic === "warn" || diagnostic === "crit" ? s.fault_summary || s.fault_code : "";
-  const additional = !unavailable && fallback && (!flags.length ||
-    !["NO_NATIVE_STATS", "DOWNSTREAM_OFFLINE", "UPSTREAM_OFFLINE", "DOWNSTREAM_DEGRADED", "UPSTREAM_DEGRADED", "APP_EGRESS_ERROR"].includes(s.fault_code))
+  const pathCovered = s.fault_code === "PATH_MEMBER_DEGRADED" && (observations?.has("input_path") || observations?.has("output_path"));
+  const additional = !unavailable && !pathCovered && fallback && (!flags.length ||
+    !["NO_NATIVE_STATS", "DOWNSTREAM_OFFLINE", "UPSTREAM_OFFLINE", "DOWNSTREAM_DEGRADED", "UPSTREAM_DEGRADED",
+      "APP_EGRESS_ERROR", "CLOUD_UDP_BUF_DROP", "CLOUD_PROCESS_RESTARTED"].includes(s.fault_code))
     ? fallback : "";
-  const issue = !enabled ? "" : unavailable || [...flags, additional].filter(Boolean).join(" · ");
-  const unknown = unavailable ? enabled && unavailable !== "引擎未运行" : !ingress || !egress;
-  const critical = relayIssue || ingress?.tone === "crit" || egress?.tone === "crit" || diagnostic === "crit";
-  const tone: BroadcastTone = !enabled ? "idle" : unavailable ? unknown ? "warn" : "crit" :
+  const issue = idle ? "" : unavailable || [...flags, additional].filter(Boolean).join(" · ");
+  const confirmed = ingress?.issue || egress?.issue || relayIssue;
+  const unknown = unavailable ? !idle && unavailable !== "引擎未运行" : !confirmed && (!ingress || !egress);
+  const critical = relayCritical || ingress?.tone === "crit" || egress?.tone === "crit" || diagnostic === "crit";
+  const tone: BroadcastTone = idle ? "idle" : unavailable ? unknown ? "warn" : "crit" :
     critical ? "crit" : issue ? "warn" : diagnostic;
   const locations = [ingress?.issue && "入", relayIssue && "转", egress?.issue && "出"].filter(Boolean);
   const tag = locations.length > 1 ? locations.join("·") : egress?.issue ? "OUT" :
     ingress?.issue ? "IN" : relayIssue ? "转发" : unknown ? "?" : "!";
-  return { leg, ingress, egress, relay, relayIssue, unavailable, additional, state: { issue, tone, unknown, tag } };
+  const relayTone: MetricTone = relayCritical ? "crit" : relayIssue ? "warn" : "active";
+  const onlyWaiting = !relayIssue && !additional && ingress && egress &&
+    (!ingress.issue || ingress.waiting) && (!egress.issue || egress.waiting);
+  const waitingFor = onlyWaiting && ingress.waiting ? "待推流" : onlyWaiting && egress.waiting ? "待拉流" : "";
+  return { leg, ingress, egress, relay, relayTone, unavailable, additional, state: { issue, tone, unknown, tag, waitingFor } };
 }
 
 type RouteTelemetry = ReturnType<typeof wallRouteTelemetry>;
 
-export function wallGroupStatus(group: SignalGroupLiveView, primary: RouteTelemetry, backup: RouteTelemetry) {
+export function wallGroupStatus(group: SignalGroupLiveView, primary: RouteTelemetry | undefined, backup?: RouteTelemetry) {
   const base = groupStatusMeta(group);
-  if (base.tone === "idle") return base;
+  if (!primary || !group.enabled || group.severity === "STOPPED") return base;
   const { state: a } = primary;
-  const { state: b } = backup;
-  if (!a.issue && !b.issue) return base;
-  if (!b.issue) return base.tone === "ok" ? { label: a.unknown ? "主路遥测未知" : "主路异常", tone: "warn" as const } : base;
-  if (base.label === "待拉流" && primary.leg.sample.fault_code === "DOWNSTREAM_OFFLINE" &&
-      backup.leg.sample.fault_code === "DOWNSTREAM_OFFLINE" && a.tone !== "crit" && b.tone !== "crit" &&
-      !primary.ingress?.highRtt && !backup.ingress?.highRtt && !a.unknown && !b.unknown) return base;
+  const b = backup?.state;
+  if (!a.issue && !b?.issue) {
+    if (a.tone === "idle" && (!b || b.tone === "idle")) return { label: "待机", tone: "idle" as const };
+    return base;
+  }
+  if (a.waitingFor && (!b || b.waitingFor === a.waitingFor)) return { label: a.waitingFor, tone: "warn" as const };
+  if (!b) {
+    if (primary.egress?.interrupted) return { label: "出站中断", tone: "crit" as const };
+    if (a.unknown || base.tone === "ok" || base.tone === "idle" || base.label === "待拉流") {
+      return { label: a.unknown ? "遥测未知" : "线路异常", tone: a.tone };
+    }
+    return base;
+  }
+  if (!b.issue) {
+    if (a.waitingFor) return { label: "主路" + a.waitingFor, tone: "warn" as const };
+    if (a.unknown) return { label: base.tone === "ok" ? "主路遥测未知" : "遥测未知", tone: "warn" as const };
+    return base.tone === "ok" || base.tone === "idle" ? { label: "主路异常", tone: "warn" as const } : base;
+  }
+  if (!a.issue && b.waitingFor) return { label: "备路" + b.waitingFor, tone: "warn" as const };
   if (a.unknown && b.unknown) return { label: "主备遥测未知", tone: "warn" as const };
   const label = b.unknown ? "备路遥测未知" : a.issue ? "主备异常" : "备路异常";
   return { label, tone: base.tone === "crit" ? "crit" as const : "warn" as const };
@@ -128,11 +177,11 @@ export function LiveRouteSummary({ readings, selected, onSelect }: {
       <span>最近采样 · 发送端 → VPS → 接收端</span>
       {readings.length > 1 && <span className="ml-auto">点击线路查看下方详情</span>}
     </div>
-    {readings.map(({ leg, ingress, egress, relay, relayIssue, unavailable, additional, state }) => {
+    {readings.map(({ leg, ingress, egress, relay, relayTone, unavailable, additional, state }) => {
       const role = leg.role === "primary" ? "主路" : leg.role === "backup" ? "备路" : "单路";
       const cells = [
         { label: "入站", text: ingress?.text, tone: ingress?.tone },
-        { label: "转发", text: relay, tone: relayIssue ? "crit" as const : "active" as const },
+        { label: "转发", text: relay, tone: relayTone },
         { label: "出站", text: egress?.text, tone: egress?.tone },
       ];
       return <button type="button" key={JSON.stringify([leg.node_id, leg.channel_id])}
@@ -183,7 +232,7 @@ function RouteRow({ route }: { route: RouteTelemetry }) {
       </div>
     </th>
     <Metric name="bitrate" value={mbps == null ? null : `${mbps.toFixed(2)} Mb/s`}
-      tone={mbps != null && mbps < 0.1 && sample.fault_code === "UPSTREAM_OFFLINE" ? "crit" : mbps ? "active" : "idle"} />
+      tone={mbps != null && mbps < 0.1 && sample.fault_code === "UPSTREAM_OFFLINE" && !input?.waiting ? "crit" : mbps ? "active" : "idle"} />
     <Metric name="video" value={videoValue} title={video.tooltip} />
     <Metric name="audio" value={audioValue} title={audio.tooltip} tone={audio.tone === "warn" ? "warn" : "active"} />
     <Metric name="loss" value={loss?.percent(loss.lost) ?? null} tone={loss?.tone}

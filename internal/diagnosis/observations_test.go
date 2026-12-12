@@ -49,6 +49,51 @@ func TestIndependentDiagnosticsPreserveLegacyPriority(t *testing.T) {
 	}
 }
 
+func TestLiveRouteSimultaneousObservations(t *testing.T) {
+	th := config.DefaultNodeConfig().Thresholds
+	for _, tt := range []struct {
+		name string
+		set  func(*model.ChannelSample, *model.HostSample)
+		code model.FaultCode
+		keys []string
+	}{
+		{"send and output retransmits", func(s *model.ChannelSample, _ *model.HostSample) {
+			s.AppSendErrs, s.DstRetrans = 2, 67
+		}, model.FaultAppEgressError, []string{"relay_io", "output_quality"}},
+		{"both retransmit", func(s *model.ChannelSample, _ *model.HostSample) {
+			s.SrcRetrans, s.DstRetrans = 41, 73
+		}, model.FaultUpstreamDegraded, []string{"input_quality", "output_quality"}},
+		{"UDP and input retransmits", func(s *model.ChannelSample, host *model.HostSample) {
+			host.UDPRcvbufErrors, s.BufCapped, s.SrcRetrans = th.UDPBufDropTrigger, true, 54
+		}, model.FaultCloudUDPBufDrop, []string{"relay_udp", "input_quality"}},
+		{"input latency and output retransmits", func(s *model.ChannelSample, _ *model.HostSample) {
+			s.SrcTSBPDMs, s.DstRetrans = 120, 62
+		}, model.FaultUpstreamDegraded, []string{"input_latency_risk", "output_quality"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s := model.ChannelSample{Timestamp: 100, ProcessState: "running", HasNativeStats: true, StatsStatus: "ok",
+				SrcConnected: true, DstConnected: true, SrcMbps: 9, DstMbps: 9, SrcRTTMs: 50, DstRTTMs: 60}
+			host := model.HostSample{}
+			tt.set(&s, &host)
+			ctx := ChannelContext{ExpectedActive: true}
+			DiagnoseSample(&s, host, ctx, th)
+			if s.FaultCode != tt.code || len(s.DiagnosticObservations) != len(tt.keys) {
+				t.Fatalf("fault %s, observations %+v", s.FaultCode, s.DiagnosticObservations)
+			}
+			for _, key := range tt.keys {
+				if got := s.DiagnosticObservations[key]; got.FirstTS != s.Timestamp || got.LastTS != s.Timestamp {
+					t.Fatalf("missing current observation %s: %+v", key, got)
+				}
+			}
+			s.StatsStale = true
+			DiagnoseSample(&s, host, ctx, th)
+			if len(s.DiagnosticObservations) != 1 || s.DiagnosticObservations["telemetry_unavailable"].FirstTS != s.Timestamp {
+				t.Fatalf("stale evidence reused: %+v", s.DiagnosticObservations)
+			}
+		})
+	}
+}
+
 func TestDiagnosticInterruptionEvidence(t *testing.T) {
 	th := config.DefaultNodeConfig().Thresholds
 	ctx := ChannelContext{ExpectedActive: true}

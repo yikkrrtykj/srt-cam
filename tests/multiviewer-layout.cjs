@@ -103,6 +103,140 @@ async function fullScreen(page, count) {
   return geometry(page);
 }
 
+// Match the simultaneous samples in TestLiveRouteSimultaneousObservations.
+// The backup shares a Channel ID with the primary. Only one node has the fault.
+async function checkDiagnosticConsistency(browser, origin, overview) {
+  const cases = [
+    { name: "relay-output", fault: "APP_EGRESS_ERROR", sample: { app_send_errs: 2, dst_retrans: 67 },
+      codes: ["relay_io", "output_quality"], tag: "转·出", evidence: ["转发发送失败 2", "出站重传 67 包"],
+      findings: ["Application I/O Error", "Output Network Degradation"] },
+    { name: "both-retransmit", fault: "UPSTREAM_DEGRADED", sample: { src_retrans: 41, dst_retrans: 73 },
+      codes: ["input_quality", "output_quality"], tag: "入·出", evidence: ["入站重传 41 包", "出站重传 73 包"],
+      findings: ["Input Network Degradation", "Output Network Degradation"] },
+    { name: "udp-input", fault: "CLOUD_UDP_BUF_DROP", sample: { buf_capped: true, src_retrans: 54 },
+      codes: ["relay_udp", "input_quality"], tag: "入·转", evidence: ["入站重传 54 包", "转发UDP 缓冲异常"],
+      findings: ["VPS UDP Errors", "Input Network Degradation"] },
+    { name: "latency-output", fault: "UPSTREAM_DEGRADED", sample: { src_tsbpd_ms: 120, dst_retrans: 62 },
+      codes: ["input_latency_risk", "output_quality"], tag: "入·出", evidence: ["入站时延余量风险", "出站重传 62 包"],
+      findings: ["Input Latency Margin Risk", "Output Network Degradation"] },
+    { name: "stale", fault: "STATS_STALE", sample: { stats_stale: true, app_send_errs: 2, dst_retrans: 67 },
+      codes: ["relay_io", "output_quality"], tag: "?", evidence: ["遥测过期"], hidden: /重传|发送失败/ },
+    { name: "legacy", fault: "DOWNSTREAM_DEGRADED", sample: { dst_retrans: 67 },
+      tag: "OUT", evidence: ["出站链路波动"] },
+    { name: "other-direction-unknown", fault: "NO_NATIVE_STATS",
+      sample: { ingest_stats: { status: "invalid" }, src_retrans: 41, dst_retrans: 73 },
+      codes: ["input_unavailable", "output_quality"], tag: "OUT", evidence: ["入站遥测未知", "出站重传 73 包"],
+      status: "备路异常", hidden: /重传 41/ },
+    { name: "old-span", fault: "HEALTHY", sample: { dst_retrans: 1 }, codes: ["output_quality"],
+      tag: "", evidence: ["出站9.00 Mb/s"], hidden: /重传|波动/ },
+    { name: "legacy-interrupted", fault: "DOWNSTREAM_OFFLINE", sample: { dst_connected: false, dst_mbps: 0, connection_totals: { destination_success: 1 } },
+      tag: "OUT", evidence: ["出站连接中断"], hidden: /待拉流/ },
+    { name: "waiting", fault: "DOWNSTREAM_OFFLINE", sample: { dst_connected: false, dst_mbps: 0, connection_totals: { destination_success: 0 } },
+      codes: ["output_waiting"], tag: "OUT", evidence: ["出站待拉流"], status: "备路待拉流", hidden: /中断/ },
+    { name: "interrupted", fault: "DOWNSTREAM_OFFLINE", sample: { dst_connected: false, dst_mbps: 0, connection_totals: { destination_success: 1 } },
+      codes: ["output_interruption"], tag: "OUT", evidence: ["出站连接中断"], status: "备路异常", hidden: /待拉流/ },
+    { name: "input-waiting", fault: "UPSTREAM_OFFLINE", sample: { src_connected: false, src_mbps: 0 },
+      codes: ["input_waiting"], tag: "IN", evidence: ["入站等待推流"], status: "备路待推流", hidden: /中断/ },
+    { name: "input-interrupted", fault: "UPSTREAM_OFFLINE", sample: { src_connected: false, src_mbps: 0 },
+      codes: ["input_interruption"], tag: "IN", evidence: ["入站连接中断"], status: "备路异常", hidden: /等待推流/ },
+    { name: "connected-idle", fault: "DOWNSTREAM_OFFLINE", sample: { dst_mbps: 0 },
+      codes: ["output_idle"], tag: "OUT", evidence: ["出站已连接无流量"], hidden: /待拉流|中断/ },
+    { name: "planned", fault: "STREAM_STOPPED", sample: { app_send_errs: 1 },
+      codes: ["planned_stop"], tag: "", evidence: ["已停止"], hidden: /中断|发送失败/ },
+    { name: "standby", fault: "IDLE_EXPECTED_OFF", sample: {},
+      tag: "", evidence: ["待机"], hidden: /中断|待拉流/, status: "待机" },
+    { name: "standby-relay", fault: "IDLE_EXPECTED_OFF", sample: { app_send_errs: 2 },
+      codes: ["relay_io"], tag: "转发", evidence: ["转发发送失败 2"], hidden: /中断/, status: "备路异常" },
+    { name: "bonding", fault: "PATH_MEMBER_DEGRADED", sample: {
+      ingest_bonding: { enabled: true, valid: true, group_state: "degraded", members: [], native_group: { supported: false } },
+      src_rtt_ms: 900 },
+      codes: ["input_path"], tag: "IN", evidence: ["入站成员路径异常"], hidden: /RTT 900/ },
+    { name: "wrong-node", fault: "HEALTHY", sample: { node_id: "primary-vps", src_rtt_ms: 911, dst_retrans: 67 },
+      codes: ["output_quality"], tag: "?", evidence: ["遥测未知"], hidden: /重传|911/ },
+  ];
+  const report = [];
+  for (const test of cases) {
+    const data = fixture(overview, 1, true);
+    const group = data.groups[0];
+    const [backup, primary] = group.legs;
+    const ts = Math.floor(Date.now() / 1000);
+    for (const { sample } of group.legs) Object.assign(sample, {
+      ts, src_lost: 0, dst_lost: 0, src_retrans: 0, dst_retrans: 0, src_mbps: 9, dst_mbps: 9,
+      src_rtt_ms: 50, dst_rtt_ms: 60, src_tsbpd_ms: 0, fault_summary: "", diagnostic_observations: undefined,
+    });
+    const role = test.name === "both-retransmit" ? "primary" : "backup";
+    const other = role === "primary" ? "backup" : "primary";
+    if (test.fault === "IDLE_EXPECTED_OFF") {
+      Object.assign(group, { expected_active: false, severity: "IDLE" });
+      for (const { sample } of group.legs) Object.assign(sample, {
+        fault_code: test.fault, src_connected: false, dst_connected: false, src_mbps: 0, dst_mbps: 0, app_sent_pkts: 0,
+      });
+    }
+    Object.assign((role === "primary" ? primary : backup).sample, test.sample, { fault_code: test.fault,
+      diagnostic_observations: test.codes && Object.fromEntries(test.codes.map(code =>
+        [code, { first_ts: test.name === "old-span" ? ts - 60 : ts, last_ts: ts }])),
+    });
+    if (test.name === "planned") group.enabled = false;
+    const { page, requests, errors } = await openWall(browser, origin, data);
+    const tile = page.getByTestId("wall-tile");
+    const row = tile.locator('[data-route="' + role + '"]');
+    const marker = row.getByTestId("wall-route-issue");
+    const tag = (await marker.allTextContents()).join("");
+    assert.equal(tag, test.tag, test.name);
+    const status = await tile.getByTestId("wall-group-status").textContent();
+    if (test.status) assert.equal(status, test.status);
+    const tone = await row.getAttribute("data-tone");
+    if (test.name.endsWith("waiting")) assert.equal(tone, "warn");
+    if (test.name.endsWith("interrupted")) assert.equal(tone, "crit");
+    if (test.name === "standby-relay") {
+      await page.getByTestId("monitor-toolbar").getByRole("button", { name: "异常" }).click();
+      assert.equal(await tile.count(), 1);
+    }
+    assert.equal(await tile.locator('[data-route="' + other + '"]').getByTestId("wall-route-issue").count(), 0);
+    assert.equal(requests.filter(([, path]) => path.startsWith("/api/v1/timeline/")).length, 0);
+    if (test.findings) {
+      await textMatches(tile.getByTestId("wall-group-status"), role === "primary" ? "主路异常" : "备路异常");
+      assert.equal(await row.locator('[data-metric="loss"]').textContent(), "0.00%");
+      await row.screenshot({ path: join(output, "v405-wall-" + test.name + ".png") });
+    }
+    await page.route("**/api/v1/timeline/**", route => route.fulfill({ json: {
+      group, live_group: group, from_ts: ts - 300, to_ts: ts, events: [],
+      legs: group.legs.map(leg => ({ leg, samples: [], host: [] })),
+    } }));
+    await Promise.all([
+      page.waitForRequest(request => request.url().includes("/api/v1/timeline/")),
+      tile.getByRole("button", { name: "详情" }).click(),
+    ]);
+    const routes = page.getByTestId("live-routes");
+    const current = routes.locator('[data-role="' + role + '"]');
+    const cells = await current.evaluate(el => Array.from(el.children, child => child.textContent));
+    for (const text of test.evidence) assert.ok(cells.some(cell => cell.includes(text)), test.name + ": " + cells);
+    if (test.hidden) assert.doesNotMatch(cells.join(" "), test.hidden);
+    if (test.name === "wrong-node") {
+      await current.click();
+      const rtt = page.getByTestId("network-ingress").locator("dl").first().locator("div").filter({ hasText: "RTT" });
+      assert.equal(await rtt.locator("dd").innerText(), "N/A");
+    }
+    assert.doesNotMatch(await routes.locator('[data-role="' + other + '"]').innerText(), /重传|发送失败|余量风险|UDP 缓冲/);
+    if (test.findings) {
+      await routes.screenshot({ path: join(output, "v405-live-" + test.name + ".png") });
+      await current.click();
+      await page.getByRole("tab", { name: "Diagnostics" }).click();
+      const findings = page.getByTestId("fault-diagnostics").locator("p").filter({ hasText: "Current ·" });
+      for (const name of test.findings) await textMatches(findings, name);
+    }
+    const sse = requests.filter(([, path]) => path === "/api/v1/stream").length;
+    const timeline = requests.filter(([, path]) => path.startsWith("/api/v1/timeline/")).length;
+    assert.equal(sse, 1);
+    assert.equal(timeline, 1);
+    assert.deepEqual(errors, []);
+    report.push({ name: test.name, role, tag, status, tone, cells, sse, timeline });
+    await page.close();
+  }
+  await writeFile(join(output, "diagnostic-consistency.json"), JSON.stringify(report, null, 2));
+  console.log("Live diagnostic consistency passed:", report.length);
+}
+
 async function run() {
   await mkdir(output, { recursive: true });
   const origin = await start(process.env.SRT_CAMD, 18896);
@@ -111,6 +245,7 @@ async function run() {
   const browser = await chromium.launch({ channel: "chrome", headless: true });
   const evidence = [];
   try {
+    await checkDiagnosticConsistency(browser, origin, overview);
     for (const count of [1, 3, 6, 9, 10, 16]) {
       const paired = count > 1;
       const data = fixture(overview, count, paired);

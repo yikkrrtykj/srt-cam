@@ -1,8 +1,9 @@
 import type { GroupTimelineResponse, SignalGroupLiveView } from "../types";
+import { isLiveSample } from "./broadcastTelemetry.ts";
 
 function hasRollingSample(leg: SignalGroupLiveView["legs"][number]) {
   const sample = leg.sample;
-  return leg.node_online && !sample.stats_stale && (!sample.stats_status || sample.stats_status === "ok") &&
+  return isLiveSample(leg) && (!sample.stats_status || sample.stats_status === "ok") &&
     Math.abs(leg.clock_skew_ms ?? 0) < 2000 && sample.ts <= Math.floor(Date.now() / 1000) + 2;
 }
 

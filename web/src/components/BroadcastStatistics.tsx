@@ -1,7 +1,7 @@
 import type { ReactNode } from "react";
 import { version as frontendVersion } from "../../package.json";
 import type { BondingGroupStatus, ChannelSample, FaultEvent, LegLiveView, SignalGroupLiveView } from "@/types";
-import { currentAvailable, currentBitrate, directionAvailable, directionalRange, fieldFindings, observedRTT, observedSRTLink, selectedRangeCoverage, streamState, transportRange, type Range, type Tone } from "@/lib/broadcastTelemetry";
+import { currentAvailable, currentBitrate, currentRTT, directionAvailable, directionalRange, fieldFindings, selectedRangeCoverage, streamState, transportRange, type Range, type Tone } from "@/lib/broadcastTelemetry";
 import { relayPercent, summarizeRelay } from "@/lib/relayDisposition";
 
 const colors: Record<Tone, string> = { ok: "text-emerald-300", warn: "text-amber-300", bad: "text-red-400", unknown: "text-[#aab4c3]" };
@@ -71,7 +71,7 @@ function Counter({ value, denominator }: { value: number | null; denominator: nu
 function LinkStats({ leg, input, data }: { leg: LegLiveView; input: boolean; data: ReturnType<typeof directionalRange> }) {
   const s = leg.sample;
   const group = input ? s.ingest_bonding : s.egress_bonding;
-  const fresh = leg.node_online && observedSRTLink(s, input);
+  const fresh = directionAvailable(leg, input) && (input ? s.src_connected : s.dst_connected);
   const single = fresh && !group?.enabled;
   const bandwidth = positive(input ? s.src_link_bw_mbps : s.dst_max_bw_mbps);
   const counts = (value: number | null) => <Counter value={value} denominator={data.denominator} />;
@@ -79,7 +79,7 @@ function LinkStats({ leg, input, data }: { leg: LegLiveView; input: boolean; dat
     <div className="px-3 pt-1 text-[11px] text-[#aab4c3]">Current</div>
     <Rows rows={[
       { label: input ? "Source Address" : "Destination Address", value: fresh ? (input ? s.src_peer_ip : s.dst_peer_ip) || "N/A" : "N/A" },
-      { label: "RTT", value: ms(leg.node_online ? observedRTT(s, input) : null) },
+      { label: "RTT", value: ms(currentRTT(leg, input)) },
       { label: "Latency", value: ms(single ? positive(input ? s.src_tsbpd_ms : s.dst_tsbpd_ms) : null) },
       { label: input ? "Receive Buffer" : "Send Buffer", value: ms(single ? (input ? s.src_buf_ms : s.dst_buf_ms) ?? 0 : null) },
       { label: input ? "Link Bandwidth" : "Max Bandwidth", value: rate(single ? bandwidth : null) },
