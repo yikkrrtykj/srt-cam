@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { currentBitrate, directionalRange, fieldFindings, observedBitrate, observedRTT, relayCoverage, selectedRangeCoverage, streamState, transportRange } from "../web/src/lib/broadcastTelemetry.ts";
+import { currentBitrate, currentObservations, directionalRange, fieldFindings, observedBitrate, observedRTT, relayCoverage, selectedRangeCoverage, streamState, transportRange } from "../web/src/lib/broadcastTelemetry.ts";
 import { historicalFindings } from "../web/src/lib/workbenchHistory.ts";
 import { api, getCachedTimeline, setCachedTimeline } from "../web/src/api.ts";
 import { mergeLiveTimeline, retainFailedTimelineLegs } from "../web/src/lib/rollingTimeline.ts";
@@ -31,6 +31,32 @@ test("connection, streaming, listening, expected standby and unavailable are dis
   assert.equal(streamState({...group, expected_active: false}, leg(sample({fault_code: "IDLE_EXPECTED_OFF"})), true).label, "Standby");
   assert.equal(streamState({...group, enabled: false}, leg(sample()), false).label, "Stopped");
   assert.equal(streamState(group, leg(sample(), false), false).label, "Unavailable");
+});
+
+test("only observations on the current route and raw sample become current findings", () => {
+  const span = { first_ts: 10, last_ts: 10 };
+  const stats = sample({ node_id: "vps-2", channel_id: "cam", process_state: "running",
+    diagnostic_observations: { relay_io: span, output_quality: span, input_quality: { first_ts: 8, last_ts: 10 } } });
+  const route = { ...leg(stats), node_id: "vps-2", channel_id: "cam", clock_skew_ms: 3500 };
+  assert.deepEqual([...currentObservations(route).keys()], ["relay_io", "output_quality"]);
+  for (const changes of [{ node_id: "vps-1" }, { channel_id: "other" }, { timeline_bucket: { samples: 1 } },
+    { stats_stale: true }, { stats_status: "invalid" }, { has_native_stats: false }, { ts: 11 }, { fault_code: "STATS_STALE" }]) {
+    assert.equal(currentObservations({ ...route, sample: { ...stats, ...changes } }), undefined, JSON.stringify(changes));
+  }
+  assert.equal(currentObservations({ ...route, node_online: false }), undefined);
+  const partial = { ...stats, fault_code: "NO_NATIVE_STATS", egress_stats: { status: "invalid" },
+    diagnostic_observations: { input_quality: span, output_quality: span, output_unavailable: span, relay_udp: span } };
+  assert.deepEqual([...currentObservations({ ...route, sample: partial }).keys()], ["input_quality", "output_unavailable", "relay_udp"]);
+});
+
+test("range-only observations stay visible in Diagnostics without becoming current faults", () => {
+  const a = sample({ diagnostic_observations: { output_quality: { first_ts: 4, last_ts: 10 } } });
+  const result = findings(a);
+  assert.ok(result.some(f => f.name === "Output Network Degradation" && f.first === 4 && f.last === 10));
+  assert.ok(!result.some(f => f.scope === "Current"));
+  const live = sample({ diagnostic_observations: { output_quality: { first_ts: 10, last_ts: 10 } } });
+  assert.ok(findings(live, []).some(f => f.name === "Output Network Degradation" && f.scope === "Current"));
+  assert.ok(!findings(live, [a], true).some(f => f.scope === "Current"));
 });
 
 test("historical direction graphs leave gaps and retain observed zero bitrate", () => {
@@ -123,6 +149,17 @@ test("rolling replay keeps live samples that arrived before a slower history res
   assert.deepEqual(next.legs[0].samples.map(p => p.ts), [400, 402, 404]);
   assert.deepEqual(next.legs[1].samples.map(p => p.ts), [248]);
   assert.equal(mergeLiveTimeline(next, null, event(404), 300), next);
+});
+
+test("a newer cross-route sample cannot advance the history window or leak into the other route", () => {
+  const backup = { node_id: "vps-2", channel_id: "cam" };
+  const server = { group: { id: "g" }, from_ts: 1, to_ts: 10, legs: [{ leg: backup, samples: [sample(backup)] }] };
+  for (const change of [{ node_id: "vps-1" }, { channel_id: "other" }, { timeline_bucket: { samples: 5 } },
+    { fault_code: "STATS_STALE" }, { stats_stale: true }]) {
+    const stats = sample({ ...backup, ts: 12, diagnostic_observations: { output_quality: { first_ts: 12, last_ts: 12 } }, ...change });
+    const live = { id: "g", legs: [{ ...backup, ...leg(stats) }] };
+    assert.equal(mergeLiveTimeline(server, null, live, 10), server, JSON.stringify(change));
+  }
 });
 
 test("simultaneous disconnects and a connected but idle receiver do not share a verdict", () => {

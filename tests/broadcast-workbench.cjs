@@ -82,6 +82,8 @@ async function run() {
       const output = page.getByTestId("network-egress");
       await page.waitForResponse(r => r.url().includes("/api/v1/timeline/"), { timeout: 200 }).catch(() => {});
       await card.waitFor();
+      assert.equal(await findings.count(), 0, name + " should keep detailed faults in Diagnostics");
+      assert.equal(await page.getByText("Fault Diagnostics", {exact:true}).count(), 0);
       const verifyNow = async (locator, value) => textMatches(locator, value);
       const verified = !["idle", "source-listening", "connected-idle", "restart", "stale", "mismatch", "legacy", "unsupported",
         "history-partial-clean", "history-partial-error"].includes(name);
@@ -94,7 +96,7 @@ async function run() {
         await verifyNow(input, "0.50%");
         await verifyNow(output, "0.10%");
         await verifyNow(page.getByTestId("ingress-ts"), /^N\/A$/);
-        await verifyNow(page.getByTestId("observed-edges"), "Observed Coverage");
+        await verifyNow(page.getByTestId("relay-disposition"), "部分时段");
         await page.getByRole("button", { name: "1小时", exact: true }).click();
         await verifyNow(card.getByTestId("relay-received"), "1,000");
         assert.equal(timelines, 2);
@@ -111,7 +113,6 @@ async function run() {
       if (name === "connected-overflow") {
         await verifyNow(card.getByTestId("relay-connected"), "9");
         await verifyNow(card.getByTestId("relay-failed"), "2");
-        await verifyNow(findings, "Relay Queue Pressure");
       }
       if (name === "opening-and-ending" || name === "owner-waiting" || name === "normal") {
         const requests = timelines;
@@ -128,7 +129,10 @@ async function run() {
           await page.screenshot({ path: join(out, "diagnostics.png"), fullPage: true });
         }
         if (name === "owner-waiting") await verifyNow(tech, "0 + 143,075 → 138,938 + 0 + 0 + 3,625 + 0 + 0 + 512 + 0 + 0");
-        if (name === "normal") await verifyNow(tech, "1 / 0");
+        if (name === "normal") {
+          await verifyNow(tech, "1 / 0");
+          await verifyNow(findings.getByTestId("observed-edges"), "Observed Coverage");
+        }
         await page.getByRole("tab", { name: "实时监看" }).click();
         assert.equal(timelines, requests, "Returning to the workbench reuses range and data");
       }
@@ -152,26 +156,32 @@ async function run() {
         await verifyNow(input.getByTestId("srt-drop-value"), /2\s*N\/A/);
         await verifyNow(output, /Historical Group Drops\s*6/);
         await verifyNow(page.getByTestId("ingress-ts"), name.endsWith("error") ? /^3$/ : /^0$/);
-        await verifyNow(findings, name.endsWith("error") ? "Media Integrity Error" : "已观测数据未见异常，部分时段缺少统计");
+        await verifyNow(page.getByTestId("mpeg-ts"), "Input · 部分");
       }
       if (name === "bonding") {
         await verifyNow(input.getByTestId("srt-drop-value"), "N/A");
         await verifyNow(page.getByTestId("bonding-statistics"), "Path 1");
-        await verifyNow(findings, "Bonding Path Degradation");
       }
-      const expected = { "send-failure": "Relay Send Failure", "input-recovery": "Loss / Retransmission Observed",
+      if (name === "no-decoder") await page.getByText("Remote playback must be verified at the decoder.").waitFor();
+      await page.screenshot({ path: join(out, "fixture-" + name + ".png"), fullPage: true });
+      const expected = { "connected-overflow": "Relay Queue Pressure", "bonding": "Bonding Path Degradation",
+        "history-partial-error": "Media Integrity Error", "history-partial-clean": "已观测数据未见异常，部分时段缺少统计",
+        "send-failure": "Relay Send Failure", "input-recovery": "Loss / Retransmission Observed",
         "input-drop": "Input Network Degradation", "output-drop": "Output Network Degradation",
         "input-rtt": "Input Network Degradation", "output-buffer": "Output Network Degradation",
         "input-ts": "Media Integrity Error", "output-ts": "Media Integrity Error", "receiver-disconnect": "Destination Disconnected",
         "source-interrupt": "Source Stream Interruption", "stale": "Insufficient Telemetry", "connected-idle": "Connected · No Media" };
+      const priorQueries = timelines;
+      await page.getByRole("tab", {name: "Diagnostics"}).click();
+      await page.getByTestId("technical-diagnostics").getByTestId("fault-diagnostics").waitFor();
       if (expected[name]) await verifyNow(findings, expected[name]);
       if (name === "multiple") {
         await verifyNow(findings, "Input Network Degradation");
         await verifyNow(findings, "Output Network Degradation");
       }
       if (name === "input-recovery" || name === "idle" || name === "source-listening") assert.equal(await findings.locator(".text-red-400").count(), 0);
-      if (name === "no-decoder") await page.getByText("Remote playback must be verified at the decoder.").waitFor();
-      await page.screenshot({ path: join(out, "fixture-" + name + ".png"), fullPage: true });
+      assert.equal(timelines, priorQueries, name + " must reuse the loaded evidence");
+      assert.equal(subscriptions, 1);
       assert.deepEqual(errors, [], name);
       await page.close();
       console.log("Broadcast browser fixture passed:", name);

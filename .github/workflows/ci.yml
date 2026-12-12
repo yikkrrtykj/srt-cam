@@ -87,6 +87,10 @@ jobs:
           PLAYWRIGHT_PACKAGE="$RUNNER_TEMP/srt-browser/node_modules/playwright" \
             SRT_CAMD=/tmp/srt-camd SRT_V402_CAMD=/tmp/srt-camd-v402 \
             WORKBENCH_EVIDENCE="$RUNNER_TEMP/workbench-evidence/owner-ux" node tests/owner-ux-qualification.cjs
+          build_before v404 7cec74724a60b3eea133aefd865b9c79c39b73c2
+          PLAYWRIGHT_PACKAGE="$RUNNER_TEMP/srt-browser/node_modules/playwright" \
+            SRT_CAMD=/tmp/srt-camd SRT_V404_CAMD=/tmp/srt-camd-v404 \
+            WORKBENCH_EVIDENCE="$RUNNER_TEMP/workbench-evidence/multiviewer" node tests/multiviewer-layout.cjs
       - name: Compare one-hour and 24-hour SQLite queries on this runner
         if: github.event_name == 'push'
         shell: bash
@@ -117,10 +121,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
       - name: Install build dependencies & Haivision libsrt 1.5.4 (ENABLE_BONDING=ON)
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq build-essential cmake pkg-config libssl-dev tclsh
+          sudo apt-get install -y -qq build-essential cmake pkg-config libssl-dev tclsh ffmpeg
           git clone --depth 1 --branch v1.5.4 https://github.com/Haivision/srt.git /tmp/srt
           cmake -S /tmp/srt -B /tmp/srt/build \
             -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
@@ -143,6 +150,18 @@ jobs:
       - name: Measure live SRT recovery across RTT and random loss profiles
         working-directory: engine
         run: RUSTFLAGS="-D warnings" cargo test --test integration_test qualification_delay_and_loss_matrix -- --ignored --nocapture
+      - name: Qualify six software SRT paths across two real Peer API nodes
+        run: |
+          CGO_ENABLED=0 go build -o "$RUNNER_TEMP/srt-camd-two-node" ./cmd/srt-camd
+          python3 tests/two-node-srt.py --camd "$RUNNER_TEMP/srt-camd-two-node" \
+            --engine engine/target/release/srt-engine --single-core --output "$RUNNER_TEMP/two-node-srt"
+      - name: Preserve two-node Peer API and receiver evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: two-node-srt
+          path: ${{ runner.temp }}/two-node-srt
+          if-no-files-found: ignore
       - name: Smoke-check the paired load harness
         env:
           SRT_BENCH_CHANNELS: 2
@@ -180,10 +199,10 @@ jobs:
         env:
           HISTORY_BRANCH: ${{ github.head_ref || github.ref_name }}
         run: |
-          if [[ "$HISTORY_BRANCH" == perf/v4.0.3-history-query || "$HISTORY_BRANCH" == feat/v4.0.4-broadcast-statistics ]]; then
+          if [[ "$HISTORY_BRANCH" == perf/v4.0.3-history-query || "$HISTORY_BRANCH" == feat/v4.0.4-broadcast-statistics || "$HISTORY_BRANCH" == feat/v4.0.5-redundant-multiviewer ]]; then
             export SRT_HISTORY_RESOURCE_DIR="$RUNNER_TEMP/history-resource"
           fi
-          if [[ "$HISTORY_BRANCH" == feat/v4.0.4-broadcast-statistics ]]; then
+          if [[ "$HISTORY_BRANCH" == feat/v4.0.4-broadcast-statistics || "$HISTORY_BRANCH" == feat/v4.0.5-redundant-multiviewer ]]; then
             npm install --prefix "$RUNNER_TEMP/srt-history-browser" --no-audit --no-fund playwright@1.56.1
             export PLAYWRIGHT_PACKAGE="$RUNNER_TEMP/srt-history-browser/node_modules/playwright"
             export SRT_COMPARE_CONTROL_PLANE=ed087fb26fdd2b020e6c73ac0cb612e079608fd2

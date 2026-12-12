@@ -150,7 +150,7 @@ async function verifyFont(page) {
   const {nodeId} = await cdp.send("DOM.querySelector", {nodeId:root.nodeId,selector:'[data-testid="network-ingress"] header span'});
   assert.ok(nodeId, "SRT direction Chinese label is available for font audit");
   const {fonts} = await cdp.send("CSS.getPlatformFontsForNode", {nodeId});
-  assert.ok(fonts.some(f => /CJK|WenQuanYi|Microsoft YaHei|SimSun/i.test(f.familyName) && f.glyphCount >= 2), JSON.stringify(fonts));
+  assert.ok(fonts.some(f => /CJK|Noto Sans SC|WenQuanYi|Microsoft YaHei|SimSun/i.test(f.familyName) && f.glyphCount >= 2), JSON.stringify(fonts));
   await cdp.detach();
   return fonts;
 }
@@ -177,6 +177,8 @@ async function run() {
       await textMatches(page.getByTestId("network-ingress"), "385");
       await textMatches(page.getByTestId("ingress-ts"), /^0$/);
       await page.getByTestId("transmission-charts").locator("canvas").first().waitFor();
+      assert.equal(await page.getByTestId("fault-diagnostics").count(), 0);
+      assert.equal(await page.getByText("Fault Diagnostics", { exact: true }).count(), 0);
       assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth <= window.innerWidth+1));
       if(width===1920) {
         fonts = await verifyFont(page);
@@ -214,6 +216,13 @@ async function run() {
       await workbench(page,candidate);
       const findings=page.getByTestId("fault-diagnostics");
       await textMatches(page.getByTestId("relay-received"), /[\d,]{4,}/);
+      assert.equal(await findings.count(), 0, mode);
+      if (mode==="partial") await textMatches(page.getByTestId("network-egress"), "观测不全");
+      if (mode==="one-sided-ts") await textMatches(page.getByTestId("egress-ts"), /^N\/A$/);
+      const liveBounds = await page.getByTestId("selected-bounds").innerText();
+      await page.getByRole("tab",{name:"Diagnostics"}).click();
+      await page.getByTestId("technical-diagnostics").getByTestId("fault-diagnostics").waitFor();
+      assert.equal(await page.getByTestId("selected-bounds").innerText(), liveBounds);
       if(mode==="both-rtt") {await textMatches(findings,"Input RTT Elevated");await textMatches(findings,"Output RTT Elevated");}
       if(mode==="relay-output") {await textMatches(findings,"Application I/O Error");await textMatches(findings,"Output RTT Elevated");}
       if(mode==="history-recovered") {
@@ -243,20 +252,15 @@ async function run() {
         await textMatches(findings,"Bonding Path Degradation");
         await textMatches(findings,"Input Group Drops");
       }
-      if(mode==="diagnostics") {
-        await page.getByRole("tab",{name:"Diagnostics"}).click();
-        await page.getByTestId("technical-diagnostics").waitFor();
-      }
       if(mode==="history-failure" || mode==="leg-failure") {
         const retained = await page.getByTestId("selected-bounds").innerText();
         await textMatches(findings,"Input RTT Elevated");
         await textMatches(findings,"Output Network Degradation");
+        await page.getByRole("tab",{name:"实时监看"}).click();
         await page.clock.fastForward(60_500);
-        await textMatches(page.getByTestId("history-failed"),"上次成功数据");
+        await textMatches(page.getByTestId("transmission-charts").getByTestId("history-failed"),"上次成功数据");
         assert.equal(await page.getByTestId("selected-bounds").innerText(),retained);
-        await textMatches(findings,"Input RTT Elevated");
-        await textMatches(findings,"Output Network Degradation");
-        assert.equal(await page.getByTestId("full-health").count(),0);
+        assert.equal(await findings.count(), 0);
       }
       await page.screenshot({path:join(out,mode+".png"),fullPage:true});
       if (mode==="history-failure" || mode==="leg-failure") {
@@ -264,6 +268,9 @@ async function run() {
         await page.getByRole("tab",{name:"Diagnostics"}).click();
         await textMatches(page.getByTestId("history-failed"),"上次成功数据");
         assert.equal(await page.getByTestId("selected-bounds").innerText(),retained);
+        await textMatches(findings,"Input RTT Elevated");
+        await textMatches(findings,"Output Network Degradation");
+        assert.equal(await page.getByTestId("full-health").count(),0);
         await textMatches(page.getByTestId("relay-coverage")," – ");
         await page.screenshot({path:join(out,mode+"-diagnostics.png"),fullPage:true});
       }

@@ -228,6 +228,15 @@ export function DiagnosisPanel({ group, highRttMs, cleanView, onToggleCleanView,
       )}
       {data && (
         <>
+          {data.legs.map(({ leg, error: legError }) => {
+            const live = data.live_group?.legs.find(l => l.node_id === leg.node_id && l.channel_id === leg.channel_id);
+            const skew = live?.clock_skew_ms ?? 0;
+            if (!legError && Math.abs(skew) < 2000) return null;
+            return <p key={`${leg.node_id}/${leg.channel_id}`} className="text-xs text-amber-300">
+              {leg.role} · {leg.node_id}/{leg.channel_id} · {legError ? `历史不可用 · ${legError}`
+                : `节点时钟偏差约 ${(skew / 1000).toFixed(1)} s，已从同步曲线排除`}
+            </p>;
+          })}
           <SyncedTimeline
             ref={chartRef}
             data={data}

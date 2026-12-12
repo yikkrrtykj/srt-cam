@@ -127,9 +127,10 @@ export const api = {
         body: JSON.stringify({ confirm_channel_id: confirmChannelId }),
       }
     ),
-  channelLogs: (nodeId: string, channelId: string, tail: number, hideStats: boolean) =>
+  channelLogs: (nodeId: string, channelId: string, tail: number, hideStats: boolean, signal?: AbortSignal) =>
     reqJSON<ChannelLogsResponse>(
-      `/api/v1/channels/${encodeURIComponent(nodeId)}/${encodeURIComponent(channelId)}/logs?tail=${tail}&hide_stats=${hideStats ? "1" : "0"}`
+      `/api/v1/channels/${encodeURIComponent(nodeId)}/${encodeURIComponent(channelId)}/logs?tail=${tail}&hide_stats=${hideStats ? "1" : "0"}`,
+      { signal }
     ),
   auditLogs: () => reqJSON<{ entries: AuditEntry[] }>("/api/v1/audit"),
   getAlertConfig: () => reqJSON<AlertConfigView>("/api/v1/alerts/config"),
@@ -202,7 +203,7 @@ function formatAudioChannelsLabel(ch?: string): string {
   return ch!.trim();
 }
 
-function compactResolution(res?: string): string {
+export function compactResolution(res?: string): string {
   const v = (res || "").trim().toLowerCase();
   if (v === "3840x2160") return "4K";
   if (v === "1920x1080") return "1080p";
@@ -387,32 +388,43 @@ export function formatAudioSummary(leg?: LegLiveView): {
 export interface ChannelLossSummary {
   text: string;
   tone: BroadcastTone;
-  lost: number;
-  drops: number;
   detail: string;
 }
 
+export function directionLoss(leg: LegLiveView, input: boolean) {
+  const s = leg.sample;
+  const status = (input ? s.ingest_stats : s.egress_stats)?.status;
+  const available = leg.node_online && usableNative(s) &&
+    (!status || status === "ok" || status === "unsupported");
+  const m = available ? summarizeProtocol([s], input) : null;
+  const lost = m?.lost ?? null;
+  const drops = m?.singleDropped ?? m?.groupDropped ?? null;
+  // A missing packet counter must not turn a positive Lost count into a synthetic 100%.
+  const packets = input ? s.src_protocol_packets : s.dst_protocol_packets;
+  const denominator = (packets ?? 0) > 0 ? m?.denominator ?? null : null;
+  const percent = (value: number | null) =>
+    denominator != null && value != null ? relayPercent(value, denominator) : "N/A";
+  const direction = input ? "Input" : "Output";
+  const detail = `${direction} 检测丢失 ${lost ?? "N/A"} 包 (${percent(lost)}) · 最终弃包 ${drops ?? "N/A"} 包`;
+  const tone: BroadcastTone = drops ? "crit" : lost ? "warn" : denominator && lost === 0 ? "ok" : "idle";
+  return { direction, lost, drops, denominator, percent, detail, tone, group: m?.groupDropped != null };
+}
+
+// Single-route tiles retain the V4.0.4 priority. Never add counters from opposite directions.
 export function channelLossSummary(leg?: LegLiveView): ChannelLossSummary {
-  if (!leg?.node_online || !usableNative(leg.sample)) {
-    return { text: "N/A", tone: "idle", lost: 0, drops: 0, detail: "管理遥测不可达或媒体统计未经验证" };
-  }
-  const pair = [summarizeProtocol([leg.sample], true), summarizeProtocol([leg.sample], false)];
-  const pct = (n: number | null, denominator: number | null) =>
-    n != null && denominator != null ? relayPercent(n, denominator) : "N/A";
-  const directions = pair.map((m, i) => ({ ...m, direction: i === 0 ? "Input" : "Output" }));
-  const detail = directions.map(m => [m.direction, "Lost " + (m.lost ?? "N/A"), pct(m.lost, m.denominator),
-    "Dropped " + (m.singleDropped ?? "N/A"), pct(m.singleDropped, m.denominator),
-    ...(m.groupDropped != null ? ["Group Drops " + m.groupDropped] : [])].join(" ")).join(" · ");
-  const lost = pair.reduce((n, m) => n + (m.lost ?? 0), 0);
-  const drops = pair.reduce((n, m) => n + (m.singleDropped ?? 0) + (m.groupDropped ?? 0), 0);
-  const groupDrop = directions.find(m => (m.groupDropped ?? 0) > 0);
-  if (groupDrop) return { text: groupDrop.direction + " Group " + groupDrop.groupDropped, tone: "crit", lost, drops, detail };
-  const oneDrop = directions.find(m => (m.singleDropped ?? 0) > 0);
-  if (oneDrop) return { text: oneDrop.direction + " " + oneDrop.singleDropped + " (" + pct(oneDrop.singleDropped, oneDrop.denominator) + ")", tone: "crit", lost, drops, detail };
-  const worst = directions.reduce((a, b) => (b.lost ?? 0) / (b.denominator ?? 1) > (a.lost ?? 0) / (a.denominator ?? 1) ? b : a);
-  if (lost > 0) return { text: worst.direction + " " + worst.lost + " (" + pct(worst.lost, worst.denominator) + ")", tone: "warn", lost, drops, detail };
-  const known = pair.every(m => m.denominator != null && m.lost === 0);
-  return { text: known ? "0 (0.00%)" : "N/A", tone: known ? "ok" : "idle", lost, drops, detail };
+  if (!leg) return { text: "N/A", tone: "idle", detail: "最近采样 · SRT 统计不可用" };
+  const pair = [directionLoss(leg, true), directionLoss(leg, false)];
+  const detail = "最近采样 · " + pair.map(m => m.detail).join(" · ");
+  const drop = pair.find(m => m.group && m.drops) ?? pair.find(m => m.drops);
+  if (drop) return {
+    text: drop.group ? `${drop.direction} Group ${drop.drops}` : `${drop.direction} ${drop.drops} (${drop.percent(drop.drops)})`,
+    tone: "crit", detail,
+  };
+  const ratio = (m: typeof pair[number]) => m.denominator ? (m.lost ?? 0) / m.denominator : -1;
+  const worst = pair.filter(m => (m.lost ?? 0) > 0).sort((a, b) => ratio(b) - ratio(a))[0];
+  if (worst) return { text: `${worst.direction} ${worst.lost} (${worst.percent(worst.lost)})`, tone: "warn", detail };
+  const known = pair.every(m => m.tone === "ok");
+  return { text: known ? "0 (0.00%)" : "N/A", tone: known ? "ok" : "idle", detail };
 }
 
 export function resolveNodeHost(nodes: { node_id: string; public_ip: string }[], nodeId: string): string {

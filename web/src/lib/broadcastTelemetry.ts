@@ -6,12 +6,40 @@ import { summarizeRelay } from "./relayDisposition.ts";
 export type Tone = "ok" | "warn" | "bad" | "unknown";
 export type Range = { from: number; to: number };
 
+export function isLiveSample(leg: LegLiveView): boolean {
+  const s = leg.sample;
+  return leg.node_online && !s.timeline_bucket && !s.stats_stale && s.stats_status !== "stale" &&
+    s.fault_code !== "STATS_STALE" && s.fault_code !== "NODE_UNREACHABLE" &&
+    (!s.node_id || s.node_id === leg.node_id) && (!s.channel_id || s.channel_id === leg.channel_id);
+}
+
 export function currentAvailable(leg: LegLiveView): boolean {
-  return leg.node_online && usableNative(leg.sample);
+  const s = leg.sample;
+  return isLiveSample(leg) && usableNative(s) && s.fault_code !== "STREAM_STOPPED" && s.fault_code !== "CLOUD_PROCESS_DOWN" &&
+    (s.process_state === "running" || (!s.process_state && s.fault_code !== "NO_NATIVE_STATS"));
 }
 
 export function directionAvailable(leg: LegLiveView, input: boolean): boolean {
-  return leg.node_online && observedDirection(leg.sample, input);
+  return currentAvailable(leg) && observedDirection(leg.sample, input);
+}
+
+// DiagnoseSample stamps both bounds with the raw sample's own clock. A range
+// rollup, even one ending at that instant, cannot establish a live fault.
+export function currentObservations(leg: LegLiveView) {
+  const s = leg.sample;
+  if (!isLiveSample(leg) || !s.diagnostic_observations || !(s.ts > 0)) return;
+  const findings = new Map<string, Finding>();
+  for (const [code, span] of Object.entries(s.diagnostic_observations)) {
+    if (span?.first_ts !== s.ts || span.last_ts !== s.ts) continue;
+    const finding = observationFinding(code, s);
+    if (!finding) continue;
+    // Process and telemetry state can be known without native media counters.
+    if (!currentAvailable(leg) && !["planned_stop", "relay_inactive", "relay_interruption", "telemetry_unavailable"].includes(code)) continue;
+    if (finding.segment === "SRT Input" && code !== "input_unavailable" && !directionAvailable(leg, true)) continue;
+    if (finding.segment === "SRT Output" && code !== "output_unavailable" && !directionAvailable(leg, false)) continue;
+    findings.set(code, finding);
+  }
+  return findings.size ? findings : undefined;
 }
 
 function observedDirection(s: ChannelSample, input: boolean): boolean {
@@ -26,7 +54,7 @@ export function observedSRTLink(s: ChannelSample, input: boolean): boolean {
 }
 
 export function currentBitrate(leg: LegLiveView, input: boolean): number | null {
-  return leg.node_online ? observedBitrate(leg.sample, input) : null;
+  return currentAvailable(leg) ? observedBitrate(leg.sample, input) : null;
 }
 
 export function observedBitrate(s: ChannelSample, input: boolean): number | null {
@@ -44,10 +72,21 @@ export function observedRTT(s: ChannelSample, input: boolean): number | null {
   return observedSRTLink(s, input) && rtt > 0 ? rtt : null;
 }
 
+export function currentRTT(leg: LegLiveView, input: boolean) {
+  const s = leg.sample;
+  // Bonding exposes member RTTs, not an RTT for the logical media group.
+  const bonding = input ? s.ingest_bonding : s.egress_bonding;
+  return currentAvailable(leg) && !bonding?.enabled ? observedRTT(s, input) : null;
+}
+
+export function successfulConnections(s: ChannelSample, input: boolean) {
+  return input ? s.connection_totals?.source_success : s.connection_totals?.destination_success;
+}
+
 export function streamState(group: SignalGroupLiveView, leg: LegLiveView, input: boolean): { label: string; tone: Tone } {
   const s = leg.sample;
   if (!group.enabled) return { label: "Stopped", tone: "unknown" };
-  if (!leg.node_online) return { label: "Unavailable", tone: "unknown" };
+  if (!isLiveSample(leg)) return { label: "Unavailable", tone: "unknown" };
   if (!group.expected_active && s.fault_code === "IDLE_EXPECTED_OFF") return { label: "Standby", tone: "unknown" };
   if (s.fault_code === "CLOUD_PROCESS_DOWN" || s.fault_code === "STREAM_STOPPED") return { label: "Stopped", tone: group.expected_active ? "bad" : "unknown" };
   if (!directionAvailable(leg, input)) return { label: "Unavailable", tone: "unknown" };
@@ -56,8 +95,7 @@ export function streamState(group: SignalGroupLiveView, leg: LegLiveView, input:
   const mbps = currentBitrate(leg, input);
   if (connected && mbps != null && mbps > 0) return { label: "Streaming", tone: "ok" };
   if (connected) return { label: "Connected", tone: "unknown" };
-  const hasPreviousConnection = (input ? s.connection_totals?.source_success : s.connection_totals?.destination_success) ?? 0;
-  if (hasPreviousConnection > 0) return { label: "Disconnected", tone: group.expected_active ? "bad" : "unknown" };
+  if ((successfulConnections(s, input) ?? 0) > 0) return { label: "Disconnected", tone: group.expected_active ? "bad" : "unknown" };
   return { label: !input && leg.target_addr ? "Disconnected" : "Listening", tone: "unknown" };
 }
 
@@ -163,19 +201,16 @@ export function fieldFindings(group: SignalGroupLiveView, leg: LegLiveView, poin
   const results: Finding[] = [];
   const current = (finding: Finding) => results.push({ ...finding, scope: "Current" });
   const s = leg.sample;
-  const observations = s.diagnostic_observations;
-  if (!historical && leg.node_online && observations && !s.stats_stale && s.stats_status !== "stale") {
-    for (const code of Object.keys(observations)) {
-      const finding = observationFinding(code, s);
-      if (finding) current(finding);
-    }
-  }
-  if (!historical && (!observations || s.stats_stale || s.stats_status === "stale" || !leg.node_online)) {
-    if (!leg.node_online || (!currentAvailable(leg) && !["IDLE_EXPECTED_OFF", "CLOUD_PROCESS_DOWN", "STREAM_STOPPED"].includes(s.fault_code))) {
+  const observations = historical ? undefined : currentObservations(leg);
+  observations?.forEach((finding, code) => {
+    if (group.enabled || code === "planned_stop") current(finding);
+  });
+  if (!historical && !observations) {
+    if (!isLiveSample(leg) || (!currentAvailable(leg) && !["IDLE_EXPECTED_OFF", "CLOUD_PROCESS_DOWN", "STREAM_STOPPED"].includes(s.fault_code))) {
       if (group.enabled) current({ segment: "Telemetry", name: "Insufficient Telemetry", tone: "unknown",
         evidence: leg.node_online ? "本机媒体统计不可用或已过期。" : "VPS 管理遥测不可达。", check: "先确认管理链路和采集时刻，再以解码器画面确认媒体。" });
     }
-    if (leg.node_online && group.enabled && group.expected_active && s.fault_code === "CLOUD_PROCESS_DOWN") {
+    if (isLiveSample(leg) && group.enabled && group.expected_active && s.fault_code === "CLOUD_PROCESS_DOWN") {
       current({ segment: "Relay", name: "Relay Stopped", tone: "bad", evidence: "在播预期下引擎未运行。", check: "检查容器、引擎日志和实例 ID。" });
     }
     if (currentAvailable(leg) && group.enabled && group.expected_active) {
@@ -212,7 +247,7 @@ export function fieldFindings(group: SignalGroupLiveView, leg: LegLiveView, poin
   if (relay.state === "mismatch" || relayBytes.state === "mismatch") results.push({ segment: "Relay", name: "Accounting Mismatch", tone: "bad",
     evidence: "应用媒体消息或字节守恒校验存在差异。", check: "打开 Diagnostics，比较期初、期末、在途和实例记录。" });
 
-  if (!historical && currentAvailable(leg)) {
+  if (!historical && group.enabled && currentAvailable(leg)) {
     for (const g of observations ? [] : [s.ingest_bonding, s.egress_bonding]) {
       if (!g?.enabled || !g.valid || g.group_state !== "degraded") continue;
       current({ segment: g.direction === "ingest" ? "SRT Input" : "SRT Output", name: "Bonding Path Degradation", tone: "warn",

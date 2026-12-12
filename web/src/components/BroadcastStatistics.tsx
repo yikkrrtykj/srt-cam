@@ -1,7 +1,7 @@
 import type { ReactNode } from "react";
 import { version as frontendVersion } from "../../package.json";
 import type { BondingGroupStatus, ChannelSample, FaultEvent, LegLiveView, SignalGroupLiveView } from "@/types";
-import { currentAvailable, currentBitrate, directionAvailable, directionalRange, fieldFindings, observedRTT, observedSRTLink, selectedRangeCoverage, streamState, transportRange, type Range, type Tone } from "@/lib/broadcastTelemetry";
+import { currentAvailable, currentBitrate, currentRTT, directionAvailable, directionalRange, fieldFindings, selectedRangeCoverage, streamState, transportRange, type Range, type Tone } from "@/lib/broadcastTelemetry";
 import { relayPercent, summarizeRelay } from "@/lib/relayDisposition";
 
 const colors: Record<Tone, string> = { ok: "text-emerald-300", warn: "text-amber-300", bad: "text-red-400", unknown: "text-[#aab4c3]" };
@@ -71,7 +71,7 @@ function Counter({ value, denominator }: { value: number | null; denominator: nu
 function LinkStats({ leg, input, data }: { leg: LegLiveView; input: boolean; data: ReturnType<typeof directionalRange> }) {
   const s = leg.sample;
   const group = input ? s.ingest_bonding : s.egress_bonding;
-  const fresh = leg.node_online && observedSRTLink(s, input);
+  const fresh = directionAvailable(leg, input) && (input ? s.src_connected : s.dst_connected);
   const single = fresh && !group?.enabled;
   const bandwidth = positive(input ? s.src_link_bw_mbps : s.dst_max_bw_mbps);
   const counts = (value: number | null) => <Counter value={value} denominator={data.denominator} />;
@@ -79,12 +79,14 @@ function LinkStats({ leg, input, data }: { leg: LegLiveView; input: boolean; dat
     <div className="px-3 pt-1 text-[11px] text-[#aab4c3]">Current</div>
     <Rows rows={[
       { label: input ? "Source Address" : "Destination Address", value: fresh ? (input ? s.src_peer_ip : s.dst_peer_ip) || "N/A" : "N/A" },
-      { label: "RTT", value: ms(leg.node_online ? observedRTT(s, input) : null) },
+      { label: "RTT", value: ms(currentRTT(leg, input)) },
       { label: "Latency", value: ms(single ? positive(input ? s.src_tsbpd_ms : s.dst_tsbpd_ms) : null) },
       { label: input ? "Receive Buffer" : "Send Buffer", value: ms(single ? (input ? s.src_buf_ms : s.dst_buf_ms) ?? 0 : null) },
       { label: input ? "Link Bandwidth" : "Max Bandwidth", value: rate(single ? bandwidth : null) },
     ]} />
-    <div className="border-t border-[#2a303b] px-3 pt-1 text-[11px] text-[#aab4c3]">Selected Range · SRT Protocol</div>
+    <div className="border-t border-[#2a303b] px-3 pt-1 text-[11px] text-[#aab4c3]">Selected Range · SRT Protocol
+      {data.observedSamples < data.totalSamples && <span className={colors.warn}> · 观测不全</span>}
+    </div>
     <Rows rows={[
       { label: input ? "Received Packets" : "Sent Packets", value: count(data.packets) },
       { label: input ? "Received Unique Bytes" : "Sent Unique Bytes", value: bytes(data.bytes) },
@@ -101,7 +103,7 @@ function LinkStats({ leg, input, data }: { leg: LegLiveView; input: boolean; dat
 type Accounting = ReturnType<typeof summarizeRelay>;
 const relayColors = { sent: "#5ba98b", failed: "#e1656b", queue: "#c1924b", flush: "#aaa175", shutdown: "#9165ac", closing: "#5e87ad" };
 
-function RelayStats({ relay, relayBytes, leg }: { relay: Accounting; relayBytes: Accounting; leg: LegLiveView }) {
+function RelayStats({ relay, relayBytes, leg, partial }: { relay: Accounting; relayBytes: Accounting; leg: LegLiveView; partial: boolean }) {
   const s = leg.sample;
   const t = relay.totals;
   const available = relay.available;
@@ -124,7 +126,7 @@ function RelayStats({ relay, relayBytes, leg }: { relay: Accounting; relayBytes:
   const queue = fresh && s.queue_cap != null && s.queue_cap > 0;
   const forward = fresh ? s.engine_latency?.ingest_to_egress : undefined;
   const mismatch = relay.state === "mismatch" || relayBytes.state === "mismatch";
-  return <Section title="Relay Statistics" hint="本机媒体转发统计" scope="Selected Range · Messages" testId="relay-disposition">
+  return <Section title="Relay Statistics" hint="本机媒体转发统计" scope={partial ? "部分时段 · Messages" : "Selected Range · Messages"} testId="relay-disposition">
     <Rows rows={[{ label: "Received Messages", value: count(relay.received), id: "relay-received" }]} />
     {bar && <div data-testid="relay-bar" role="img" aria-label="Local relay disposition proportions" className="mx-3 my-1.5 flex h-2 overflow-hidden rounded-sm">
       {groups.map(({ key, value }) => value != null && value > 0 && <span key={key} style={{ width: (value / available) * 100 + "%", background: relayColors[key] }} />)}
@@ -164,7 +166,10 @@ function TransportStats({ leg, input, output, technical }: { leg: LegLiveView; i
   const tsLock = (s: typeof a) => s ? s.has_ts_lock ? "Locked" : "No Lock" : "N/A";
   return <Section title="MPEG-TS Statistics" scope="Selected Range · TS Packets" testId="mpeg-ts">
     <table className="workbench-table">
-      <thead><tr><th scope="col">Metric</th><th scope="col">Input</th><th scope="col">Output</th></tr></thead>
+      <thead><tr><th scope="col">Metric</th>
+        <th scope="col">Input{input.partial && input.observations > 0 && <span className={colors.warn}> · 部分</span>}</th>
+        <th scope="col">Output{output.partial && output.observations > 0 && <span className={colors.warn}> · 部分</span>}</th>
+      </tr></thead>
       <tbody>
         {rows.map(([label, left, right]) => <tr key={label}><th scope="row">{label}</th>
           <td data-testid={label === "Continuity Errors" ? "ingress-ts" : undefined} className={label.endsWith("Errors") && (left ?? 0) > 0 ? "text-red-400" : ""}>{count(left)}</td>
@@ -206,8 +211,18 @@ function BondingStats({ group, input, drops, available }: { group?: BondingGroup
   </div>;
 }
 
-interface Props { group: SignalGroupLiveView; leg: LegLiveView; points: ChannelSample[]; relayPoints: ChannelSample[]; range?: Range; loadedRange?: Range; cadence?: number; events: FaultEvent[]; historical: boolean; technical: boolean; historyFailed: boolean; }
-export function BroadcastStatistics({ group, leg, points, relayPoints, range, loadedRange, cadence, events, historical, technical, historyFailed }: Props) {
+interface Props { group: SignalGroupLiveView; leg: LegLiveView; points: ChannelSample[]; relayPoints: ChannelSample[]; range?: Range; loadedRange?: Range; cadence?: number; events: FaultEvent[]; historical: boolean; technical: boolean; historyFailed: boolean; comparison?: boolean; }
+
+export function HistoryStatus({ loadedRange, historyFailed }: Pick<Props, "loadedRange" | "historyFailed">) {
+  const bounds = loadedRange ? time(loadedRange.from * 1000) + " – " + time(loadedRange.to * 1000) : "";
+  return <span className="inline-flex flex-wrap items-baseline gap-x-3 gap-y-0.5 text-xs tabular-nums text-[#aab4c3]">
+    {bounds && <span data-testid="selected-bounds">统计时段 · {bounds}</span>}
+    {!bounds && !historyFailed && <span>等待历史统计</span>}
+    {historyFailed && <strong data-testid="history-failed" className={colors.warn}>{bounds ? "历史读取失败 · 保留所示范围的上次成功数据" : "历史读取失败 · 无已保留数据"}</strong>}
+  </span>;
+}
+
+export function BroadcastStatistics({ group, leg, points, relayPoints, range, loadedRange, cadence, events, historical, technical, historyFailed, comparison }: Props) {
   const input = directionalRange(points, true);
   const output = directionalRange(points, false);
   const a = transportRange(points, true);
@@ -218,55 +233,53 @@ export function BroadcastStatistics({ group, leg, points, relayPoints, range, lo
   const evidenceRange = loadedRange ?? range;
   const coverage = selectedRangeCoverage(evidenceRange, relay, input, output, cadence, historyFailed);
   const s = leg.sample;
-  const bounds = loadedRange ? time(loadedRange.from * 1000) + " – " + time(loadedRange.to * 1000) : "";
-  const historyStatus = <>
-    {bounds && <span data-testid="selected-bounds" className={colors.unknown}>Selected Range · {bounds}</span>}
-    {!bounds && !historyFailed && <span className={colors.unknown}>等待历史统计</span>}
-    {historyFailed && <strong data-testid="history-failed" className={colors.warn}>{bounds ? "历史读取失败 · 保留所示范围的上次成功数据" : "历史读取失败 · 无已保留数据"}</strong>}
-  </>;
-  if (technical) return <div className="grid min-w-0 gap-2 xl:grid-cols-2" data-testid="technical-diagnostics">
-    <div className="flex flex-wrap items-baseline gap-x-3 gap-y-0.5 px-1 text-xs xl:col-span-2">{historyStatus}</div>
-    <TechnicalDetails leg={leg} relay={relay} relayBytes={relayBytes} />
-    <TransportStats leg={leg} input={a} output={b} technical />
-  </div>;
 
-  const findings = fieldFindings(group, leg, points, input, output, a, b, relay, relayBytes, historical, events, evidenceRange);
-  const hasObservedMedia = a.observations > 0 || b.observations > 0 || (relay.received ?? 0) > 0 || (input.packets ?? 0) > 0 || (output.packets ?? 0) > 0;
-  const tsPartial = hasObservedMedia && (a.partial || b.partial || a.observations === 0 || b.observations === 0);
-  const noErrorsInObservedTS = (a.observations > 0 && a.partial && !a.errors) || (b.observations > 0 && b.partial && !b.errors);
-  const healthy = coverage.full && !tsPartial && hasObservedMedia && !findings.length;
-  const idle = !historical && fresh && s.src_mbps === 0 && s.dst_mbps === 0;
-  return <div className="space-y-2" data-testid="broadcast-statistics">
-    <Section title="Fault Diagnostics" scope={historical ? "Selected Range" : "Current / Selected Range"} testId="fault-diagnostics">
-      <div className="space-y-1 px-3 py-1.5 text-xs leading-relaxed">
-        <div className="flex flex-wrap items-baseline gap-x-3 gap-y-0.5">
-          {healthy && <strong data-testid="full-health" className={colors.ok}>Observed media · No reported errors</strong>}
-          {!findings.length && !healthy && <span className={colors.unknown}>{idle ? "No media at the observed points" :
-            !coverage.hasData ? "Insufficient Telemetry" : "结论仅限已观测范围"}</span>}
-          {historyStatus}
-        </div>
-        {(coverage.edges || coverage.partial || tsPartial) && <p data-testid="partial-data" className={colors.warn}>
-          {coverage.offset && !coverage.partial && !tsPartial ? "Boundary Offset" : "Partial Data"}
-          {coverage.edges && <span data-testid="observed-edges"> · Observed Coverage {time(relay.from)} – {time(relay.to)}</span>}
-          {coverage.partial && input.observedSamples < input.totalSamples && " · Input 观测不足"}
-          {coverage.partial && output.observedSamples < output.totalSamples && " · Output 观测不足"}
-          {tsPartial && !a.observations && " · Input MPEG-TS 暂无观测"}
-          {tsPartial && !b.observations && " · Output MPEG-TS 暂无观测"}
-          {noErrorsInObservedTS && " · MPEG-TS 已观测数据未见异常，部分时段缺少统计"}
-        </p>}
-        {findings.map(({ segment, name, tone, evidence, check, scope, first, last, timeSource, incidentId }) => <p key={[segment, name, scope, timeSource, incidentId].join("/")} className="text-[#c7d0dd]">
-          <strong className={colors[tone]}>{segment} · {name}</strong><span> · {severityLabels[tone]} ·{" "}
-            {scope === "Current" ? "Current · " + time(s.sampled_at_ms || s.ts * 1000) : first != null ?
-              (timeSource === "incident" ? "Recorded incident" : timeSource === "legacy" ? "Legacy observation" : "Observed sample") +
-              " · " + time(first * 1000) + (last == null ? " · 无恢复记录" : last === first ? "" : " → " + time(last * 1000)) :
-              "Selected Range total"} · {evidence} · {check}</span>
-        </p>)}
+  if (technical) {
+    const findings = fieldFindings(group, leg, points, input, output, a, b, relay, relayBytes, historical, events, evidenceRange);
+    const hasObservedMedia = a.observations > 0 || b.observations > 0 || (relay.received ?? 0) > 0 || (input.packets ?? 0) > 0 || (output.packets ?? 0) > 0;
+    const tsPartial = hasObservedMedia && (a.partial || b.partial || a.observations === 0 || b.observations === 0);
+    const noErrorsInObservedTS = (a.observations > 0 && a.partial && !a.errors) || (b.observations > 0 && b.partial && !b.errors);
+    const healthy = coverage.full && !tsPartial && hasObservedMedia && !findings.length;
+    const idle = !historical && fresh && s.src_mbps === 0 && s.dst_mbps === 0;
+    return <div className="grid min-w-0 gap-2 xl:grid-cols-2" data-testid="technical-diagnostics">
+      <div className="min-w-0 xl:col-span-2">
+        <Section title="Fault Diagnostics" scope={historical ? "Selected Range" : "Current / Selected Range"} testId="fault-diagnostics">
+          <div className="space-y-1 px-3 py-1.5 text-xs leading-relaxed">
+            <div className="flex flex-wrap items-baseline gap-x-3 gap-y-0.5">
+              {healthy && <strong data-testid="full-health" className={colors.ok}>Observed media · No reported errors</strong>}
+              {!findings.length && !healthy && <span className={colors.unknown}>{idle ? "No media at the observed points" :
+                !coverage.hasData ? "Insufficient Telemetry" : "结论仅限已观测范围"}</span>}
+              <HistoryStatus loadedRange={loadedRange} historyFailed={historyFailed} />
+            </div>
+            {(coverage.edges || coverage.partial || tsPartial) && <p data-testid="partial-data" className={colors.warn}>
+              {coverage.offset && !coverage.partial && !tsPartial ? "Boundary Offset" : "Partial Data"}
+              {coverage.edges && <span data-testid="observed-edges"> · Observed Coverage {time(relay.from)} – {time(relay.to)}</span>}
+              {coverage.partial && input.observedSamples < input.totalSamples && " · Input 观测不足"}
+              {coverage.partial && output.observedSamples < output.totalSamples && " · Output 观测不足"}
+              {tsPartial && !a.observations && " · Input MPEG-TS 暂无观测"}
+              {tsPartial && !b.observations && " · Output MPEG-TS 暂无观测"}
+              {noErrorsInObservedTS && " · MPEG-TS 已观测数据未见异常，部分时段缺少统计"}
+            </p>}
+            {findings.map(({ segment, name, tone, evidence, check, scope, first, last, timeSource, incidentId }) => <p key={[segment, name, scope, timeSource, incidentId].join("/")} className="break-words border-t border-[#252a33] pt-1 text-[#c7d0dd]">
+              <strong className={colors[tone]}>{segment} · {name}</strong><span> · {severityLabels[tone]} ·{" "}
+                {scope === "Current" ? "Current · " + time(s.sampled_at_ms || s.ts * 1000) : first != null ?
+                  (timeSource === "incident" ? "Recorded incident" : timeSource === "legacy" ? "Legacy observation" : "Observed sample") +
+                  " · " + time(first * 1000) + (last == null ? " · 无恢复记录" : last === first ? "" : " → " + time(last * 1000)) :
+                  "Selected Range total"} · {evidence}</span> <span className="text-[#aab4c3]">{check}</span>
+            </p>)}
+          </div>
+        </Section>
       </div>
-    </Section>
-    <div className="grid min-w-0 gap-2 lg:grid-cols-2 2xl:grid-cols-4">
+      <TechnicalDetails leg={leg} relay={relay} relayBytes={relayBytes} />
+      <TransportStats leg={leg} input={a} output={b} technical />
+    </div>;
+  }
+
+  return <div className="broadcast-stats space-y-2" data-testid="broadcast-statistics">
+    <div className={`broadcast-metrics grid min-w-0 gap-2 lg:grid-cols-2 ${comparison ? "" : "2xl:grid-cols-4"}`}>
       <LinkStats leg={leg} input data={input} />
       <LinkStats leg={leg} input={false} data={output} />
-      <RelayStats leg={leg} relay={relay} relayBytes={relayBytes} />
+      <RelayStats leg={leg} relay={relay} relayBytes={relayBytes} partial={relay.state === "incomplete" || (coverage.edges && !coverage.offset)} />
       <TransportStats leg={leg} input={a} output={b} technical={false} />
     </div>
     {(s.ingest_bonding?.enabled || s.egress_bonding?.enabled) && <Section title="Bonding Statistics" scope="Native Group / Separate Member Paths" testId="bonding-statistics">

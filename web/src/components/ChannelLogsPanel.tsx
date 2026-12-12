@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Copy, RefreshCw, Search } from "lucide-react";
 import { toast } from "sonner";
 import type { ChannelLogsResponse, SignalGroupLiveView } from "@/types";
@@ -25,30 +25,40 @@ export function ChannelLogsPanel({ group, legIdx }: Props) {
   const [tail, setTail] = useState(300);
   const [hideStats, setHideStats] = useState(true);
   const [keyword, setKeyword] = useState("");
-  const [data, setData] = useState<ChannelLogsResponse | null>(null);
+  const [response, setData] = useState<ChannelLogsResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
 
   const safeIdx = legIdx < group.legs.length ? legIdx : 0;
   const activeLeg = group.legs[safeIdx];
+  const request = useRef<AbortController | null>(null);
+  const data = response && response.node_id === activeLeg?.node_id && response.channel_id === activeLeg?.channel_id
+    ? response : null;
 
   async function loadLogs() {
     if (!activeLeg) return;
+    request.current?.abort();
+    const controller = new AbortController();
+    request.current = controller;
     setLoading(true);
     setError("");
     try {
-      const res = await api.channelLogs(activeLeg.node_id, activeLeg.channel_id, tail, hideStats);
-      setData(res);
+      const res = await api.channelLogs(activeLeg.node_id, activeLeg.channel_id, tail, hideStats, controller.signal);
+      if (res.node_id !== activeLeg.node_id || res.channel_id !== activeLeg.channel_id) {
+        throw new Error("通信记录线路标识不匹配");
+      }
+      if (!controller.signal.aborted) setData(res);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "通信记录读取失败");
+      if (!controller.signal.aborted) setError(err instanceof Error ? err.message : "通信记录读取失败");
     } finally {
-      setLoading(false);
+      if (!controller.signal.aborted) setLoading(false);
     }
   }
 
   useEffect(() => {
     setData(null);
     void loadLogs();
+    return () => request.current?.abort();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeLeg?.node_id, activeLeg?.channel_id, tail, hideStats]);
 

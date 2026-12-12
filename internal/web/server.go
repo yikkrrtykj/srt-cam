@@ -127,11 +127,10 @@ type AlertConfigUpdateFunc func(feishu config.FeishuConfig, thresholds config.Th
 
 // LocalNodeView describes editable metadata for the local node.
 type LocalNodeView struct {
-	NodeID       string `json:"node_id"`
-	DisplayName  string `json:"display_name"`
-	Region       string `json:"region"`
-	PublicIP     string `json:"public_ip"`
-	ClusterToken string `json:"cluster_token"`
+	NodeID      string `json:"node_id"`
+	DisplayName string `json:"display_name"`
+	Region      string `json:"region"`
+	PublicIP    string `json:"public_ip"`
 }
 
 // PeerNodeView describes a configured peer relay server (never returns raw API token).
@@ -188,6 +187,7 @@ type Server struct {
 	onNodesConfigFn NodesConfigUpdateFunc
 	staticFS        fs.FS
 
+	configMu sync.Mutex
 	mu       sync.RWMutex
 	local    model.NodeLiveStatus
 	overview OverviewResponse
@@ -362,20 +362,21 @@ func BuildSignalGroupViews(sheet config.EventSheet, allNodes map[string]model.No
 			}
 
 			legs = append(legs, model.LegLiveView{
-				Role:       leg.Role,
-				NodeID:     leg.NodeID,
-				NodeName:   nodeName,
-				ChannelID:  leg.ChannelID,
-				Mode:       leg.Mode,
-				Carrier:    leg.Carrier,
-				SrcDevice:  leg.SrcDevice,
-				DstDevice:  leg.DstDevice,
-				InPort:     leg.InPort,
-				OutPort:    leg.OutPort,
-				TargetAddr: leg.TargetAddr,
-				NodeOnline: online,
-				Sample:     sample,
-				Host:       hostSample,
+				Role:        leg.Role,
+				NodeID:      leg.NodeID,
+				NodeName:    nodeName,
+				ChannelID:   leg.ChannelID,
+				Mode:        leg.Mode,
+				Carrier:     leg.Carrier,
+				SrcDevice:   leg.SrcDevice,
+				DstDevice:   leg.DstDevice,
+				InPort:      leg.InPort,
+				OutPort:     leg.OutPort,
+				TargetAddr:  leg.TargetAddr,
+				NodeOnline:  online,
+				ClockSkewMs: node.ClockSkewMs,
+				Sample:      sample,
+				Host:        hostSample,
 			})
 		}
 
@@ -469,6 +470,12 @@ func (s *Server) withClusterAuth(next http.HandlerFunc) http.HandlerFunc {
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid cluster token"})
 			return
 		}
+		if target := r.Header.Get(cluster.PeerNodeHeader); target != "" && target != s.cfg.NodeID {
+			writeJSON(w, http.StatusConflict, map[string]string{"error": "peer target node ID mismatch"})
+			return
+		}
+		w.Header().Set(cluster.PeerNodeHeader, s.cfg.NodeID)
+		w.Header().Set(cluster.PeerTimeHeader, strconv.FormatInt(time.Now().UnixMilli(), 10))
 		next(w, r)
 	}
 }
@@ -965,6 +972,8 @@ func (s *Server) handlePutAlertConfig(w http.ResponseWriter, r *http.Request, us
 		return
 	}
 
+	s.configMu.Lock()
+	defer s.configMu.Unlock()
 	s.mu.RLock()
 	nextFeishu := s.cfg.Feishu
 	nextTh := s.cfg.Thresholds
@@ -1097,11 +1106,10 @@ func (s *Server) buildNodesConfigViewLocked() NodesConfigView {
 	}
 	return NodesConfigView{
 		Local: LocalNodeView{
-			NodeID:       s.cfg.NodeID,
-			DisplayName:  s.cfg.DisplayName,
-			Region:       s.cfg.Region,
-			PublicIP:     s.cfg.PublicIP,
-			ClusterToken: s.cfg.ClusterToken,
+			NodeID:      s.cfg.NodeID,
+			DisplayName: s.cfg.DisplayName,
+			Region:      s.cfg.Region,
+			PublicIP:    s.cfg.PublicIP,
 		},
 		Peers: peers,
 	}
@@ -1127,6 +1135,8 @@ func (s *Server) handlePutLocalNode(w http.ResponseWriter, r *http.Request, user
 	region := strings.TrimSpace(body.Region)
 	publicIP := strings.TrimSpace(body.PublicIP)
 
+	s.configMu.Lock()
+	defer s.configMu.Unlock()
 	s.mu.RLock()
 	peers := make([]config.PeerNodeConfig, len(s.cfg.Peers))
 	copy(peers, s.cfg.Peers)
@@ -1183,16 +1193,17 @@ func (s *Server) handleUpsertPeer(w http.ResponseWriter, r *http.Request, user s
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "服务器标识不能与本机相同"})
 		return
 	}
-	if apiURL == "" || (!strings.HasPrefix(apiURL, "http://") && !strings.HasPrefix(apiURL, "https://")) {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "管理地址必须以 http:// 或 https:// 开头"})
+	if err := config.ValidatePeerURL(apiURL); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
 
+	s.configMu.Lock()
+	defer s.configMu.Unlock()
 	s.mu.RLock()
 	displayName := s.cfg.DisplayName
 	region := s.cfg.Region
 	publicIP := s.cfg.PublicIP
-	clusterToken := s.cfg.ClusterToken
 	peers := make([]config.PeerNodeConfig, len(s.cfg.Peers))
 	copy(peers, s.cfg.Peers)
 	onUpdate := s.onNodesConfigFn
@@ -1215,7 +1226,8 @@ func (s *Server) handleUpsertPeer(w http.ResponseWriter, r *http.Request, user s
 		if foundIdx >= 0 && peers[foundIdx].APIToken != "" {
 			token = peers[foundIdx].APIToken
 		} else {
-			token = clusterToken
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请提供远端服务器的 Cluster Token"})
+			return
 		}
 	}
 
@@ -1262,6 +1274,8 @@ func (s *Server) handleDeletePeer(w http.ResponseWriter, r *http.Request, user s
 		return
 	}
 
+	s.configMu.Lock()
+	defer s.configMu.Unlock()
 	s.mu.RLock()
 	displayName := s.cfg.DisplayName
 	region := s.cfg.Region
@@ -1329,9 +1343,10 @@ func (s *Server) handlePeerTimeline(w http.ResponseWriter, r *http.Request) {
 	}
 	hosts, _ := s.store.QueryHostTimeline(r.Context(), s.cfg.NodeID, fromTS, toTS, 900)
 	writeJSON(w, http.StatusOK, cluster.PeerTimelinePayload{
-		NodeID:  s.cfg.NodeID,
-		Channel: chs,
-		Host:    hosts,
+		NodeID:    s.cfg.NodeID,
+		ChannelID: channelID,
+		Channel:   chs,
+		Host:      hosts,
 	})
 }
 
@@ -1342,6 +1357,9 @@ func (s *Server) handlePeerRestart(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024)).Decode(&body); err != nil || body.ChannelID == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request"})
+		return
+	}
+	if !s.allowPeerMediaControl(w, r, body.ChannelID) {
 		return
 	}
 	if s.restartFn == nil {
@@ -1376,6 +1394,9 @@ func (s *Server) handlePeerChannelPower(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "action must be start or stop"})
 		return
 	}
+	if !s.allowPeerMediaControl(w, r, body.ChannelID) {
+		return
+	}
 	if s.powerFn == nil {
 		writeJSON(w, http.StatusNotImplemented, map[string]string{"error": "power control not configured"})
 		return
@@ -1400,6 +1421,22 @@ func (s *Server) handlePeerChannelPower(w http.ResponseWriter, r *http.Request) 
 	})
 	s.triggerRefresh()
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) allowPeerMediaControl(w http.ResponseWriter, r *http.Request, channelID string) bool {
+	if r.Header.Get(cluster.PeerNodeHeader) != s.cfg.NodeID {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "peer target node ID required"})
+		return false
+	}
+	for _, group := range s.events.Get().SignalGroups {
+		for _, leg := range group.Legs {
+			if leg.NodeID == s.cfg.NodeID && leg.ChannelID == channelID {
+				return true
+			}
+		}
+	}
+	writeJSON(w, http.StatusNotFound, map[string]string{"error": "media channel not configured on this node"})
+	return false
 }
 
 func (s *Server) handleChannelLogs(w http.ResponseWriter, r *http.Request, _ string) {
@@ -1465,6 +1502,7 @@ func (s *Server) handlePeerLogs(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 		return
 	}
+	w.Header().Set(cluster.PeerChannelHeader, channelID)
 	writeJSON(w, http.StatusOK, map[string]string{"raw": raw})
 }
 
@@ -1513,6 +1551,7 @@ func (s *Server) handleChannelThumbnail(w http.ResponseWriter, r *http.Request, 
 
 func (s *Server) handlePeerThumbnail(w http.ResponseWriter, r *http.Request) {
 	channelID := r.URL.Query().Get("channel_id")
+	w.Header().Set(cluster.PeerChannelHeader, channelID)
 	if channelID == "" || s.thumbnailFn == nil {
 		w.WriteHeader(http.StatusNoContent)
 		return

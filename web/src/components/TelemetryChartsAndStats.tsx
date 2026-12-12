@@ -1,17 +1,19 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import * as echarts from "echarts";
-import type { ChannelSample, GroupTimelineResponse, SignalGroupLiveView } from "@/types";
+import type { ChannelSample, GroupTimelineResponse, LegLiveView, SignalGroupLiveView } from "@/types";
 import { api, formatTime, getCachedTimeline, setCachedTimeline } from "@/api";
 import { cn } from "@/lib/utils";
 import { mergeLiveTimeline, retainFailedTimelineLegs } from "@/lib/rollingTimeline.ts";
-import { BroadcastStatistics } from "@/components/BroadcastStatistics";
+import { BroadcastStatistics, HistoryStatus, StreamOverview } from "@/components/BroadcastStatistics";
 import { observedBitrate, observedRTT, observedSRTLink } from "@/lib/broadcastTelemetry";
 import { srtSingleDropCount, srtGroupDropCount, srtLostCount, srtRetransCount } from "@/lib/historicalTelemetry";
+import { wallRoutes } from "@/components/WallDualTelemetry";
 
 interface Props {
   group: SignalGroupLiveView;
   legIdx: number;
   technical: boolean;
+  compare?: boolean;
   liveUnavailable: boolean;
 }
 
@@ -130,7 +132,7 @@ function calcRateAndFpsAxes(samples: ChannelSample[]): {
   };
 }
 
-export function TelemetryChartsAndStats({ group, legIdx, technical, liveUnavailable }: Props) {
+export function TelemetryChartsAndStats({ group, legIdx, technical, compare = false, liveUnavailable }: Props) {
   const [windowSec, setWindowSec] = useState(5 * 60);
   const [customRange, setCustomRange] = useState<{ from: number; to: number } | null>(null);
   const scopeKey = [group.id, windowSec, customRange?.from, customRange?.to].join("/");
@@ -160,6 +162,7 @@ export function TelemetryChartsAndStats({ group, legIdx, technical, liveUnavaila
 
   const safeIdx = legIdx < group.legs.length ? legIdx : 0;
   const activeLeg = group.legs[safeIdx];
+  const paired = compare ? wallRoutes(group) : undefined;
 
   // Initial history load + light 60s SQLite reconciliation; live 2s ticks come from SSE below.
   useEffect(() => {
@@ -242,7 +245,7 @@ export function TelemetryChartsAndStats({ group, legIdx, technical, liveUnavaila
   }, [timeline, activeLeg, group.id, loadedScope, scopeKey]);
 
   useEffect(() => {
-    if (technical) {
+    if (technical || paired) {
       leftInstRef.current?.dispose();
       rightInstRef.current?.dispose();
       leftInstRef.current = null;
@@ -525,6 +528,7 @@ export function TelemetryChartsAndStats({ group, legIdx, technical, liveUnavaila
     activeLegHistory,
     windowSec,
     technical,
+    Boolean(paired),
     customRange,
     showRtt,
     showDstRtt,
@@ -541,14 +545,34 @@ export function TelemetryChartsAndStats({ group, legIdx, technical, liveUnavaila
   const responseRange = loadedScope === scopeKey && timeline?.group.id === group.id
     ? { from: timeline.from_ts, to: timeline.to_ts } : undefined;
   const selected = customRange ?? responseRange;
-  const loadedRange = activeLegHistory?.error ? activeLegHistory.retained_range : responseRange;
-  const events = activeLegHistory?.retained_events ?? (responseRange ? timeline?.events ?? [] : []);
-  const relayRange = loadedRange ?? selected;
-  const points = activeLegHistory?.samples ?? [];
-  const relayPoints = relayRange ? points.filter((p) => {
-    const bounds = p.relay_interval_bounds;
-    return !bounds || (bounds.from_ms >= relayRange.from * 1000 && bounds.to_ms < (relayRange.to + 1) * 1000);
-  }) : [];
+  const currentLeg = (leg: LegLiveView) => liveUnavailable ? {
+    ...leg, sample: { ...leg.sample, stats_status: "stale" as const, stats_stale: true },
+  } : leg;
+
+  function routeData(leg: LegLiveView) {
+    const history = responseRange ? timeline?.legs.find(l =>
+      l.leg.node_id === leg.node_id && l.leg.channel_id === leg.channel_id) : undefined;
+    // A returned group range only covers the routes actually present in that response.
+    const loadedRange = history && (history.error ? history.retained_range : responseRange);
+    const events = history?.retained_events ?? (responseRange ? timeline?.events ?? [] : []);
+    const relayRange = loadedRange ?? selected;
+    const points = history?.samples ?? [];
+    const relayPoints = relayRange ? points.filter((p) => {
+      const bounds = p.relay_interval_bounds;
+      return !bounds || (bounds.from_ms >= relayRange.from * 1000 && bounds.to_ms < (relayRange.to + 1) * 1000);
+    }) : [];
+    return {
+      group, leg: currentLeg(leg), points, relayPoints, range: selected, loadedRange, events,
+      cadence: history?.sample_interval_sec, historical: customRange !== null, technical,
+      comparison: Boolean(paired), historyFailed: historyFailed || Boolean(history?.error || (responseRange && !history)),
+    };
+  }
+  const single = paired ? null : routeData(activeLeg);
+  const chartNotice = single && !single.loadedRange && (
+    <div className="pointer-events-none absolute inset-0 flex items-center justify-center text-[11.5px] text-[#aab4c3]">
+      {single.historyFailed ? "历史曲线不可用" : "正在加载曲线数据..."}
+    </div>
+  );
 
   const legendBtn = (on: boolean, color: string, label: string, onClick: () => void) => (
     <button
@@ -591,14 +615,17 @@ export function TelemetryChartsAndStats({ group, legIdx, technical, liveUnavaila
           </div>
 
           <RangePicker onChange={setCustomRange} />
-          <span className="tabular pb-2 text-[11px] text-[#6B7485]">
+          {!paired && <span className="tabular pb-2 text-[11px] text-[#6B7485]">
             {activeLeg.src_device || "发端"} → {activeLeg.node_id} (:{activeLeg.in_port} / :
             {activeLeg.out_port}) → {activeLeg.dst_device || "收端"}
-          </span>
+          </span>}
         </div>
 
-        {!technical && <section aria-label="Transmission Charts" data-testid="transmission-charts">
-        <h3 className="px-3 pt-2 text-[13px] font-semibold text-[#edf1f6]">Transmission Charts</h3>
+        {!technical && single && <section aria-label="Transmission Charts" data-testid="transmission-charts">
+        <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 px-3 pt-2">
+          <h3 className="text-[13px] font-semibold text-[#edf1f6]">Transmission Charts</h3>
+          <HistoryStatus loadedRange={single.loadedRange} historyFailed={single.historyFailed} />
+        </div>
         <div className="grid grid-cols-1 lg:grid-cols-2 divide-y lg:divide-y-0 lg:divide-x divide-[#1E222B]">
           {/* Left Chart */}
           <div className="min-w-0 p-2">
@@ -613,11 +640,7 @@ export function TelemetryChartsAndStats({ group, legIdx, technical, liveUnavaila
             </div>
             <div className="relative w-full h-[154px]">
               <div ref={leftChartRef} className="w-full h-full" />
-              {!timeline && (
-                <div className="pointer-events-none absolute inset-0 flex items-center justify-center text-[11.5px] text-[#6B7485]">
-                  正在加载曲线数据...
-                </div>
-              )}
+              {chartNotice}
             </div>
           </div>
 
@@ -634,22 +657,30 @@ export function TelemetryChartsAndStats({ group, legIdx, technical, liveUnavaila
             </div>
             <div className="relative w-full h-[154px]">
               <div ref={rightChartRef} className="w-full h-full" />
-              {!timeline && (
-                <div className="pointer-events-none absolute inset-0 flex items-center justify-center text-[11.5px] text-[#6B7485]">
-                  正在加载曲线数据...
-                </div>
-              )}
+              {chartNotice}
             </div>
           </div>
         </div>
         </section>}
       </div>
-      <BroadcastStatistics group={group} leg={liveUnavailable ? {
-        ...activeLeg, sample: { ...activeLeg.sample, stats_status: "stale", stats_stale: true },
-      } : activeLeg} points={points} relayPoints={relayPoints}
-        range={selected} loadedRange={loadedRange} events={events}
-        cadence={activeLegHistory?.sample_interval_sec} historical={customRange !== null} technical={technical}
-        historyFailed={historyFailed || Boolean(activeLegHistory?.error)} />
+      {paired ? <div data-testid="route-compare" className="route-compare grid min-w-0 gap-x-3 gap-y-2 xl:grid-cols-2">
+        {([["Primary", paired.primary], ["Backup", paired.backup]] as const).map(([role, leg]) => {
+          const data = routeData(leg);
+          return <section key={role} data-testid="compare-route" data-role={leg.role} className="min-w-0 space-y-2">
+            <div data-testid="compare-overview" className="min-w-0 rounded-md border border-[#292e38] bg-[#111316] px-3 py-2">
+              <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
+                <h2 className="break-all font-semibold">{role} · {leg.node_name || leg.node_id}</h2>
+                <HistoryStatus loadedRange={data.loadedRange} historyFailed={data.historyFailed} />
+              </div>
+              <div className="break-all text-xs text-[#aab4c3]">{leg.node_id} / {leg.channel_id}</div>
+              {leg.clock_skew_ms != null && Math.abs(leg.clock_skew_ms) >= 2000 &&
+                <p className="text-xs text-amber-300">节点时钟偏差约 {(leg.clock_skew_ms / 1000).toFixed(1)} s · 历史沿用节点采样时间</p>}
+              <div className="mt-2"><StreamOverview group={group} leg={data.leg} /></div>
+            </div>
+            <BroadcastStatistics {...data} />
+          </section>;
+        })}
+      </div> : single && <BroadcastStatistics {...single} />}
     </div>
   );
 }

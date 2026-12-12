@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sync"
@@ -191,6 +193,23 @@ func LoadNodeConfig(path string) (NodeConfig, error) {
 	if cfg.NodeID == "" {
 		return cfg, errors.New("node_id must not be empty")
 	}
+	if cfg.PrimaryMonitorURL != "" && !cfg.DemoMode {
+		if err := ValidatePeerURL(cfg.PrimaryMonitorURL); err != nil {
+			return cfg, fmt.Errorf("primary_monitor_url: %w", err)
+		}
+	}
+	seen := map[string]bool{cfg.NodeID: true}
+	for _, peer := range cfg.Peers {
+		if peer.NodeID == "" || seen[peer.NodeID] {
+			return cfg, fmt.Errorf("invalid or duplicate peer node_id %q", peer.NodeID)
+		}
+		seen[peer.NodeID] = true
+		if !cfg.DemoMode {
+			if err := ValidatePeerURL(peer.APIURL); err != nil {
+				return cfg, fmt.Errorf("peer %q: %w", peer.NodeID, err)
+			}
+		}
+	}
 	if cfg.SampleIntervalSec < 1 {
 		cfg.SampleIntervalSec = 2
 	}
@@ -215,6 +234,23 @@ func LoadNodeConfig(path string) (NodeConfig, error) {
 	return cfg, nil
 }
 
+// ValidatePeerURL prevents sending cluster credentials over public plaintext HTTP.
+func ValidatePeerURL(address string) error {
+	u, err := url.Parse(address)
+	if err != nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" ||
+		(u.Scheme != "https" && u.Scheme != "http") {
+		return errors.New("管理地址必须是无账号、查询参数或片段的 HTTPS URL")
+	}
+	if u.Scheme == "https" {
+		return nil
+	}
+	ip, _ := netip.ParseAddr(u.Hostname())
+	if u.Hostname() == "localhost" || ip.IsLoopback() || ip.IsPrivate() {
+		return nil
+	}
+	return errors.New("公网管理地址必须使用 HTTPS；明文 HTTP 仅用于回环或私网 IP")
+}
+
 // SaveNodeConfig atomically writes NodeConfig to disk with 0600 permissions.
 func SaveNodeConfig(path string, cfg NodeConfig) error {
 	if path == "" {
@@ -228,11 +264,17 @@ func SaveNodeConfig(path string, cfg NodeConfig) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+	tmp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".tmp-*")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	defer os.Remove(tmp.Name())
+	_, writeErr := tmp.Write(raw)
+	closeErr := tmp.Close()
+	if err := errors.Join(writeErr, closeErr); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), path)
 }
 
 // DefaultEventSheet returns a clean 10-channel default sheet matching existing srt-cam1..10.
@@ -360,8 +402,12 @@ func validateEventSheetStructure(sheet EventSheet) error {
 			}
 			roleCounts[leg.Role]++
 		}
-		if len(g.Legs) == 2 && (roleCounts["primary"] != 1 || roleCounts["backup"] != 1) {
+		if g.RedundancyType == model.RedundancyDualHardware &&
+			(len(g.Legs) != 2 || roleCounts["primary"] != 1 || roleCounts["backup"] != 1) {
 			return fmt.Errorf("信号「%s」双路配置必须为一主一备（不能同时为主路或同时为备路）", g.Name)
+		}
+		if g.RedundancyType != model.RedundancyDualHardware && len(g.Legs) != 1 {
+			return fmt.Errorf("信号「%s」单路或单机 Bonding 配置只允许一条中转通道", g.Name)
 		}
 	}
 	return nil
@@ -457,7 +503,7 @@ func NewEventStore(path, defaultNodeID string) (*EventStore, error) {
 	if err := json.Unmarshal(data, &sheet); err != nil {
 		return nil, fmt.Errorf("parse event sheet %q: %w", path, err)
 	}
-	if err := validateEventSheetStructure(sheet); err != nil {
+	if err := ValidateEventSheet(sheet); err != nil {
 		return nil, fmt.Errorf("validate event sheet %q: %w", path, err)
 	}
 	return &EventStore{path: path, sheet: sheet}, nil
