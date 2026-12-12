@@ -50,8 +50,9 @@ function fixture(overview, count, paired) {
   return { ...overview, groups, high_rtt_ms: 250 };
 }
 
-async function openWall(browser, origin, overview, size = viewport) {
+async function openWall(browser, origin, overview, size = viewport, clock = false) {
   const page = await browser.newPage({ viewport: size });
+  if (clock) await page.clock.install();
   const requests = [];
   const errors = [];
   page.on("pageerror", error => errors.push(error.message));
@@ -290,7 +291,7 @@ async function run() {
     const [backupLeg, primaryLeg] = live.groups[0].legs;
     Object.assign(backupLeg.sample, { src_lost: 0, dst_lost: 3, app_send_errs: 1 });
     Object.assign(primaryLeg.sample, { src_lost: 0, dst_lost: 500, dst_rtt_ms: 899 });
-    const comparison = await openWall(browser, origin, live);
+    const comparison = await openWall(browser, origin, live, viewport, true);
     const first = comparison.page.getByTestId("wall-tile").first();
     await textMatches(first.getByTestId("wall-group-status"), "主备异常");
     await textMatches(first.locator('[data-route="primary"] [data-metric="loss"]'), "0.00%");
@@ -326,11 +327,42 @@ async function run() {
     assert.equal(await livePrimary.getAttribute("aria-pressed"), "true");
     await textMatches(comparison.page.getByTestId("network-ingress"), "197.0 ms");
     await comparison.page.getByTestId("transmission-charts").locator("canvas").first().waitFor();
+    const assertCompact = async () => {
+      assert.equal(await comparison.page.getByTestId("fault-diagnostics").count(), 0);
+      assert.equal(await comparison.page.getByText("Fault Diagnostics", { exact: true }).count(), 0);
+      assert.equal(await comparison.page.getByTestId("broadcast-statistics").locator("details, summary").count(), 0);
+    };
+    await assertCompact();
+    const chartHeader = comparison.page.getByTestId("transmission-charts");
+    const bounds = await chartHeader.getByTestId("selected-bounds").innerText();
+    const metricIds = ["network-ingress", "network-egress", "relay-disposition", "mpeg-ts"];
+    const liveGeometry = await comparison.page.evaluate(ids => {
+      const rect = id => document.querySelector('[data-testid="' + id + '"]').getBoundingClientRect();
+      const charts = rect("transmission-charts");
+      return Object.fromEntries(ids.map(id => {
+        const box = rect(id);
+        return [id, { gap: box.top - charts.bottom, bottom: box.bottom }];
+      }));
+    }, metricIds);
+    for (const [id, box] of Object.entries(liveGeometry)) {
+      assert.ok(box.gap >= 0 && box.gap <= 12 && box.bottom <= viewport.height, id + " " + JSON.stringify(box));
+    }
+    await writeFile(join(output, "live-layout.json"), JSON.stringify(liveGeometry, null, 2));
     await routes.screenshot({ path: join(output, "v405-live-detail.png") });
     await comparison.page.screenshot({ path: join(output, "v405-live-routes.png") });
+    const diagnostics = comparison.page.getByTestId("technical-diagnostics");
+    await comparison.page.getByRole("tab", { name: "Diagnostics" }).click();
+    await textMatches(diagnostics.getByTestId("fault-diagnostics"), "Lost Packets 1,200");
+    assert.equal(await diagnostics.getByTestId("selected-bounds").innerText(), bounds);
+    await comparison.page.screenshot({ path: join(output, "v405-diagnostics.png") });
+    await comparison.page.getByRole("tab", { name: "实时监看" }).click();
+    await assertCompact();
     await liveBackup.click();
     assert.equal(await liveBackup.getAttribute("aria-pressed"), "true");
     await textMatches(comparison.page.getByTestId("network-ingress"), "211.0 ms");
+    await comparison.page.getByRole("tab", { name: "Diagnostics" }).click();
+    await textMatches(diagnostics.getByTestId("fault-diagnostics"), "Lost Packets 800");
+    assert.doesNotMatch(await diagnostics.getByTestId("fault-diagnostics").innerText(), /Lost Packets 1,200/);
     assert.ok(comparison.requests.every(([method]) => method === "GET"));
     await comparison.page.getByRole("tab", { name: "主备 Compare" }).click();
     const compare = comparison.page.getByTestId("route-compare");
@@ -339,37 +371,59 @@ async function run() {
     await textMatches(compare.locator('[data-role="primary"]'), "VPS-A");
     await compare.locator('[data-role="backup"]').getByTestId("network-egress").waitFor();
     await comparison.page.screenshot({ path: join(output, "v405-compare.png"), fullPage: true });
-    assert.equal(historyRequests, 1, "realtime, route selection and Compare share one history request");
+    assert.equal(historyRequests, 1, "realtime, route selection, Diagnostics and Compare share one history request");
+    const primaryOverview = compare.locator('[data-role="primary"]').getByTestId("compare-overview");
+    const backupOverview = compare.locator('[data-role="backup"]').getByTestId("compare-overview");
     const alignment = [];
     async function checkAlignment(scenario) {
+      await assertCompact();
       for (const width of [1920, 1440, 1280]) {
         await comparison.page.setViewportSize({ width, height: 1080 });
-        const offsets = await compare.evaluate(async el => {
+        const offsets = await compare.evaluate(async (el, ids) => {
           await document.fonts.ready;
           await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-          return Object.fromEntries(["fault-diagnostics", "network-ingress", "network-egress", "relay-disposition", "mpeg-ts"].map(id => {
+          return Object.fromEntries(["compare-overview", ...ids].map(id => {
             const [a,b] = el.querySelectorAll('[data-testid="' + id + '"]');
             return [id, Math.abs(a.getBoundingClientRect().top - b.getBoundingClientRect().top)];
           }));
-        });
+        }, metricIds);
         assert.ok(Object.values(offsets).every(diff => diff <= 1), JSON.stringify({ scenario, width, offsets }));
+        const gaps = await compare.getByTestId("compare-route").evaluateAll(routes => routes.map(route =>
+          route.querySelector('[data-testid="network-ingress"]').getBoundingClientRect().top -
+          route.querySelector('[data-testid="compare-overview"]').getBoundingClientRect().bottom));
+        assert.ok(gaps.every(gap => gap >= 0 && gap <= 10), "empty diagnostics row: " + gaps);
         alignment.push({ scenario, width, offsets });
       }
       await comparison.page.setViewportSize(viewport);
     }
     await checkAlignment("normal");
     omitBackup = true;
+    // A periodic refresh retains only the failed route's previous window.
+    const previousBounds = await backupOverview.getByTestId("selected-bounds").innerText();
+    await comparison.page.clock.fastForward(60_500);
+    await textMatches(backupOverview.getByTestId("history-failed"), "上次成功数据");
+    assert.equal(await backupOverview.getByTestId("selected-bounds").innerText(), previousBounds);
+    assert.notEqual(await primaryOverview.getByTestId("selected-bounds").innerText(), previousBounds);
+    assert.equal(await primaryOverview.getByTestId("history-failed").count(), 0);
+    await textMatches(compare.locator('[data-role="backup"]').getByTestId("network-ingress"), "800");
+    await checkAlignment("peer-retained");
+    await comparison.page.screenshot({path:join(output, "v405-compare-retained.png")});
+    // Switching windows cannot carry evidence forward from the previous selection.
     await Promise.all([
       comparison.page.waitForResponse(response => response.url().includes("/api/v1/timeline/")),
       comparison.page.getByRole("button", { name: "15分钟" }).click(),
     ]);
-    await compare.locator('[data-role="backup"]').getByTestId("history-failed").waitFor();
+    await textMatches(backupOverview.getByTestId("history-failed"), "无已保留数据");
+    assert.equal(await backupOverview.getByTestId("selected-bounds").count(), 0);
+    assert.equal(await primaryOverview.getByTestId("history-failed").count(), 0);
+    await textMatches(compare.locator('[data-role="primary"]').getByTestId("network-ingress"), "1,200");
     await checkAlignment("peer-timeout");
     await comparison.page.screenshot({path:join(output, "v405-compare-timeout.png")});
     await writeFile(join(output, "compare-alignment.json"), JSON.stringify(alignment, null, 2));
     omitBackup = false;
     await comparison.page.getByRole("tab", { name: "历史趋势" }).click();
     await comparison.page.getByText("叠加备路曲线").waitFor();
+    await comparison.page.getByText("本路异常记录", {exact:false}).waitFor();
     await comparison.page.screenshot({ path: join(output, "v405-history-compare.png"), fullPage: true });
     omitBackup = true;
     await Promise.all([
@@ -379,6 +433,29 @@ async function run() {
     await textMatches(comparison.page.locator("p"), "历史不可用 · isolated peer timeout");
     await comparison.page.screenshot({ path: join(output, "v405-history-peer-timeout.png"), fullPage: true });
     await comparison.page.close();
+
+    const unavailable = await openWall(browser, origin, live);
+    await unavailable.page.route("**/api/v1/timeline/**", route => {
+      const params = new URL(route.request().url()).searchParams;
+      const from = Number(params.get("from")), to = Number(params.get("to"));
+      if (to - from === 300) return route.fulfill({ status: 503, json: {error: "test unavailable"} });
+      const primary = live.groups[0].legs.find(leg => leg.role === "primary");
+      return route.fulfill({json: {group: live.groups[0], live_group: live.groups[0], from_ts: from, to_ts: to,
+        events: [], legs: [{leg: primary, samples: [{...primary.sample, ts: to}], host: []}] }});
+    });
+    await unavailable.page.getByTestId("wall-tile").first().getByRole("button", {name: "详情"}).click();
+    const charts = unavailable.page.getByTestId("transmission-charts");
+    await textMatches(charts.getByTestId("history-failed"), "无已保留数据");
+    assert.equal(await charts.getByText("历史曲线不可用").count(), 2);
+    assert.equal(await charts.getByText("正在加载曲线数据...").count(), 0);
+    await unavailable.page.getByRole("tab", {name: "主备 Compare"}).click();
+    await unavailable.page.getByRole("button", {name: "15分钟"}).click();
+    const missing = unavailable.page.getByTestId("route-compare");
+    await missing.locator('[data-role="primary"]').getByTestId("selected-bounds").waitFor();
+    await textMatches(missing.locator('[data-role="backup"]').getByTestId("history-failed"), "无已保留数据");
+    assert.equal(await missing.locator('[data-role="backup"]').getByTestId("selected-bounds").count(), 0);
+    assert.deepEqual(unavailable.errors, []);
+    await unavailable.page.close();
 
     const mobile = await openWall(browser, origin, fixture(overview, 3, true), { width: 390, height: 844 });
     assert.ok(await mobile.page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
