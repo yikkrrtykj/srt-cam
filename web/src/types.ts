@@ -126,6 +126,7 @@ export interface ConnectionCounts {
 export interface TimelineLegEvidence {
   single_samples: number;
   comparable_samples: number;
+  idle_samples?: number;
   group_samples: number;
   group_drop_samples: number;
   group_drop_pkts?: number | null;

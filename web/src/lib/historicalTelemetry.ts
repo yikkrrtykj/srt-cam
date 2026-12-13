@@ -20,6 +20,14 @@ function legEvidence(sample: ChannelSample, ingress: boolean): TimelineLegEviden
   const dropped = ingress ? sample.src_dropped : sample.dst_dropped;
   const legacy = !sample.protocol_counters_version && (!status || status === "unsupported");
   const single = !group?.enabled && (status === "ok" || (legacy && legacyPackets > 0));
+  // Match the per-direction SQL evidence. Only a disconnected, zero-traffic
+  // interval can bridge a reconnect without contaminating the denominator.
+  const idle = sample.protocol_counters_version === 1 && !group?.enabled && status === "unavailable" &&
+    (ingress ? sample.src_connected : sample.dst_connected) === false &&
+    [legacyPackets, lost, retrans, dropped, ...(ingress
+      ? [sample.src_protocol_packets, sample.src_bytes, sample.src_belated, sample.src_mbps]
+      : [sample.dst_protocol_packets, sample.dst_bytes, sample.dst_nak_count, sample.dst_mbps]
+    )].every(n => (n ?? 0) === 0);
   const knownSingle = (n: number) => !group?.enabled && (single || n > 0) ? n : null;
   const native = group?.native_group;
   const groupDrop = sample.protocol_counters_version === 1 && group?.enabled && group.valid && native?.supported && native.valid
@@ -27,6 +35,7 @@ function legEvidence(sample: ChannelSample, ingress: boolean): TimelineLegEviden
   return {
     single_samples: Number(single),
     comparable_samples: Number(single && status === "ok" && sample.protocol_counters_version === 1),
+    idle_samples: Number(idle),
     group_samples: Number(group?.enabled === true),
     group_drop_samples: Number(groupDrop != null),
     group_drop_pkts: groupDrop,
@@ -42,6 +51,14 @@ function observedSum(values: (number | null | undefined)[]): number | null {
   return values.reduce<number | null>((acc, value) => value == null ? acc : (acc ?? 0) + value, null);
 }
 
+export function hasSingleCoverage(sample: ChannelSample, evidence: TimelineLegEvidence | undefined): boolean {
+  const bucket = sample.timeline_bucket;
+  return sample.protocol_counters_version === 1 && !!evidence && evidence.group_samples === 0 &&
+    (bucket ? bucket.native_samples === bucket.samples : usableNative(sample)) &&
+    evidence.comparable_samples === evidence.single_samples &&
+    evidence.comparable_samples + (evidence.idle_samples ?? 0) === (bucket?.samples ?? 1);
+}
+
 export function summarizeProtocol(points: ChannelSample[], ingress: boolean) {
   const evidence = points.map(p => legEvidence(p, ingress));
   const total = points.reduce((n, p) => n + (p.timeline_bucket?.samples ?? 1), 0);
@@ -53,28 +70,9 @@ export function summarizeProtocol(points: ChannelSample[], ingress: boolean) {
   const singleDropped = observedSum(evidence.map(e => e?.single_dropped));
   const groupDropped = observedSum(evidence.map(e => e?.group_drop_pkts));
   const belated = observedSum(evidence.map(e => e?.single_belated));
-  const comparableSamples = evidence.reduce((n, e) => n + (e?.comparable_samples ?? 0), 0);
-  const comparable = total > 0 && singleSamples > 0 && comparableSamples === singleSamples &&
-    groupSamples === 0 && !!points[0].instance_id && points.every((p, i) => {
-      const e = evidence[i];
-      const nativeFull = p.timeline_bucket
-        ? p.timeline_bucket.native_samples === p.timeline_bucket.samples
-        : usableNative(p);
-      const legStatus = (ingress ? p.ingest_stats : p.egress_stats)?.status;
-      const legPkts = (ingress ? p.src_protocol_packets : p.dst_protocol_packets) ?? 0;
-      const counterWithoutComparable = (e?.comparable_samples ?? 0) === 0 &&
-        (e?.single_lost != null || e?.single_retrans != null || e?.single_dropped != null ||
-          (!p.timeline_bucket && legPkts > 0));
-      return p.protocol_counters_version === 1 &&
-        p.instance_id === points[0].instance_id &&
-        !p.timeline_bucket?.instance_changed &&
-        nativeFull &&
-        (!p.timeline_bucket ? legStatus !== "stale" : true) &&
-        e != null &&
-        e.group_samples === 0 &&
-        e.comparable_samples === e.single_samples &&
-        !counterWithoutComparable;
-    });
+  const comparable = singleSamples > 0 && !!points[0].instance_id && points.every((p, i) =>
+    p.instance_id === points[0].instance_id && !p.timeline_bucket?.instance_changed &&
+    hasSingleCoverage(p, evidence[i]));
   const packets = points.reduce((n, p, i) =>
     n + ((evidence[i]?.comparable_samples ?? 0) > 0 ? ((ingress ? p.src_protocol_packets : p.dst_protocol_packets) ?? 0) : 0), 0);
   const attempts = packets + (ingress ? lost ?? 0 : 0);

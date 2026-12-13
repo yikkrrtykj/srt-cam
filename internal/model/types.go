@@ -217,8 +217,11 @@ type TSIntervalCounters struct {
 // TimelineLegEvidence holds observed deltas and coverage for one direction.
 // Group drops stay independent of the ordinary SRT counters and the latest group snapshot.
 type TimelineLegEvidence struct {
-	SingleSamples     int    `json:"single_samples"`
-	ComparableSamples int    `json:"comparable_samples"`
+	SingleSamples     int `json:"single_samples"`
+	ComparableSamples int `json:"comparable_samples"`
+	// Only partial v1 single-socket intervals need proof of idle samples.
+	// Nil distinguishes older aggregates from an observed count of zero.
+	IdleSamples       *int   `json:"idle_samples,omitempty"`
 	GroupSamples      int    `json:"group_samples"`
 	GroupDropSamples  int    `json:"group_drop_samples"`
 	GroupDropPkts     *int64 `json:"group_drop_pkts,omitempty"`

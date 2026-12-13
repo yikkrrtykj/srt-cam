@@ -525,6 +525,35 @@ uxHardeningTest("single-socket v1 stream keeps valid percentage denominator acro
 
   const contradictory = { ...idleOrReconnect, src_protocol_packets: 50, src_lost: 3 };
   uxAssert.equal(summarizeProtocol([contradictory, streamingIn], true).denominator, null);
+  for (const extra of [{ src_connected: true }, { src_bytes: 1 }, { src_belated: 1 }, { src_packets: 1 },
+    { src_mbps: 1 }, { ingest_stats: { status: "invalid" } }, { ingest_stats: undefined }]) {
+    const raw = [{ ...idleOrReconnect, ...extra }, streamingIn];
+    uxAssert.equal(directionalRange(raw, true).denominator, null, JSON.stringify(extra));
+    uxAssert.equal(directionalRange(raw, false).denominator, 36560);
+  }
+  uxAssert.equal(directionalRange([{ ...idleOrReconnect, dst_nak_count: 1 }, streamingIn], false).denominator, null);
+});
+
+test("mixed buckets require directional proof that all noncomparable samples were idle", () => {
+  const valid = { single_samples: 2, comparable_samples: 2, group_samples: 0, group_drop_samples: 0,
+    single_lost: 4, single_retrans: 2, single_dropped: 0 };
+  const partial = { ...valid, single_samples: 1, comparable_samples: 1, single_lost: 14 };
+  for (const input of [true, false]) {
+    for (const idle of [undefined, 0]) {
+      const unknown = { ...partial, idle_samples: idle };
+      const bucket = sample({ src_protocol_packets: 1000, dst_protocol_packets: 1000,
+        src_bytes: 1316000, dst_bytes: 1316000,
+        timeline_bucket: { samples: 2, native_samples: 2,
+          ingest_evidence: input ? unknown : valid, egress_evidence: input ? valid : unknown } });
+      const range = directionalRange([bucket], input);
+      assert.equal(range.denominator, null);
+      assert.equal(range.packets, null);
+      assert.equal(range.bytes, null);
+      assert.equal(range.lost, 14);
+      assert.equal(range.partial, true);
+      assert.equal(directionalRange([bucket], !input).denominator, input ? 1000 : 1004);
+    }
+  }
 });
 
 uxHardeningTest("pure single-socket v1 bucket with brief reconnect preserves packets, bytes, and denominator", () => {
@@ -548,6 +577,7 @@ uxHardeningTest("pure single-socket v1 bucket with brief reconnect preserves pac
       ingest_evidence: {
         single_samples: 28,
         comparable_samples: 28,
+        idle_samples: 2,
         group_samples: 0,
         group_drop_samples: 0,
         single_lost: 237,
@@ -558,6 +588,7 @@ uxHardeningTest("pure single-socket v1 bucket with brief reconnect preserves pac
       egress_evidence: {
         single_samples: 28,
         comparable_samples: 28,
+        idle_samples: 2,
         group_samples: 0,
         group_drop_samples: 0,
         single_lost: 0,

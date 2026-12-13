@@ -10,6 +10,7 @@ const cases = [
   "input-recovery", "input-drop", "output-drop", "input-rtt", "output-buffer", "input-ts", "output-ts", "source-interrupt",
   "receiver-disconnect", "opening-and-ending", "history-group", "bonding", "multiple", "history-partial-clean",
   "history-partial-error", "history-mixed", "legacy", "unsupported", "restart", "mismatch", "large", "stale", "no-decoder",
+  "history-reconnect", "history-invalid-counters",
 ];
 
 async function run() {
@@ -147,6 +148,21 @@ async function run() {
           await verifyNow(input, /Historical Group Drops\s*25/);
           await verifyNow(output, /Historical Group Drops\s*25/);
         }
+      }
+      if (name === "history-reconnect" || name === "history-invalid-counters") {
+        await page.getByRole("button", { name: "24小时", exact: true }).click();
+        await verifyNow(card.getByTestId("relay-received"), "1,000");
+        if (name === "history-reconnect") {
+          await verifyNow(input, /Received Packets\s*37,509/);
+          await verifyNow(input, /Lost Packets\s*237\s*0\.63%/);
+          await verifyNow(input, /Retransmitted Packets \(RX\)\s*307\s*0\.81%/);
+        } else {
+          await verifyNow(input, /Received Packets\s*N\/A/);
+          await verifyNow(input, /Lost Packets\s*14\s*N\/A/);
+        }
+        await verifyNow(output, /Sent Packets\s*36,560/);
+        await verifyNow(output, /Lost Packets\s*0\s*0\.00%/);
+        assert.equal(timelines, 2);
       }
       if (name === "history-mixed") {
         await verifyNow(input, /Lost Packets\s*13\s*N\/A/);

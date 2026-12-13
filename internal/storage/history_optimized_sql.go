@@ -6,7 +6,7 @@ package storage
 const historyBucketsSQL = `
 WITH bucket_samples AS (
 	SELECT rowid AS sample_row, ts, (ts / ?1) * ?2 AS bucket_ts,
-		has_native_stats, instance_id, src_mbps, dst_mbps, src_rtt_ms, dst_rtt_ms,
+		has_native_stats, instance_id, src_connected, dst_connected, src_mbps, dst_mbps, src_rtt_ms, dst_rtt_ms,
 		src_packets, src_lost, src_retrans, src_dropped, src_belated, src_bytes, src_reconnects,
 		dst_packets, dst_lost, dst_retrans, dst_dropped, dst_nak_count, dst_bytes, dst_reconnects,
 		app_sent_pkts, app_send_errs, app_queue_drops, app_rx_ok_pkts, app_rx_ok_bytes,
@@ -90,6 +90,10 @@ WITH bucket_samples AS (
 		CASE WHEN MIN(contract_version) = MAX(contract_version) THEN MIN(contract_version) ELSE 0 END AS protocol_counters_version,
 		SUM(ingest_single) AS ingest_single_samples,
 		SUM(CASE WHEN ingest_single = 1 AND ingest_status = 'ok' AND contract_version = 1 THEN 1 ELSE 0 END) AS ingest_comparable_samples,
+		COUNT(CASE WHEN ingest_status = 'unavailable' AND native_valid AND contract_version = 1 AND ingest_group = 0
+			AND src_connected = 0 AND src_mbps = 0 AND src_packets = 0 AND src_bytes = 0 AND src_lost = 0
+			AND src_retrans = 0 AND src_dropped = 0 AND src_belated = 0 AND COALESCE(json_extract(ext, '$.src_protocol_packets'), 0) = 0
+			THEN 1 END) AS ingest_idle_samples,
 		SUM(CASE WHEN native_valid AND ingest_group = 1 THEN 1 ELSE 0 END) AS ingest_group_samples,
 		COUNT(CASE WHEN native_valid AND contract_version = 1 AND ingest_group = 1 AND ingest_group_drops >= 0 THEN 1 END) AS ingest_group_drop_samples,
 		SUM(CASE WHEN native_valid AND contract_version = 1 AND ingest_group = 1 AND ingest_group_drops >= 0 THEN ingest_group_drops END) AS ingest_group_drop_pkts,
@@ -105,6 +109,10 @@ WITH bucket_samples AS (
 			AND json_extract(ext, '$.ingest_ts.ts_packets') > 0 THEN 1 ELSE 0 END) AS ingest_ts_observed,
 		SUM(egress_single) AS egress_single_samples,
 		SUM(CASE WHEN egress_single = 1 AND egress_status = 'ok' AND contract_version = 1 THEN 1 ELSE 0 END) AS egress_comparable_samples,
+		COUNT(CASE WHEN egress_status = 'unavailable' AND native_valid AND contract_version = 1 AND egress_group = 0
+			AND dst_connected = 0 AND dst_mbps = 0 AND dst_packets = 0 AND dst_bytes = 0 AND dst_lost = 0
+			AND dst_retrans = 0 AND dst_dropped = 0 AND dst_nak_count = 0 AND COALESCE(json_extract(ext, '$.dst_protocol_packets'), 0) = 0
+			THEN 1 END) AS egress_idle_samples,
 		SUM(CASE WHEN native_valid AND egress_group = 1 THEN 1 ELSE 0 END) AS egress_group_samples,
 		COUNT(CASE WHEN native_valid AND contract_version = 1 AND egress_group = 1 AND egress_group_drops >= 0 THEN 1 END) AS egress_group_drop_samples,
 		SUM(CASE WHEN native_valid AND contract_version = 1 AND egress_group = 1 AND egress_group_drops >= 0 THEN egress_group_drops END) AS egress_group_drop_pkts,
@@ -197,11 +205,15 @@ SELECT a.bucket_ts, l.node_id, l.channel_id, l.mode, l.process_state, l.restart_
 			THEN json_object('pending_delta_pkts', a.interval_pending_delta_pkts, 'pending_delta_bytes', a.interval_pending_delta_bytes, 'pkt_imbalance', a.interval_pkt_imbalance, 'byte_imbalance', a.interval_byte_imbalance) END)),
 	a.sample_count, a.native_count, a.app_conservation_samples, l.ts, f.ts, a.changed_instance,
 	json_object('single_samples', a.ingest_single_samples, 'comparable_samples', a.ingest_comparable_samples,
+		'idle_samples', CASE WHEN a.protocol_counters_version = 1 AND a.native_count = a.sample_count
+			AND a.ingest_group_samples = 0 AND a.ingest_comparable_samples < a.sample_count THEN a.ingest_idle_samples END,
 		'group_samples', a.ingest_group_samples, 'group_drop_samples', a.ingest_group_drop_samples,
 		'group_drop_pkts', a.ingest_group_drop_pkts,
 		'single_lost', a.ingest_single_lost, 'single_retrans', a.ingest_single_retrans, 'single_dropped', a.ingest_single_dropped, 'single_belated', a.ingest_single_belated,
 		'ts_observed_samples', a.ingest_ts_observed),
 	json_object('single_samples', a.egress_single_samples, 'comparable_samples', a.egress_comparable_samples,
+		'idle_samples', CASE WHEN a.protocol_counters_version = 1 AND a.native_count = a.sample_count
+			AND a.egress_group_samples = 0 AND a.egress_comparable_samples < a.sample_count THEN a.egress_idle_samples END,
 		'group_samples', a.egress_group_samples, 'group_drop_samples', a.egress_group_drop_samples,
 		'group_drop_pkts', a.egress_group_drop_pkts,
 		'single_lost', a.egress_single_lost, 'single_retrans', a.egress_single_retrans, 'single_dropped', a.egress_single_dropped,
