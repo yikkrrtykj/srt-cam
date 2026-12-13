@@ -53,12 +53,30 @@ export function summarizeProtocol(points: ChannelSample[], ingress: boolean) {
   const singleDropped = observedSum(evidence.map(e => e?.single_dropped));
   const groupDropped = observedSum(evidence.map(e => e?.group_drop_pkts));
   const belated = observedSum(evidence.map(e => e?.single_belated));
-  const comparable = total > 0 && !!points[0].instance_id && points.every((p, i) =>
-    p.protocol_counters_version === 1 &&
-    p.instance_id === points[0].instance_id &&
-    !p.timeline_bucket?.instance_changed &&
-    evidence[i]?.comparable_samples === (p.timeline_bucket?.samples ?? 1));
-  const packets = points.reduce((n, p) => n + ((ingress ? p.src_protocol_packets : p.dst_protocol_packets) ?? 0), 0);
+  const comparableSamples = evidence.reduce((n, e) => n + (e?.comparable_samples ?? 0), 0);
+  const comparable = total > 0 && singleSamples > 0 && comparableSamples === singleSamples &&
+    groupSamples === 0 && !!points[0].instance_id && points.every((p, i) => {
+      const e = evidence[i];
+      const nativeFull = p.timeline_bucket
+        ? p.timeline_bucket.native_samples === p.timeline_bucket.samples
+        : usableNative(p);
+      const legStatus = (ingress ? p.ingest_stats : p.egress_stats)?.status;
+      const legPkts = (ingress ? p.src_protocol_packets : p.dst_protocol_packets) ?? 0;
+      const counterWithoutComparable = (e?.comparable_samples ?? 0) === 0 &&
+        (e?.single_lost != null || e?.single_retrans != null || e?.single_dropped != null ||
+          (!p.timeline_bucket && legPkts > 0));
+      return p.protocol_counters_version === 1 &&
+        p.instance_id === points[0].instance_id &&
+        !p.timeline_bucket?.instance_changed &&
+        nativeFull &&
+        (!p.timeline_bucket ? legStatus !== "stale" : true) &&
+        e != null &&
+        e.group_samples === 0 &&
+        e.comparable_samples === e.single_samples &&
+        !counterWithoutComparable;
+    });
+  const packets = points.reduce((n, p, i) =>
+    n + ((evidence[i]?.comparable_samples ?? 0) > 0 ? ((ingress ? p.src_protocol_packets : p.dst_protocol_packets) ?? 0) : 0), 0);
   const attempts = packets + (ingress ? lost ?? 0 : 0);
   const denominator = comparable && attempts > 0 ? attempts : null;
   return {
