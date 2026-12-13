@@ -89,11 +89,17 @@ async function run() {
       else assert.equal(await card.getByTestId("relay-bar").count(), 0, name);
       assert.equal(await page.getByTestId("broadcast-statistics").locator("details, summary").count(), 0);
       assert.ok(await card.evaluate(node => node.scrollWidth <= node.clientWidth + 1), name + " relay overflow");
+      assert.equal(await page.getByTestId("mpeg-ts").count(), 0, name + ": MPEG-TS hidden from main view");
+      const diagBox = await findings.boundingBox();
+      assert.ok(diagBox && diagBox.height <= 44, name + ": collapsed Fault Diagnostics must be fixed single row, got " + diagBox?.height);
+      const diagToggle = findings.getByTestId("fault-diagnostics-toggle");
+      if (await diagToggle.count()) {
+        if ((await diagToggle.getAttribute("aria-expanded")) !== "true") await diagToggle.click();
+      }
       if (name === "normal") {
         await verifyNow(input, "0.40%");
         await verifyNow(input, "0.50%");
         await verifyNow(output, "0.10%");
-        await verifyNow(page.getByTestId("ingress-ts"), /^N\/A$/);
         await verifyNow(page.getByTestId("observed-edges"), "Observed Coverage");
         await page.getByRole("button", { name: "1小时", exact: true }).click();
         await verifyNow(card.getByTestId("relay-received"), "1,000");
@@ -128,7 +134,10 @@ async function run() {
           await page.screenshot({ path: join(out, "diagnostics.png"), fullPage: true });
         }
         if (name === "owner-waiting") await verifyNow(tech, "0 + 143,075 → 138,938 + 0 + 0 + 3,625 + 0 + 0 + 512 + 0 + 0");
-        if (name === "normal") await verifyNow(tech, "1 / 0");
+        if (name === "normal") {
+          await verifyNow(tech, "1 / 0");
+          await verifyNow(tech.getByTestId("ingress-ts"), /^N\/A$/);
+        }
         await page.getByRole("tab", { name: "实时监看" }).click();
         assert.equal(timelines, requests, "Returning to the workbench reuses range and data");
       }
@@ -151,8 +160,12 @@ async function run() {
         await verifyNow(input, /Lost Packets\s*4\s*N\/A/);
         await verifyNow(input.getByTestId("srt-drop-value"), /2\s*N\/A/);
         await verifyNow(output, /Historical Group Drops\s*6/);
-        await verifyNow(page.getByTestId("ingress-ts"), name.endsWith("error") ? /^3$/ : /^0$/);
-        await verifyNow(findings, name.endsWith("error") ? "Media Integrity Error" : "已观测数据未见异常，部分时段缺少统计");
+        await page.getByRole("tab", { name: "Diagnostics" }).click();
+        const mpegTs = page.getByTestId("mpeg-ts");
+        await mpegTs.waitFor();
+        await verifyNow(mpegTs.getByTestId("ingress-ts"), name.endsWith("error") ? /^3$/ : /^0$/);
+        await verifyNow(mpegTs, name.endsWith("error") ? "Media Integrity Error" : "已观测数据未见异常，部分时段缺少统计");
+        await page.getByRole("tab", { name: "实时监看" }).click();
       }
       if (name === "bonding") {
         await verifyNow(input.getByTestId("srt-drop-value"), "N/A");
@@ -162,9 +175,14 @@ async function run() {
       const expected = { "send-failure": "Relay Send Failure", "input-recovery": "Loss / Retransmission Observed",
         "input-drop": "Input Network Degradation", "output-drop": "Output Network Degradation",
         "input-rtt": "Input Network Degradation", "output-buffer": "Output Network Degradation",
-        "input-ts": "Media Integrity Error", "output-ts": "Media Integrity Error", "receiver-disconnect": "Destination Disconnected",
+        "receiver-disconnect": "Destination Disconnected",
         "source-interrupt": "Source Stream Interruption", "stale": "Insufficient Telemetry", "connected-idle": "Connected · No Media" };
       if (expected[name]) await verifyNow(findings, expected[name]);
+      if (name === "input-ts" || name === "output-ts") {
+        await page.getByRole("tab", { name: "Diagnostics" }).click();
+        await verifyNow(page.getByTestId("mpeg-ts"), "Media Integrity Error");
+        await page.getByRole("tab", { name: "实时监看" }).click();
+      }
       if (name === "multiple") {
         await verifyNow(findings, "Input Network Degradation");
         await verifyNow(findings, "Output Network Degradation");
