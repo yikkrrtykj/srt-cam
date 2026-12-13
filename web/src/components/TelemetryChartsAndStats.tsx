@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import * as echarts from "echarts";
 import type { ChannelSample, GroupTimelineResponse, LegLiveView, SignalGroupLiveView } from "@/types";
-import { api, formatTime, getCachedTimeline, setCachedTimeline } from "@/api";
+import { api, formatTime, getCachedTimeline, setCachedTimeline, timelineRoutes } from "@/api";
 import { cn } from "@/lib/utils";
 import { mergeLiveTimeline, retainFailedTimelineLegs } from "@/lib/rollingTimeline.ts";
 import { BroadcastStatistics, HistoryStatus, StreamOverview } from "@/components/BroadcastStatistics";
@@ -135,11 +135,12 @@ function calcRateAndFpsAxes(samples: ChannelSample[]): {
 export function TelemetryChartsAndStats({ group, legIdx, technical, compare = false, liveUnavailable }: Props) {
   const [windowSec, setWindowSec] = useState(5 * 60);
   const [customRange, setCustomRange] = useState<{ from: number; to: number } | null>(null);
-  const scopeKey = [group.id, windowSec, customRange?.from, customRange?.to].join("/");
+  const routes = timelineRoutes(group.legs, group.peer_revision);
+  const scopeKey = JSON.stringify([group.id, routes, windowSec, customRange?.from, customRange?.to]);
   const [historyFailed, setHistoryFailed] = useState(false);
   const [loadedScope, setLoadedScope] = useState(scopeKey);
   const [timeline, setTimeline] = useState<GroupTimelineResponse | null>(() =>
-    getCachedTimeline(group.id, 5 * 60)
+    getCachedTimeline(group.id, 5 * 60, undefined, routes)
   );
 
   const [showRtt, setShowRtt] = useState(true);
@@ -172,7 +173,7 @@ export function TelemetryChartsAndStats({ group, legIdx, technical, compare = fa
     let nextTimer: number | null = null;
     const pollMs = windowSec >= 6 * 3600 ? 120000 : 60000;
 
-    const cached = customRange ? null : getCachedTimeline(group.id, windowSec);
+    const cached = customRange ? null : getCachedTimeline(group.id, windowSec, undefined, routes);
     setTimeline(cached ?? null);
     setHistoryFailed(false);
     setLoadedScope(scopeKey);
@@ -183,12 +184,7 @@ export function TelemetryChartsAndStats({ group, legIdx, technical, compare = fa
       const ctrl = new AbortController();
       currentCtrl = ctrl;
       const now = Math.floor(Date.now() / 1000);
-      try {
-        const res = await api.timeline(group.id, customRange?.from ?? now - windowSec, customRange?.to ?? now, {
-          signal: ctrl.signal,
-          bypassCache,
-          exactRange: customRange !== null,
-        });
+      function display(res: GroupTimelineResponse) {
         if (active && !ctrl.signal.aborted) {
           setTimeline(prev => {
             const loaded = retainFailedTimelineLegs(res, prev);
@@ -196,6 +192,13 @@ export function TelemetryChartsAndStats({ group, legIdx, technical, compare = fa
           });
           setHistoryFailed(false);
         }
+      }
+      try {
+        const res = await api.timeline(group.id, customRange?.from ?? now - windowSec, customRange?.to ?? now, {
+          signal: ctrl.signal, bypassCache, routes, onPartial: display,
+          exactRange: customRange !== null,
+        });
+        display(res);
       } catch {
         if (active && !ctrl.signal.aborted) setHistoryFailed(true);
       } finally {
@@ -213,7 +216,7 @@ export function TelemetryChartsAndStats({ group, legIdx, technical, compare = fa
       if (nextTimer !== null) window.clearTimeout(nextTimer);
       if (currentCtrl) currentCtrl.abort();
     };
-  }, [group.id, windowSec, customRange, scopeKey]);
+  }, [group.id, windowSec, customRange, scopeKey, routes]);
 
   // Reconcile SQLite and live samples without restarting the SSE stream.
   useEffect(() => {
@@ -221,7 +224,7 @@ export function TelemetryChartsAndStats({ group, legIdx, technical, compare = fa
     setTimeline(prev => {
       if (!prev || prev.group.id !== group.id) return prev;
       const next = mergeLiveTimeline(prev, null, group, windowSec);
-      if (next !== prev) setCachedTimeline(group.id, windowSec, next);
+      if (next !== prev) setCachedTimeline(group.id, windowSec, next, true);
       return next;
     });
   }, [group, windowSec, customRange, loadedScope, scopeKey, liveUnavailable, historyFailed]);

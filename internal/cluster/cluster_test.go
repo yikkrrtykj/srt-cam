@@ -49,7 +49,8 @@ func TestPollPeersDoesNotReuseMissingOrMismatchedTelemetry(t *testing.T) {
 				Channels: map[string]model.ChannelSample{"srt-cam1": {FaultCode: model.FaultHealthy}},
 			}
 			manager.PollPeers(context.Background(), config.EventSheet{})
-			status := manager.SnapshotAll(model.NodeLiveStatus{NodeID: "primary"})["backup"]
+			nodes, _ := manager.SnapshotAll(model.NodeLiveStatus{NodeID: "primary"})
+			status := nodes["backup"]
 			_, hasSample := status.Channels["srt-cam1"]
 			if status.Online != tc.wantOnline || hasSample != tc.wantSample {
 				t.Fatalf("unexpected status: %+v", status)
@@ -78,7 +79,8 @@ func TestPeerSnapshotAgeUsesPeerClock(t *testing.T) {
 	cfg.Peers = []config.PeerNodeConfig{{NodeID: "backup", APIURL: server.URL}}
 	m := NewManager(cfg)
 	m.PollPeers(context.Background(), config.EventSheet{})
-	status := m.SnapshotAll(model.NodeLiveStatus{NodeID: cfg.NodeID})["backup"]
+	nodes, _ := m.SnapshotAll(model.NodeLiveStatus{NodeID: cfg.NodeID})
+	status := nodes["backup"]
 	if !status.Online || len(status.Channels) != 1 || status.Channels["current"].ChannelID == "" ||
 		status.ClockSkewMs == nil || *status.ClockSkewMs < 85_000 || *status.ClockSkewMs > 95_000 {
 		t.Fatalf("unexpected peer status: %+v", status)

@@ -58,8 +58,16 @@ type historyKey struct {
 
 type historyWorker struct {
 	requests chan map[historyKey]int64
+	demand   chan historyDemand
 	cancel   context.CancelFunc
 	done     chan struct{}
+}
+
+type historyDemand struct {
+	key              historyKey
+	from, to, bucket int64
+	deadline         time.Time
+	done             chan struct{}
 }
 
 func historyLookback(bucket int64) int64 {
@@ -75,7 +83,11 @@ func historyLookback(bucket int64) int64 {
 
 func (s *Store) startHistoryWorker() {
 	ctx, cancel := context.WithCancel(context.Background())
-	h := &historyWorker{requests: make(chan map[historyKey]int64, 1), cancel: cancel, done: make(chan struct{})}
+	h := &historyWorker{
+		requests: make(chan map[historyKey]int64, 1),
+		demand:   make(chan historyDemand, 1),
+		cancel:   cancel, done: make(chan struct{}),
+	}
 	s.history = h
 	go func() {
 		defer close(h.done)
@@ -86,6 +98,8 @@ func (s *Store) startHistoryWorker() {
 			select {
 			case <-ctx.Done():
 				return
+			case job := <-h.demand:
+				s.fillRequestedHistory(ctx, job)
 			case batch := <-h.requests:
 				for key, latest := range batch {
 					if latest < last[key]+30 {
@@ -108,6 +122,18 @@ func (s *Store) startHistoryWorker() {
 			}
 		}
 	}()
+}
+
+// One worker, one queued request. A cold peer may time out before the first
+// fill completes. Keep the bounded fill useful for the next reader, but never
+// retain a request's snapshot or a reader connection while waiting.
+func (s *Store) fillRequestedHistory(ctx context.Context, job historyDemand) {
+	defer close(job.done)
+	ctx, cancel := context.WithDeadline(ctx, job.deadline)
+	defer cancel()
+	// A failed or interrupted fill is safe: the new read snapshot below uses
+	// raw observations for every missing bucket.
+	_ = s.warmHistory(ctx, job.key, job.from, job.to, job.bucket, 0)
 }
 
 func (s *Store) queueHistoryWarm(samples []model.ChannelSample) {
@@ -142,24 +168,75 @@ func fullHistoryBuckets(from, to, bucket int64) (int64, int64) {
 	return first, last
 }
 
+// Never enqueue arbitrary old or future windows. A newly started channel may
+// have hours of empty space before its first sample; that is not a cold cache.
+func (s *Store) requestHistoryFill(ctx context.Context, tx *sql.Tx, job historyDemand, covered int) *historyDemand {
+	day := historyLookback(job.bucket)
+	now := time.Now()
+	if s.history == nil || day != 86400 || job.to-job.from > day || job.from < now.Unix()-2*day ||
+		job.to > now.Unix()+2 || s.db.Stats().InUse != 0 {
+		return nil
+	}
+	first, last := fullHistoryBuckets(job.from, job.to, job.bucket)
+	if int64(covered)*2 >= (last-first)/job.bucket+1 {
+		return nil
+	}
+	var earliest int64
+	err := tx.QueryRowContext(ctx, `SELECT ts FROM channel_samples
+WHERE node_id=? AND channel_id=? AND ts BETWEEN ? AND ? ORDER BY ts LIMIT 1`,
+		job.key.node, job.key.channel, first, last+job.bucket-1).Scan(&earliest)
+	if err != nil || (last-earliest+earliest%job.bucket)/job.bucket+1-int64(covered) < 64 {
+		return nil
+	}
+	job.deadline = now.Add(12 * time.Second)
+	job.done = make(chan struct{})
+	select {
+	case s.history.demand <- job:
+		return &job
+	default:
+		return nil
+	}
+}
+
 func (s *Store) queryHistoryRollups(ctx context.Context, node, channel string, from, to, bucket int64) ([]model.ChannelSample, error) {
 	first, last := fullHistoryBuckets(from, to, bucket)
 	if first > last {
 		return queryChannelInterval(ctx, s.reader, node, channel, from, to, bucket, historyBucketsSQL)
 	}
+	key := historyKey{node, channel}
 	tx, err := s.reader.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
-	defer tx.Rollback()
-	covered, err := readHistoryRollups(ctx, tx, historyKey{node, channel}, first, last, bucket)
+	covered, err := readHistoryRollups(ctx, tx, key, first, last, bucket)
 	if err != nil {
+		tx.Rollback()
 		return nil, err
 	}
-	if len(covered)*2 < int((last-first)/bucket+1) {
-		// One indexed range scan is cheaper on an empty or sparse cache.
-		return queryChannelInterval(ctx, tx, node, channel, from, to, bucket, historyBucketsSQL)
+	if job := s.requestHistoryFill(ctx, tx, historyDemand{key: key, from: from, to: to, bucket: bucket}, len(covered)); job != nil {
+		if err := tx.Rollback(); err != nil {
+			return nil, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-s.history.done:
+			return nil, context.Canceled
+		case <-job.done:
+		case <-time.After(time.Until(job.deadline)):
+		}
+		// Re-open once. Raw gaps and valid rollups must share this snapshot.
+		tx, err = s.reader.BeginTx(ctx, nil)
+		if err != nil {
+			return nil, err
+		}
+		covered, err = readHistoryRollups(ctx, tx, key, first, last, bucket)
+		if err != nil {
+			tx.Rollback()
+			return nil, err
+		}
 	}
+	defer tx.Rollback()
 	missingRuns, expected := 0, first
 	for _, entry := range covered {
 		if entry.start != expected {
@@ -246,8 +323,22 @@ WHERE node_id = ? AND channel_id = ? AND ts BETWEEN ? AND ?`, key.node, key.chan
 	const perBatch = 32
 	fillMissing := func(from, to int64) error {
 		for cursor := from; cursor <= to; cursor += perBatch * bucket {
+			// Give a requested day priority between background batches.
+			if delay > 0 && s.history != nil {
+				select {
+				case job := <-s.history.demand:
+					s.fillRequestedHistory(ctx, job)
+				default:
+				}
+			}
 			end := min(to, cursor+(perBatch-1)*bucket)
-			if err := s.warmHistoryBatch(ctx, key, cursor, end, bucket); err != nil {
+			err := s.warmHistoryBatch(ctx, key, cursor, end, bucket)
+			if err == errHistoryChanged {
+				// A live collector commit invalidates the read revision. Retry
+				// this batch once against fresh data, never publish the old one.
+				err = s.warmHistoryBatch(ctx, key, cursor, end, bucket)
+			}
+			if err != nil {
 				return err
 			}
 			if delay > 0 {
@@ -272,6 +363,8 @@ WHERE node_id = ? AND channel_id = ? AND ts BETWEEN ? AND ?`, key.node, key.chan
 	}
 	// Cap each resolution independently, including small buckets, without
 	// changing raw retention or keeping a long transaction open.
+	ctx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
+	defer cancel()
 	_, err = s.db.ExecContext(ctx, `DELETE FROM history_rollup_v1
 WHERE node_id = ? AND channel_id = ? AND bucket_seconds = ? AND bucket_ts < ?`,
 		key.node, key.channel, bucket, max(0, to-2*historyLookback(bucket)))
@@ -330,6 +423,10 @@ func (s *Store) warmHistoryBatch(ctx context.Context, key historyKey, first, las
 	if err := tx.Rollback(); err != nil {
 		return err
 	}
+	// Rollups are disposable. Back off promptly if the collector owns the
+	// writer, even when it took the connection during the read phase.
+	ctx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
+	defer cancel()
 	w, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err

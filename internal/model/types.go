@@ -473,6 +473,7 @@ type LegLiveView struct {
 
 // SignalGroupLiveView is the top-level card shown in the bidirectional overview & timeline header.
 type SignalGroupLiveView struct {
+	PeerRevision     uint64         `json:"peer_revision,omitempty"`
 	ID               string         `json:"id"`
 	Name             string         `json:"name"`
 	Direction        Direction      `json:"direction"`

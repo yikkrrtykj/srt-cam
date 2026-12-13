@@ -433,6 +433,7 @@ async function run() {
     await textMatches(first.locator('[data-route="primary"]').getByTestId("wall-route-issue"), "OUT");
     await first.screenshot({ path: join(output, "v405-output-warning.png") });
     let historyRequests = 0;
+    const dayRequests = [];
     let omitBackup = false;
     const comparisonGroup = fixture(overview, 3, true).groups[0];
     for (const leg of comparisonGroup.legs) Object.assign(leg.sample, { dst_lost: 500, dst_rtt_ms: 899 });
@@ -440,13 +441,18 @@ async function run() {
       historyRequests++;
       const q = new URL(route.request().url()).searchParams;
       const from = Number(q.get("from")), to = Number(q.get("to"));
+      if (to - from === 86400) dayRequests.push(Object.fromEntries(q));
+      const retry = q.has("retry_node");
+      const legs = comparisonGroup.legs.filter(leg => !retry ||
+        (leg.node_id === q.get("retry_node") && leg.channel_id === q.get("retry_channel")));
       return route.fulfill({json: { event_name: "Compare fixture", group: comparisonGroup, live_group: comparisonGroup,
         from_ts: from, to_ts: to, events: [], high_rtt_ms: 250, direction_label: comparisonGroup.direction_label,
-        legs: comparisonGroup.legs.map(leg => ({
+        legs: legs.map(leg => ({
           leg, node_name: leg.node_name, sample_interval_sec: 2, host: [],
-          samples: omitBackup && leg.role === "backup" ? [] :
+          samples: !retry && omitBackup && leg.role === "backup" ? [] :
             Array.from({length: 100}, (_, i) => ({ ...leg.sample, ts: to - 198 + 2 * i })),
-          ...(omitBackup && leg.role === "backup" ? {error: "isolated peer timeout"} : {}),
+          ...(!retry && omitBackup && leg.role === "backup"
+            ? {error: "isolated peer timeout", retryable: to - from === 86400} : {}),
         })),
       }});
     });
@@ -567,7 +573,62 @@ async function run() {
     ]);
     await textMatches(comparison.page.locator("p"), "历史不可用 · isolated peer timeout");
     await comparison.page.screenshot({ path: join(output, "v405-history-peer-timeout.png"), fullPage: true });
+    await comparison.page.getByRole("tab", { name: "主备 Compare" }).click();
+    const streams = () => comparison.requests.filter(([, path]) => path === "/api/v1/stream").length;
+    const streamsBefore = streams();
+    await comparison.page.getByRole("button", { name: "24小时" }).click();
+    await textMatches(backupOverview.getByTestId("history-failed"), "无已保留数据");
+    await primaryOverview.getByTestId("selected-bounds").waitFor();
+    const primaryBounds = await primaryOverview.getByTestId("selected-bounds").innerText();
+    await comparison.page.clock.fastForward(2100);
+    await backupOverview.getByTestId("selected-bounds").waitFor();
+    assert.equal(await primaryOverview.getByTestId("selected-bounds").innerText(), primaryBounds);
+    assert.equal(await compare.getByTestId("history-failed").count(), 0);
+    await comparison.page.clock.fastForward(20000);
+    assert.equal(dayRequests.length, 2);
+    assert.deepEqual(dayRequests[1], { ...dayRequests[0], retry_node: backupLeg.node_id, retry_channel: backupLeg.channel_id });
+    assert.equal(streams(), streamsBefore);
+    await writeFile(join(output, "history-recovery.json"), JSON.stringify({dayRequests, streamsBefore, streamsAfter: streams()}, null, 2));
+    await comparison.page.screenshot({path:join(output,"v405-history-recovered.png"), fullPage:true});
     await comparison.page.close();
+
+    // A previous HTTP snapshot cannot drive current status or restart actions.
+    const current = await openWall(browser, origin, live, viewport, true);
+    const oldSnapshot = structuredClone(comparisonGroup);
+    oldSnapshot.legs[0].sample.src_rtt_ms = 777;
+    oldSnapshot.legs[0].sample.fault_summary = "stale-history-snapshot";
+    const historyBounds = [];
+    await current.page.route("**/api/v1/timeline/**", route => {
+      const params = new URL(route.request().url()).searchParams;
+      const from = Number(params.get("from")), to = Number(params.get("to"));
+      historyBounds.push([from, to]);
+      return route.fulfill({json: {
+        group: comparisonGroup, live_group: oldSnapshot, from_ts: from, to_ts: to, events: [],
+        legs: comparisonGroup.legs.map(leg => ({leg, host: [], samples:[{...leg.sample, ts:to}]})),
+      }});
+    });
+    await current.page.getByTestId("wall-tile").first().getByRole("button",{name:"详情"}).click();
+    await current.page.getByRole("tab", {name:"历史趋势"}).click();
+    await current.page.getByText("本路异常记录", {exact:false}).waitFor();
+    await current.page.getByText("RTT 211ms", {exact:true}).first().waitFor();
+    assert.equal(await current.page.getByText("stale-history-snapshot").count(), 0);
+    assert.equal(await current.page.getByText("RTT 777ms", {exact:true}).count(), 0);
+    await current.page.getByLabel("开始时间").fill("2026-12-01T12:00");
+    await current.page.getByLabel("结束时间").fill("2026-12-01T13:15");
+    for (const name of ["查询","刷新历史"]) {
+      await Promise.all([
+        current.page.waitForResponse(response => response.url().includes("/api/v1/timeline/")),
+        current.page.getByRole("button", {name, exact:true}).click(),
+      ]);
+    }
+    assert.equal(historyBounds.at(-1)[1] - historyBounds.at(-1)[0], 4500);
+    assert.deepEqual(historyBounds.at(-1), historyBounds.at(-2));
+    await current.page.clock.fastForward(12500);
+    await current.page.getByTestId("history-live-unavailable").waitFor();
+    assert.equal(await current.page.getByText("RTT 211ms", {exact:true}).count(), 0);
+    await current.page.getByText("本路异常记录", {exact:false}).waitFor();
+    assert.deepEqual(current.errors, []);
+    await current.page.close();
 
     const unavailable = await openWall(browser, origin, live);
     await unavailable.page.route("**/api/v1/timeline/**", route => {

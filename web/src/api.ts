@@ -17,6 +17,16 @@ import type {
   SignalGroupLiveView,
 } from "./types";
 
+class RequestError extends Error {
+  readonly transient: boolean;
+
+  constructor(message: string, response: Response) {
+    super(message);
+    this.transient = !response.headers.has("Retry-After") &&
+      [408, 429, 500, 502, 503, 504].includes(response.status);
+  }
+}
+
 async function reqJSON<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     credentials: "same-origin",
@@ -29,37 +39,104 @@ async function reqJSON<T>(url: string, init?: RequestInit): Promise<T> {
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     const msg = (data as { error?: string }).error || `请求失败 (HTTP ${res.status})`;
-    throw new Error(msg);
+    throw new RequestError(msg, res);
   }
   return data as T;
 }
 
 const timelineCache = new Map<string, { data: GroupTimelineResponse; fetchedAt: number }>();
 
+export function timelineRoutes(legs: { node_id: string; channel_id: string; role: string }[], peerRevision = 0) {
+  return JSON.stringify([peerRevision, legs.map(l => [l.node_id, l.channel_id, l.role])]);
+}
+
+export function matchesTimelineGroup(data: GroupTimelineResponse, groupId: string, routes: string) {
+  return data.group?.id === groupId && Array.isArray(data.group.legs) &&
+    timelineRoutes(data.group.legs, data.live_group?.peer_revision) === routes;
+}
+
 export function getCachedTimeline(
   groupId: string,
   spanSec: number,
-  maxAgeMs = 15000
+  maxAgeMs = 15000,
+  routes?: string
 ): GroupTimelineResponse | null {
   const hit = timelineCache.get(`${groupId}:${spanSec}`);
   if (!hit) return null;
   if (Date.now() - hit.fetchedAt > maxAgeMs) return null;
+  if (routes && timelineRoutes(hit.data.legs.map(l => l.leg), hit.data.live_group?.peer_revision) !== routes) return null;
   return hit.data;
 }
 
 export function setCachedTimeline(
   groupId: string,
   spanSec: number,
-  data: GroupTimelineResponse
+  data: GroupTimelineResponse,
+  liveUpdate = false
 ): void {
   if (data.legs.some(leg => leg.error)) return;
   const key = groupId + ":" + spanSec;
+  // SSE can extend an existing series but cannot refresh its SQL age.
+  const fetchedAt = liveUpdate ? timelineCache.get(key)?.fetchedAt : Date.now();
+  if (fetchedAt === undefined) return;
   timelineCache.delete(key);
-  timelineCache.set(key, { data, fetchedAt: Date.now() });
+  timelineCache.set(key, { data, fetchedAt });
   if (timelineCache.size > 16) {
     const oldest = timelineCache.keys().next().value;
     if (oldest !== undefined) timelineCache.delete(oldest);
   }
+}
+
+function retryDelay(ms: number, signal: AbortSignal) {
+  return new Promise<void>((resolve, reject) => {
+    signal.throwIfAborted();
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", abort);
+      resolve();
+    }, ms);
+    function abort() {
+      clearTimeout(timer);
+      reject(signal.reason);
+    }
+    signal.addEventListener("abort", abort, { once: true });
+  });
+}
+
+// Keep the successful legs, events and exact original bounds. Only the server
+// can mark a remote failure transient. Old nodes and permanent errors opt out.
+async function recoverTimeline(url: string, initial: GroupTimelineResponse, signal: AbortSignal,
+  onPartial: (data: GroupTimelineResponse) => void) {
+  let data = initial;
+  for (const delay of [2000, 5000, 10000]) {
+    if (!data.legs.some(l => l.error && l.retryable)) break;
+    signal.throwIfAborted();
+    onPartial(data);
+    await retryDelay(delay, signal);
+    const legs = await Promise.all(data.legs.map(async entry => {
+      if (!entry.error || !entry.retryable) return entry;
+      const { node_id, channel_id, role } = entry.leg;
+      const q = new URLSearchParams({ retry_node: node_id, retry_channel: channel_id });
+      let next: GroupTimelineResponse;
+      try {
+        next = await reqJSON<GroupTimelineResponse>(url + "&" + q, { signal });
+      } catch (error) {
+        signal.throwIfAborted();
+        // Network interruption or a transient reverse-proxy failure uses
+        // the same remaining budget. Never restart the entire group query.
+        if (error instanceof TypeError || (error instanceof RequestError && error.transient)) return entry;
+        return { ...entry, retryable: false };
+      }
+      const route = next?.legs?.[0];
+      if (next?.group?.id === initial.group.id && next.from_ts === initial.from_ts && next.to_ts === initial.to_ts &&
+        next.live_group?.peer_revision === initial.live_group?.peer_revision && next.legs?.length === 1 &&
+        route?.leg?.node_id === node_id && route.leg.channel_id === channel_id && route.leg.role === role &&
+        Array.isArray(route.samples) && Array.isArray(route.host)) return route;
+      return { ...entry, retryable: false };
+    }));
+    signal.throwIfAborted();
+    data = { ...data, legs };
+  }
+  return data;
 }
 
 export const api = {
@@ -75,20 +152,31 @@ export const api = {
     groupId: string,
     fromTS: number,
     toTS: number,
-    opts?: { signal?: AbortSignal; bypassCache?: boolean; exactRange?: boolean }
+    opts?: {
+      signal?: AbortSignal;
+      bypassCache?: boolean;
+      exactRange?: boolean;
+      routes?: string;
+      onPartial?: (data: GroupTimelineResponse) => void;
+    }
   ) => {
     const spanSec = Math.max(0, toTS - fromTS);
     const nowSec = Math.floor(Date.now() / 1000);
     const isRelativeRecent = !opts?.exactRange && Math.abs(nowSec - toTS) <= 15;
     if (!opts?.bypassCache && isRelativeRecent) {
-      const cached = getCachedTimeline(groupId, spanSec, 4000);
+      const cached = getCachedTimeline(groupId, spanSec, 4000, opts?.routes);
       if (cached) return cached;
     }
-    const res = await reqJSON<GroupTimelineResponse>(
-      `/api/v1/timeline/${encodeURIComponent(groupId)}?from=${fromTS}&to=${toTS}`,
-      opts?.signal ? { signal: opts.signal } : undefined
-    );
-    if (isRelativeRecent) {
+    const url = `/api/v1/timeline/${encodeURIComponent(groupId)}?from=${fromTS}&to=${toTS}`;
+    let res = await reqJSON<GroupTimelineResponse>(url, { signal: opts?.signal });
+    if (opts?.routes && !matchesTimelineGroup(res, groupId, opts.routes)) {
+      throw new Error("线路配置已变化，请重新加载历史");
+    }
+    if (opts?.signal && opts.onPartial) {
+      res = await recoverTimeline(url, res, opts.signal, opts.onPartial);
+    }
+    opts?.signal?.throwIfAborted();
+    if (isRelativeRecent && Math.abs(Math.floor(Date.now() / 1000) - toTS) <= 15) {
       setCachedTimeline(groupId, spanSec, res);
     }
     return res;

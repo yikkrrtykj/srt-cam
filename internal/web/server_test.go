@@ -55,7 +55,7 @@ func TestAPIAuthOverviewRestartAndEventSheet(t *testing.T) {
 			"srt-cam1": {NodeID: cfg.NodeID, ChannelID: "srt-cam1", Mode: model.ModeSRTRelay, ProcessState: "running", FaultCode: model.FaultHealthy},
 		},
 	}
-	srv.UpdateSnapshot(local, map[string]model.NodeLiveStatus{cfg.NodeID: local}, evStore.Get())
+	srv.UpdateSnapshot(local, evStore.Get())
 	handler := srv.Handler()
 
 	// Unauthenticated overview must return 401
@@ -319,7 +319,7 @@ func TestAPIAuthOverviewRestartAndEventSheet(t *testing.T) {
 			"srt-cam1": {NodeID: cfg.NodeID, ChannelID: "srt-cam1", Mode: model.ModeSRTRelay, ProcessState: "running", SrcConnected: true, SrcMbps: 12.5, FaultCode: model.FaultHealthy},
 		},
 	}
-	srv.UpdateSnapshot(localFlowing, map[string]model.NodeLiveStatus{cfg.NodeID: localFlowing}, evStore.Get())
+	srv.UpdateSnapshot(localFlowing, evStore.Get())
 
 	reqStopNoForce := httptest.NewRequest(http.MethodPatch, "/api/v1/signal-groups/cam1/enabled", bytes.NewBufferString(`{"enabled":false,"force":false}`))
 	reqStopNoForce.AddCookie(cookie)
@@ -477,7 +477,7 @@ func TestGzipAndStaticCaching(t *testing.T) {
 	local := model.NodeLiveStatus{NodeID: cfg.NodeID, DisplayName: cfg.DisplayName, Online: true}
 	cfg.Thresholds.HighRTTMs = 380
 	srvWithRTT := NewServer(cfg, evStore, st, authMgr, clusterMgr, nil, nil, assets)
-	srvWithRTT.UpdateSnapshot(local, map[string]model.NodeLiveStatus{cfg.NodeID: local}, evStore.Get())
+	srvWithRTT.UpdateSnapshot(local, evStore.Get())
 	reqRoot := httptest.NewRequest(http.MethodGet, "/", nil)
 	reqRoot.Header.Set("Accept-Encoding", "gzip")
 	recRoot := httptest.NewRecorder()
@@ -510,7 +510,7 @@ func TestGzipAndStaticCaching(t *testing.T) {
 	cfgAuth.Auth.PasswordHash = hash
 	cfgAuth.Auth.SessionSecret = "0123456789abcdef0123456789abcdef"
 	srvAuth := NewServer(cfgAuth, evStore, st, auth.NewManager(cfgAuth.Auth, ""), clusterMgr, nil, nil, assets)
-	srvAuth.UpdateSnapshot(local, map[string]model.NodeLiveStatus{cfgAuth.NodeID: local}, evStore.Get())
+	srvAuth.UpdateSnapshot(local, evStore.Get())
 	recUnauth := httptest.NewRecorder()
 	srvAuth.Handler().ServeHTTP(recUnauth, httptest.NewRequest(http.MethodGet, "/", nil))
 	if recUnauth.Code != http.StatusOK {

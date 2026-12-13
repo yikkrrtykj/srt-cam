@@ -4,13 +4,17 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"math"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/yikkrrtykj/srt-cam/internal/config"
@@ -38,9 +42,10 @@ type Manager struct {
 	httpClient *http.Client
 	startedAt  time.Time
 
-	mu          sync.RWMutex
-	peers       map[string]model.NodeLiveStatus
-	demoStopped map[string]bool
+	mu           sync.RWMutex
+	peerRevision uint64
+	peers        map[string]model.NodeLiveStatus
+	demoStopped  map[string]bool
 }
 
 // NewManager creates a multi-VPS cluster aggregator for all configured peers.
@@ -50,9 +55,10 @@ func NewManager(cfg config.NodeConfig) *Manager {
 		httpClient: &http.Client{Timeout: 3 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		}},
-		startedAt:   time.Now(),
-		peers:       make(map[string]model.NodeLiveStatus),
-		demoStopped: make(map[string]bool),
+		startedAt:    time.Now(),
+		peerRevision: uint64(time.Now().UnixMilli()),
+		peers:        make(map[string]model.NodeLiveStatus),
+		demoStopped:  make(map[string]bool),
 	}
 	for _, p := range cfg.Peers {
 		m.peers[p.NodeID] = model.NodeLiveStatus{
@@ -80,6 +86,7 @@ func (m *Manager) UpdatePeers(peers []config.PeerNodeConfig) {
 		previous[p.NodeID] = p
 	}
 	m.cfg.Peers = cp
+	changed := len(cp) != len(previous)
 
 	keep := make(map[string]bool, len(cp))
 	for _, p := range cp {
@@ -90,6 +97,7 @@ func (m *Manager) UpdatePeers(peers []config.PeerNodeConfig) {
 			cur.PublicIP = p.PublicIP
 			m.peers[p.NodeID] = cur
 		} else {
+			changed = true
 			m.peers[p.NodeID] = model.NodeLiveStatus{
 				NodeID:      p.NodeID,
 				DisplayName: p.DisplayName,
@@ -105,6 +113,9 @@ func (m *Manager) UpdatePeers(peers []config.PeerNodeConfig) {
 		if !keep[id] {
 			delete(m.peers, id)
 		}
+	}
+	if changed {
+		m.peerRevision++
 	}
 }
 
@@ -145,16 +156,17 @@ func (m *Manager) PollPeers(ctx context.Context, sheet config.EventSheet) {
 	wg.Wait()
 }
 
-// SnapshotAll merges the local node status with all cached peer statuses.
-func (m *Manager) SnapshotAll(local model.NodeLiveStatus) map[string]model.NodeLiveStatus {
+// SnapshotAll reads the statuses and their configuration revision together.
+// A reload must never label old telemetry with a new history identity.
+func (m *Manager) SnapshotAll(local model.NodeLiveStatus) (map[string]model.NodeLiveStatus, uint64) {
 	m.mu.RLock()
+	defer m.mu.RUnlock()
 	out := make(map[string]model.NodeLiveStatus, len(m.peers)+1)
 	for id, st := range m.peers {
 		out[id] = st
 	}
 	out[local.NodeID] = local
-	m.mu.RUnlock()
-	return out
+	return out, m.peerRevision
 }
 
 // CheckPrimaryHealthy returns true if PrimaryMonitorURL responds 200 OK (used by backup watchdogs).
@@ -184,6 +196,25 @@ func (m *Manager) CheckPrimaryHealthy(ctx context.Context) bool {
 	return resp.StatusCode == http.StatusOK
 }
 
+// PeerRevision keeps in-flight reads separate across hot reloads, including
+// an endpoint or token change for the same node ID.
+func (m *Manager) PeerRevision() uint64 {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.peerRevision
+}
+
+type transientTimelineError struct{ error }
+
+// RetryableTimelineError excludes authentication, identity and schema errors.
+func RetryableTimelineError(err error) bool {
+	var transient transientTimelineError
+	var network net.Error
+	return errors.As(err, &transient) || (errors.As(err, &network) && network.Timeout()) ||
+		errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF)
+}
+
 // QueryPeerTimeline fetches historical channel + host samples from a remote peer VPS.
 func (m *Manager) QueryPeerTimeline(ctx context.Context, nodeID, channelID string, fromTS, toTS int64) (PeerTimelinePayload, error) {
 	if m.cfg.DemoMode {
@@ -211,7 +242,15 @@ func (m *Manager) QueryPeerTimeline(ctx context.Context, nodeID, channelID strin
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return PeerTimelinePayload{}, fmt.Errorf("peer %s timeline HTTP %d", nodeID, resp.StatusCode)
+		err := fmt.Errorf("peer %s timeline HTTP %d", nodeID, resp.StatusCode)
+		switch resp.StatusCode {
+		case http.StatusRequestTimeout, http.StatusTooManyRequests, http.StatusInternalServerError,
+			http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+			if resp.Header.Get("Retry-After") == "" {
+				err = transientTimelineError{err}
+			}
+		}
+		return PeerTimelinePayload{}, err
 	}
 	var payload PeerTimelinePayload
 	if err := json.NewDecoder(http.MaxBytesReader(nil, resp.Body, 24<<20)).Decode(&payload); err != nil {

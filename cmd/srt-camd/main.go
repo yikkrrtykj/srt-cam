@@ -247,8 +247,7 @@ func runCycle(
 	_ = store.InsertSamples(ctx, localStatus.Host, samples)
 
 	clusterMgr.PollPeers(ctx, sheet)
-	allNodes := clusterMgr.SnapshotAll(localStatus)
-	ov := srv.UpdateSnapshot(localStatus, allNodes, sheet)
+	ov := srv.UpdateSnapshot(localStatus, sheet)
 
 	primaryHealthy := clusterMgr.CheckPrimaryHealthy(ctx)
 	alertMgr.Evaluate(ctx, time.Now(), sheet.EventName, ov.Groups, primaryHealthy)

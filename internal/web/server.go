@@ -49,6 +49,7 @@ type LegTimeline struct {
 	Samples           []model.ChannelSample `json:"samples"`
 	Host              []model.HostSample    `json:"host"`
 	Error             string                `json:"error,omitempty"`
+	Retryable         bool                  `json:"retryable,omitempty"`
 }
 
 // GroupTimelineResponse powers the 4-layer synchronized timeline and primary/backup overlay view.
@@ -187,10 +188,12 @@ type Server struct {
 	onNodesConfigFn NodesConfigUpdateFunc
 	staticFS        fs.FS
 
-	configMu sync.Mutex
-	mu       sync.RWMutex
-	local    model.NodeLiveStatus
-	overview OverviewResponse
+	configMu      sync.Mutex
+	history       timelineReads[timelineKey, cluster.PeerTimelinePayload]
+	historyEvents timelineReads[eventWindow, []model.FaultEvent]
+	mu            sync.RWMutex
+	local         model.NodeLiveStatus
+	overview      OverviewResponse
 
 	sseMu   sync.Mutex
 	sseSubs map[chan []byte]struct{}
@@ -262,8 +265,17 @@ func (s *Server) SetNodesConfigCallback(fn NodesConfigUpdateFunc) {
 }
 
 // UpdateSnapshot stores the latest aggregated snapshot and notifies connected SSE browsers.
-func (s *Server) UpdateSnapshot(local model.NodeLiveStatus, allNodes map[string]model.NodeLiveStatus, sheet config.EventSheet) OverviewResponse {
+func (s *Server) UpdateSnapshot(local model.NodeLiveStatus, sheet config.EventSheet) OverviewResponse {
+	allNodes, rev := s.clusterMgr.SnapshotAll(local)
 	groups := BuildSignalGroupViews(sheet, allNodes)
+	for i := range groups {
+		for _, leg := range groups[i].Legs {
+			if leg.NodeID != s.cfg.NodeID {
+				groups[i].PeerRevision = rev
+				break
+			}
+		}
+	}
 
 	nodes := make([]model.NodeLiveStatus, 0, len(allNodes))
 	for _, n := range allNodes {
@@ -635,9 +647,37 @@ func (s *Server) handleTimeline(w http.ResponseWriter, r *http.Request, _ string
 	copy(peersCopy, s.cfg.Peers)
 	s.mu.RUnlock()
 
-	legsOut := make([]LegTimeline, len(target.Legs))
+	// A retry may narrow the resolved group to one remote physical route.
+	// Never accept arbitrary node/channel pairs from the query string.
+	legs := target.Legs
+	// The peer list may have changed since the last SSE tick.
+	for _, leg := range legs {
+		if leg.NodeID != s.cfg.NodeID {
+			liveGrp.PeerRevision = s.clusterMgr.PeerRevision()
+			break
+		}
+	}
+	q := r.URL.Query()
+	retry := q.Has("retry_node") || q.Has("retry_channel")
+	if retry {
+		node, channel := q.Get("retry_node"), q.Get("retry_channel")
+		legs = nil
+		if node != "" && channel != "" && node != s.cfg.NodeID && len(q["retry_node"]) == 1 && len(q["retry_channel"]) == 1 {
+			for _, leg := range target.Legs {
+				if leg.NodeID == node && leg.ChannelID == channel {
+					legs = append(legs, leg)
+				}
+			}
+		}
+		if len(legs) != 1 {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid history retry route"})
+			return
+		}
+	}
+
+	legsOut := make([]LegTimeline, len(legs))
 	var wg sync.WaitGroup
-	for idx, leg := range target.Legs {
+	for idx, leg := range legs {
 		wg.Add(1)
 		go func(i int, l config.LegConfig) {
 			defer wg.Done()
@@ -645,27 +685,19 @@ func (s *Server) handleTimeline(w http.ResponseWriter, r *http.Request, _ string
 			if l.NodeID == s.cfg.NodeID {
 				lt.Node = localDisplayName
 				lt.SampleIntervalSec = s.cfg.SampleIntervalSec
-				chs, err := s.store.QueryChannelTimeline(r.Context(), l.NodeID, l.ChannelID, fromTS, toTS, 900)
-				if err != nil {
-					lt.Error = err.Error()
-				}
-				hosts, _ := s.store.QueryHostTimeline(r.Context(), l.NodeID, fromTS, toTS, 900)
-				lt.Samples = chs
-				lt.Host = hosts
 			} else {
 				for _, p := range peersCopy {
 					if p.NodeID == l.NodeID && p.DisplayName != "" {
 						lt.Node = p.DisplayName
 					}
 				}
-				peerData, err := s.clusterMgr.QueryPeerTimeline(r.Context(), l.NodeID, l.ChannelID, fromTS, toTS)
-				if err != nil {
-					lt.Error = err.Error()
-				} else {
-					lt.Samples = peerData.Channel
-					lt.Host = peerData.Host
-				}
 			}
+			data, err := s.readTimeline(r.Context(), timelineKey{l.NodeID, l.ChannelID, fromTS, toTS, liveGrp.PeerRevision})
+			if err != nil {
+				lt.Error = err.Error()
+				lt.Retryable = l.NodeID != s.cfg.NodeID && (cluster.RetryableTimelineError(err) || err == errTimelineBusy)
+			}
+			lt.Samples, lt.Host = data.Channel, data.Host
 			if lt.Samples == nil {
 				lt.Samples = []model.ChannelSample{}
 			}
@@ -677,7 +709,18 @@ func (s *Server) handleTimeline(w http.ResponseWriter, r *http.Request, _ string
 	}
 	wg.Wait()
 
-	evs, _ := s.store.QueryFaultEvents(r.Context(), groupID, fromTS, toTS, 100)
+	var evs []model.FaultEvent
+	if !retry {
+		window := eventWindow{groupID, fromTS, toTS}
+		var err error
+		evs, err = s.historyEvents.read(r.Context(), window, func(ctx context.Context) ([]model.FaultEvent, error) {
+			return s.store.QueryFaultEvents(ctx, groupID, fromTS, toTS, 100)
+		})
+		if err == errTimelineBusy {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": err.Error()})
+			return
+		}
+	}
 	if evs == nil {
 		evs = []model.FaultEvent{}
 	}
@@ -1336,18 +1379,16 @@ func (s *Server) handlePeerTimeline(w http.ResponseWriter, r *http.Request) {
 	toTS := parseInt64Query(r, "to", now)
 	fromTS := parseInt64Query(r, "from", toTS-300)
 
-	chs, err := s.store.QueryChannelTimeline(r.Context(), s.cfg.NodeID, channelID, fromTS, toTS, 900)
+	data, err := s.readTimeline(r.Context(), timelineKey{s.cfg.NodeID, channelID, fromTS, toTS, 0})
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		status := http.StatusInternalServerError
+		if err == errTimelineBusy {
+			status = http.StatusServiceUnavailable
+		}
+		writeJSON(w, status, map[string]string{"error": err.Error()})
 		return
 	}
-	hosts, _ := s.store.QueryHostTimeline(r.Context(), s.cfg.NodeID, fromTS, toTS, 900)
-	writeJSON(w, http.StatusOK, cluster.PeerTimelinePayload{
-		NodeID:    s.cfg.NodeID,
-		ChannelID: channelID,
-		Channel:   chs,
-		Host:      hosts,
-	})
+	writeJSON(w, http.StatusOK, data)
 }
 
 func (s *Server) handlePeerRestart(w http.ResponseWriter, r *http.Request) {

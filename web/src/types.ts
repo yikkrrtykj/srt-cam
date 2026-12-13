@@ -355,6 +355,7 @@ export interface LegLiveView {
 }
 
 export interface SignalGroupLiveView {
+  peer_revision?: number;
   id: string;
   name: string;
   direction: Direction;
@@ -407,6 +408,7 @@ export interface LegTimeline {
   samples: ChannelSample[];
   host: HostSample[];
   error?: string;
+  retryable?: boolean;
 }
 
 export interface GroupTimelineResponse {

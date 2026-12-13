@@ -318,6 +318,7 @@ export function MonitorPage({
       <div className="p-4 max-w-[1600px] mx-auto">
         <DiagnosisPanel
           group={activeGroup}
+          liveUnavailable={liveUnavailable}
           highRttMs={highRttMs}
           cleanView
           onToggleCleanView={onToggleCleanView}
@@ -791,6 +792,7 @@ export function MonitorPage({
                 {subTab === "diagnosis" && (
                   <DiagnosisPanel
                     group={activeGroup}
+                    liveUnavailable={liveUnavailable}
                     highRttMs={highRttMs}
                     cleanView={false}
                     onToggleCleanView={onToggleCleanView}

@@ -358,6 +358,7 @@ def qualify(args, scratch, resources, checks):
              lambda: all(r.decoded()[0] > count for r, count in zip(routes, counts)))
     passed("Remote preview, history, logs and receiver progress during preview selection")
 
+    decoded_before = [r.decoded()[0] for r in routes]
     link.delay_history = True
     try:
         before = time.monotonic()
@@ -365,10 +366,25 @@ def qualify(args, scratch, resources, checks):
         elapsed = time.monotonic() - before
         by_node = {leg["leg"]["node_id"]: leg for leg in partial["legs"]}
         assert 2.7 < elapsed < 4.0 and by_node["vps-1"]["samples"] and by_node["vps-2"]["error"]
-        assert by_node["vps-2"]["samples"] == []
+        assert by_node["vps-2"]["samples"] == [] and by_node["vps-2"]["retryable"]
+        assert not by_node["vps-1"].get("retryable")
     finally:
         link.delay_history = False
     passed("Bounded slow peer history with local history retained", timeout_seconds=elapsed)
+
+    start, end = partial["from_ts"], partial["to_ts"]
+    retry = payload(port, f"{path}?from={start}&to={end}&retry_node=vps-2&retry_channel=srt-cam1")
+    assert (retry["from_ts"], retry["to_ts"]) == (start, end)
+    assert len(retry["legs"]) == 1 and retry["legs"][0]["leg"] == by_node["vps-2"]["leg"]
+    recovered = retry["legs"][0]
+    assert not recovered.get("error") and recovered["samples"]
+    assert all(sample["node_id"] == "vps-2" and sample["channel_id"] == "srt-cam1"
+               and start <= sample["ts"] <= end for sample in recovered["samples"])
+    wait_for("all receivers progress across a slow history request and route retry",
+             lambda: all(r.decoded()[0] > n for r, n in zip(routes, decoded_before)))
+    passed("Retry only the failed remote history route in the original window",
+           node="vps-2", channel="srt-cam1", window=[start, end], samples=len(recovered["samples"]),
+           video_frames_advanced=[r.decoded()[0] - n for r, n in zip(routes, decoded_before)])
 
     link.upstream = port
     try:

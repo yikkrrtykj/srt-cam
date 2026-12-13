@@ -2,9 +2,17 @@ package storage
 
 // The ordered scan keeps the window projection on the channel/time index. Resolve
 // the three representative row identities with narrow index probes per bucket.
+// Keep the raw JSON text and latest-only fields out of the window sorter.
 const historyBucketsSQL = `
 WITH bucket_samples AS (
-	SELECT rowid AS sample_row, channel_samples.*, (ts / ?1) * ?2 AS bucket_ts,
+	SELECT rowid AS sample_row, ts, (ts / ?1) * ?2 AS bucket_ts,
+		has_native_stats, instance_id, src_mbps, dst_mbps, src_rtt_ms, dst_rtt_ms,
+		src_packets, src_lost, src_retrans, src_dropped, src_belated, src_bytes, src_reconnects,
+		dst_packets, dst_lost, dst_retrans, dst_dropped, dst_nak_count, dst_bytes, dst_reconnects,
+		app_sent_pkts, app_send_errs, app_queue_drops, app_rx_ok_pkts, app_rx_ok_bytes,
+		app_sent_bytes, app_send_err_bytes, app_queue_drop_bytes, app_reconnect_flush_pkts,
+		app_reconnect_flush_bytes, app_rx_errors, app_connect_errors, queue_peak,
+		ingest_ts_cc_errors, egress_ts_cc_errors,
 		CASE fault_code
 			WHEN 'CLOUD_PROCESS_DOWN' THEN 5
 			WHEN 'UPSTREAM_OFFLINE' THEN 5
