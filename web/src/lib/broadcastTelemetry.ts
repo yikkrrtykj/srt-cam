@@ -72,7 +72,16 @@ export function directionalRange(points: ChannelSample[], input: boolean) {
     if (p.timeline_bucket) {
       // The aggregate's byte total cannot be split further without inventing a
       // value for the single-socket part of a mixed or partially observed bucket.
-      if (!evidence || evidence.single_samples !== p.timeline_bucket.samples || evidence.group_samples) return [];
+      const nativeFull = p.timeline_bucket.native_samples === p.timeline_bucket.samples;
+      const pureSingle = Boolean(
+        evidence &&
+        nativeFull &&
+        evidence.group_samples === 0 &&
+        evidence.single_samples > 0 &&
+        evidence.comparable_samples === evidence.single_samples &&
+        p.protocol_counters_version === 1
+      );
+      if (!evidence || evidence.group_samples || (!pureSingle && evidence.single_samples !== p.timeline_bucket.samples)) return [];
     } else if (!usableNative(p) || group?.enabled ||
         (dir?.status !== "ok" && ((p.protocol_counters_version ?? 0) !== 0 || !(packets && packets > 0)))) {
       return [];
