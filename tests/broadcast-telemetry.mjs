@@ -219,3 +219,64 @@ test("per-leg history failure retains only the actual last successful snapshot",
   assert.deepEqual(retainFailedTimelineLegs(error,next).legs[0].retained_range,{from:10,to:20});
   assert.deepEqual(retainFailedTimelineLegs(error,next).legs[0].retained_events,[priorIncident]);
 });
+
+import { test as uxHardeningTest } from "node:test";
+import uxAssert from "node:assert/strict";
+import { dedupeFindings, sampleSpanSec, srtPacketsToMbps } from "../web/src/lib/broadcastTelemetry.ts";
+
+uxHardeningTest("srtPacketsToMbps converts SRT drops/retrans to Mb/s bounded by physical packet size", () => {
+  const sample = {
+    ts: 1000,
+    src_mbps: 10,
+    dst_mbps: 10,
+    src_packets: 1899,
+    dst_packets: 1899,
+    src_protocol_packets: 1899,
+    dst_protocol_packets: 1899,
+    protocol_counters_version: 1,
+    src_bytes: 2_500_000,
+    dst_bytes: 2_500_000,
+  };
+  uxAssert.equal(srtPacketsToMbps(sample, true, null, 2), null);
+  uxAssert.equal(srtPacketsToMbps(sample, true, 0, 2), 0);
+
+  const drop50 = srtPacketsToMbps(sample, true, 50, 2);
+  uxAssert.ok(drop50 !== null && drop50 > 0.2 && drop50 < 0.35, `expected ~0.263 Mb/s, got ${drop50}`);
+
+  const skewedSample = { ...sample, src_bytes: 0, src_packets: 5, src_protocol_packets: 5 };
+  const dropHigh = srtPacketsToMbps(skewedSample, true, 50, 2);
+  uxAssert.ok(dropHigh !== null && dropHigh <= 0.35 && dropHigh < sample.src_mbps, `must not exceed push ceiling: ${dropHigh}`);
+
+  const bucketSample = {
+    ...sample,
+    src_bytes: 0,
+    src_packets: 0,
+    src_protocol_packets: 0,
+    timeline_bucket: { samples: 30, native_samples: 30, latest_ts: 1060, fault_ts: 1000 },
+  };
+  uxAssert.equal(sampleSpanSec(bucketSample, 2, 2), 60);
+  const bucketDrop = srtPacketsToMbps(bucketSample, true, 100, 2, 2);
+  uxAssert.ok(bucketDrop !== null && bucketDrop > 0.01 && bucketDrop < 0.03, `bucket 60s rate ~0.018 Mb/s, got ${bucketDrop}`);
+});
+
+uxHardeningTest("dedupeFindings collapses repeated (segment, name), elevates worst tone, and toggles TS findings", () => {
+  const findings = [
+    { segment: "SRT Input", name: "Input RTT Elevated", tone: "warn", evidence: "210 ms", first: 100, last: 110, check: "RTT" },
+    { segment: "SRT Input", name: "Input RTT Elevated", tone: "bad", scope: "Current", evidence: "260 ms", check: "RTT" },
+    { segment: "SRT Output", name: "Media Integrity Error", tone: "bad", evidence: "3 CC errors", check: "MPEG-TS CC" },
+    { segment: "Relay", name: "Relay Queue Pressure", tone: "warn", evidence: "queue 80%", check: "Queue" },
+  ];
+
+  const mainView = dedupeFindings(findings, { includeTS: false });
+  uxAssert.equal(mainView.length, 2);
+  uxAssert.equal(mainView[0].name, "Input RTT Elevated");
+  uxAssert.equal(mainView[0].tone, "bad");
+  uxAssert.equal(mainView[0].scope, "Current");
+  uxAssert.equal(mainView[0].first, 100);
+  uxAssert.equal(mainView[0].last, 110);
+  uxAssert.equal(mainView[1].name, "Relay Queue Pressure");
+
+  const withTS = dedupeFindings(findings, { includeTS: true });
+  uxAssert.equal(withTS.length, 3);
+  uxAssert.ok(withTS.some((f) => f.name === "Media Integrity Error"));
+});
