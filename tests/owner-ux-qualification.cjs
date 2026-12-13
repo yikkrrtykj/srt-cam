@@ -175,7 +175,7 @@ async function run() {
       await textMatches(page.getByTestId("relay-disposition"), "9.470 ms");
       await textMatches(page.getByTestId("network-ingress"), "261");
       await textMatches(page.getByTestId("network-ingress"), "385");
-      await textMatches(page.getByTestId("ingress-ts"), /^0$/);
+      assert.equal(await page.getByTestId("mpeg-ts").count(), 0, "MPEG-TS must be hidden from main view");
       await page.getByTestId("transmission-charts").locator("canvas").first().waitFor();
       assert.equal(await page.getByTestId("fault-diagnostics").count(), 0);
       assert.equal(await page.getByText("Fault Diagnostics", { exact: true }).count(), 0);
@@ -183,18 +183,43 @@ async function run() {
       if(width===1920) {
         fonts = await verifyFont(page);
         positions = {};
-        for (const id of ["network-ingress","network-egress","relay-disposition","mpeg-ts"]) {
+        for (const id of ["network-ingress","network-egress","relay-disposition"]) {
           const box = await page.getByTestId(id).boundingBox();
           assert.ok(box && box.y >= 0 && box.y+box.height <= height, id+" extends past first screen: "+JSON.stringify(box));
           positions[id] = box;
         }
+        assert.equal(await page.getByTestId("fault-diagnostics-toggle").count(), 0);
+        assert.ok(Math.max(...Object.values(positions).map(box=>box.y)) -
+          Math.min(...Object.values(positions).map(box=>box.y)) <= 1, "live statistics must occupy one row");
+
+        const charts = page.getByTestId("transmission-charts");
+        const dirSwitch = charts.getByTestId("chart-direction-switch");
+        await dirSwitch.waitFor();
+        const inBtn = dirSwitch.getByRole("button", { name: /入站 Input/ });
+        const outBtn = dirSwitch.getByRole("button", { name: /出站 Output/ });
+        assert.equal(await inBtn.getAttribute("aria-pressed"), "true");
+        await charts.getByRole("button", { name: "Receive Buffer" }).waitFor();
+        await outBtn.click();
+        assert.equal(await outBtn.getAttribute("aria-pressed"), "true");
+        await charts.getByRole("button", { name: "Send Buffer" }).waitFor();
+        await inBtn.click();
+        assert.equal(await inBtn.getAttribute("aria-pressed"), "true");
+
+        await page.screenshot({path:join(out,"normal-"+width+".png"),fullPage:false});
+        await page.getByRole("tab",{name:"Diagnostics"}).click();
+        await page.getByTestId("technical-diagnostics").waitFor();
+        await textMatches(page.getByTestId("ingress-ts"), /^0$/);
+        await page.screenshot({path:join(out,"diagnostics.png"),fullPage:true});
+        await page.getByRole("tab",{name:"实时监看"}).click();
+      } else {
+        await page.screenshot({path:join(out,"normal-"+width+".png"),fullPage:width===390});
       }
-      await page.screenshot({path:join(out,"normal-"+width+".png"),fullPage:width===390});
       if(width===390) {
         await page.getByTestId("relay-disposition").screenshot({path:join(out,"mobile-relay.png")});
-        await page.getByTestId("mpeg-ts").screenshot({path:join(out,"mobile-mpeg-ts.png")});
         await page.getByTestId("network-ingress").screenshot({path:join(out,"mobile-input.png")});
         await page.getByTestId("network-egress").screenshot({path:join(out,"mobile-output.png")});
+        await page.getByRole("tab",{name:"Diagnostics"}).click();
+        await page.getByTestId("mpeg-ts").screenshot({path:join(out,"mobile-mpeg-ts.png")});
       }
       await page.close();
     }
@@ -214,11 +239,11 @@ async function run() {
       if ((mode === "history-failure" || mode === "leg-failure")) await page.clock.install();
       const trace = await scenario(page,ov,group,leg,mode);
       await workbench(page,candidate);
+      assert.equal(await page.getByTestId("mpeg-ts").count(), 0, mode+": MPEG-TS hidden from main view");
       const findings=page.getByTestId("fault-diagnostics");
       await textMatches(page.getByTestId("relay-received"), /[\d,]{4,}/);
       assert.equal(await findings.count(), 0, mode);
       if (mode==="partial") await textMatches(page.getByTestId("network-egress"), "观测不全");
-      if (mode==="one-sided-ts") await textMatches(page.getByTestId("egress-ts"), /^N\/A$/);
       const liveBounds = await page.getByTestId("selected-bounds").innerText();
       await page.getByRole("tab",{name:"Diagnostics"}).click();
       await page.getByTestId("technical-diagnostics").getByTestId("fault-diagnostics").waitFor();
@@ -245,8 +270,11 @@ async function run() {
         assert.equal(await page.getByTestId("full-health").count(),0);
       }
       if(mode==="one-sided-ts") {
-        await textMatches(page.getByTestId("partial-data"),"Output MPEG-TS 暂无观测");
-        assert.equal(await page.getByTestId("full-health").count(),0);
+        await page.getByRole("tab",{name:"Diagnostics"}).click();
+        await page.getByTestId("technical-diagnostics").waitFor();
+        await textMatches(page.getByTestId("egress-ts"), /^N\/A$/);
+        await textMatches(page.getByTestId("ts-partial-data"),"Output MPEG-TS 暂无观测");
+        await page.getByRole("tab",{name:"实时监看"}).click();
       }
       if(mode==="bonding") {
         await textMatches(findings,"Bonding Path Degradation");

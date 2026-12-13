@@ -401,3 +401,180 @@ test("per-leg history failure retains only the actual last successful snapshot",
   assert.deepEqual(retainFailedTimelineLegs(error,next).legs[0].retained_range,{from:10,to:20});
   assert.deepEqual(retainFailedTimelineLegs(error,next).legs[0].retained_events,[priorIncident]);
 });
+
+import { test as uxHardeningTest } from "node:test";
+import uxAssert from "node:assert/strict";
+import { dedupeFindings, sampleSpanSec, srtPacketsToMbps } from "../web/src/lib/broadcastTelemetry.ts";
+
+uxHardeningTest("srtPacketsToMbps converts SRT drops/retrans to Mb/s bounded by physical packet size", () => {
+  const sample = {
+    ts: 1000,
+    src_mbps: 10,
+    dst_mbps: 10,
+    src_packets: 1899,
+    dst_packets: 1899,
+    src_protocol_packets: 1899,
+    dst_protocol_packets: 1899,
+    protocol_counters_version: 1,
+    src_bytes: 2_500_000,
+    dst_bytes: 2_500_000,
+  };
+  uxAssert.equal(srtPacketsToMbps(sample, true, null, 2), null);
+  uxAssert.equal(srtPacketsToMbps(sample, true, 0, 2), 0);
+
+  const drop50 = srtPacketsToMbps(sample, true, 50, 2);
+  uxAssert.ok(drop50 !== null && drop50 > 0.2 && drop50 < 0.35, `expected ~0.263 Mb/s, got ${drop50}`);
+
+  const skewedSample = { ...sample, src_bytes: 0, src_packets: 5, src_protocol_packets: 5 };
+  const dropHigh = srtPacketsToMbps(skewedSample, true, 50, 2);
+  uxAssert.ok(dropHigh !== null && dropHigh <= 0.35 && dropHigh < sample.src_mbps, `must not exceed push ceiling: ${dropHigh}`);
+
+  const bucketSample = {
+    ...sample,
+    src_bytes: 0,
+    src_packets: 0,
+    src_protocol_packets: 0,
+    timeline_bucket: { samples: 30, native_samples: 30, latest_ts: 1060, fault_ts: 1000 },
+  };
+  uxAssert.equal(sampleSpanSec(bucketSample, 2, 2), 60);
+  const bucketDrop = srtPacketsToMbps(bucketSample, true, 100, 2, 2);
+  uxAssert.ok(bucketDrop !== null && bucketDrop > 0.01 && bucketDrop < 0.03, `bucket 60s rate ~0.018 Mb/s, got ${bucketDrop}`);
+});
+
+uxHardeningTest("dedupeFindings collapses repeated (segment, name), elevates worst tone, and toggles TS findings", () => {
+  const findings = [
+    { segment: "SRT Input", name: "Input RTT Elevated", tone: "warn", evidence: "210 ms", first: 100, last: 110, check: "RTT" },
+    { segment: "SRT Input", name: "Input RTT Elevated", tone: "bad", scope: "Current", evidence: "260 ms", check: "RTT" },
+    { segment: "SRT Output", name: "Media Integrity Error", tone: "bad", evidence: "3 CC errors", check: "MPEG-TS CC" },
+    { segment: "Relay", name: "Relay Queue Pressure", tone: "warn", evidence: "queue 80%", check: "Queue" },
+  ];
+
+  const mainView = dedupeFindings(findings, { includeTS: false });
+  uxAssert.equal(mainView.length, 2);
+  uxAssert.equal(mainView[0].name, "Input RTT Elevated");
+  uxAssert.equal(mainView[0].tone, "bad");
+  uxAssert.equal(mainView[0].scope, "Current");
+  uxAssert.equal(mainView[0].first, 100);
+  uxAssert.equal(mainView[0].last, 110);
+  uxAssert.equal(mainView[1].name, "Relay Queue Pressure");
+
+  const withTS = dedupeFindings(findings, { includeTS: true });
+  uxAssert.equal(withTS.length, 3);
+  uxAssert.ok(withTS.some((f) => f.name === "Media Integrity Error"));
+});
+
+import { summarizeProtocol } from "../web/src/lib/historicalTelemetry.ts";
+
+uxHardeningTest("single-socket v1 stream keeps valid percentage denominator across idle start and reconnects", () => {
+  const idleOrReconnect = {
+    ts: 100,
+    instance_id: "inst-1",
+    has_native_stats: true,
+    stats_status: "ok",
+    stats_stale: false,
+    protocol_counters_version: 1,
+    ingest_stats: { status: "unavailable" },
+    egress_stats: { status: "unavailable" },
+    src_connected: false,
+    dst_connected: false,
+    src_protocol_packets: 0,
+    dst_protocol_packets: 0,
+    src_lost: 0,
+    src_retrans: 0,
+    src_dropped: 0,
+    dst_lost: 0,
+    dst_retrans: 0,
+    dst_dropped: 0,
+  };
+  const streamingIn = {
+    ts: 102,
+    instance_id: "inst-1",
+    has_native_stats: true,
+    stats_status: "ok",
+    stats_stale: false,
+    protocol_counters_version: 1,
+    ingest_stats: { status: "ok" },
+    egress_stats: { status: "ok" },
+    src_connected: true,
+    dst_connected: true,
+    src_protocol_packets: 37509,
+    dst_protocol_packets: 36560,
+    src_packets: 37509,
+    dst_packets: 36560,
+    src_bytes: 50_920_000,
+    dst_bytes: 49_720_000,
+    src_lost: 237,
+    src_retrans: 307,
+    src_dropped: 0,
+    dst_lost: 0,
+    dst_retrans: 0,
+    dst_dropped: 0,
+    connection_changes: { source_reconnect: 1, destination_reconnect: 1 },
+  };
+
+  const ingress = directionalRange([idleOrReconnect, streamingIn], true);
+  const egress = directionalRange([idleOrReconnect, streamingIn], false);
+  uxAssert.equal(ingress.packets, 37509);
+  uxAssert.equal(ingress.denominator, 37746);
+  uxAssert.equal(ingress.reconnects, 1);
+  uxAssert.equal(egress.packets, 36560);
+  uxAssert.equal(egress.denominator, 36560);
+
+  const staleLeg = { ...idleOrReconnect, ingest_stats: { status: "stale" } };
+  uxAssert.equal(summarizeProtocol([staleLeg, streamingIn], true).denominator, null);
+
+  const contradictory = { ...idleOrReconnect, src_protocol_packets: 50, src_lost: 3 };
+  uxAssert.equal(summarizeProtocol([contradictory, streamingIn], true).denominator, null);
+});
+
+uxHardeningTest("pure single-socket v1 bucket with brief reconnect preserves packets, bytes, and denominator", () => {
+  const bucket = {
+    ts: 3600,
+    instance_id: "inst-1",
+    has_native_stats: true,
+    stats_status: "ok",
+    protocol_counters_version: 1,
+    src_protocol_packets: 37509,
+    dst_protocol_packets: 36560,
+    src_packets: 37509,
+    dst_packets: 36560,
+    src_bytes: 50_920_000,
+    dst_bytes: 49_720_000,
+    timeline_bucket: {
+      samples: 30,
+      native_samples: 30,
+      latest_ts: 3658,
+      fault_ts: 3600,
+      ingest_evidence: {
+        single_samples: 28,
+        comparable_samples: 28,
+        group_samples: 0,
+        group_drop_samples: 0,
+        single_lost: 237,
+        single_retrans: 307,
+        single_dropped: 0,
+        ts_observed_samples: 28,
+      },
+      egress_evidence: {
+        single_samples: 28,
+        comparable_samples: 28,
+        group_samples: 0,
+        group_drop_samples: 0,
+        single_lost: 0,
+        single_retrans: 0,
+        single_dropped: 0,
+        ts_observed_samples: 28,
+      },
+    },
+  };
+
+  const inRange = directionalRange([bucket], true);
+  uxAssert.equal(inRange.packets, 37509);
+  uxAssert.equal(inRange.bytes, 50_920_000);
+  uxAssert.equal(inRange.denominator, 37746);
+
+  const outRange = directionalRange([bucket], false);
+  uxAssert.equal(outRange.packets, 36560);
+  uxAssert.equal(outRange.bytes, 49_720_000);
+  uxAssert.equal(outRange.denominator, 36560);
+});

@@ -110,7 +110,16 @@ export function directionalRange(points: ChannelSample[], input: boolean) {
     if (p.timeline_bucket) {
       // The aggregate's byte total cannot be split further without inventing a
       // value for the single-socket part of a mixed or partially observed bucket.
-      if (!evidence || evidence.single_samples !== p.timeline_bucket.samples || evidence.group_samples) return [];
+      const nativeFull = p.timeline_bucket.native_samples === p.timeline_bucket.samples;
+      const pureSingle = Boolean(
+        evidence &&
+        nativeFull &&
+        evidence.group_samples === 0 &&
+        evidence.single_samples > 0 &&
+        evidence.comparable_samples === evidence.single_samples &&
+        p.protocol_counters_version === 1
+      );
+      if (!evidence || evidence.group_samples || (!pureSingle && evidence.single_samples !== p.timeline_bucket.samples)) return [];
     } else if (!usableNative(p) || group?.enabled ||
         (dir?.status !== "ok" && ((p.protocol_counters_version ?? 0) !== 0 || !(packets && packets > 0)))) {
       return [];
@@ -264,4 +273,96 @@ export function fieldFindings(group: SignalGroupLiveView, leg: LegLiveView, poin
   }
   results.push(...historicalFindings(points, events, leg, range));
   return results;
+}
+
+const TONE_RANK: Record<Tone, number> = {
+  bad: 3,
+  warn: 2,
+  unknown: 1,
+  ok: 0,
+};
+
+function isTSFinding(f: Finding): boolean {
+  return /\b(MPEG-TS|TS)\b|Continuity|Media Integrity|Sync Errors|\bTEI\b/i.test(`${f.name} ${f.check}`);
+}
+
+export function sampleSpanSec(s: ChannelSample, dtSec: number, cadenceSec = 2): number {
+  const safeCadence = Math.max(cadenceSec, 1);
+  if (s.timeline_bucket != null) {
+    const bucketSpan = (s.timeline_bucket.samples ?? 0) * safeCadence;
+    return Math.max(Number.isFinite(dtSec) && dtSec > 0 ? dtSec : 0, bucketSpan, safeCadence);
+  }
+  if (!Number.isFinite(dtSec) || dtSec <= 0) return safeCadence;
+  return Math.min(Math.max(dtSec, safeCadence), safeCadence * 7.5);
+}
+
+export function srtPacketsToMbps(
+  s: ChannelSample,
+  ingress: boolean,
+  pkts: number | null,
+  dtSec: number,
+  cadenceSec = 2,
+): number | null {
+  if (pkts == null || !Number.isFinite(pkts)) return null;
+  if (pkts <= 0) return 0;
+  const span = sampleSpanSec(s, dtSec, cadenceSec);
+  const legBytes = (ingress ? s.src_bytes : s.dst_bytes) ?? 0;
+  const legPkts =
+    (ingress
+      ? (s.src_protocol_packets ?? s.src_packets)
+      : (s.dst_protocol_packets ?? s.dst_packets)) ?? 0;
+  let pktBytes = 1360;
+  if (legBytes > 0 && legPkts > 0) {
+    const measured = legBytes / legPkts;
+    if (measured >= 188 && measured <= 1500) {
+      pktBytes = measured;
+    }
+  } else {
+    const mbps = observedBitrate(s, ingress) ?? (ingress ? s.src_mbps : s.dst_mbps);
+    if (mbps > 0 && legPkts > 0) {
+      const implied = (mbps * span * 1e6) / (8 * legPkts);
+      if (implied >= 188 && implied <= 1500) {
+        pktBytes = implied;
+      }
+    }
+  }
+  return Number(((pkts * pktBytes * 8) / (span * 1e6)).toFixed(4));
+}
+
+export function dedupeFindings(findings: Finding[], opts?: { includeTS?: boolean }): Finding[] {
+  const includeTS = opts?.includeTS ?? true;
+  const byKey = new Map<string, Finding & { order: number }>();
+  findings.forEach((f, idx) => {
+    if (!includeTS && isTSFinding(f)) return;
+    const key = `${f.segment}::${f.name}`;
+    const existing = byKey.get(key);
+    if (!existing) {
+      byKey.set(key, { ...f, order: idx });
+      return;
+    }
+    const incomingRank = TONE_RANK[f.tone];
+    const existingRank = TONE_RANK[existing.tone];
+    const takeIncomingPrimary =
+      incomingRank > existingRank ||
+      (incomingRank === existingRank && f.scope === "Current" && existing.scope !== "Current");
+    const primary = takeIncomingPrimary ? f : existing;
+    const first =
+      existing.first != null && f.first != null
+        ? Math.min(existing.first, f.first)
+        : existing.first ?? f.first;
+    const last =
+      existing.last != null && f.last != null
+        ? Math.max(existing.last, f.last)
+        : existing.last ?? f.last;
+    byKey.set(key, {
+      ...primary,
+      scope: existing.scope === "Current" || f.scope === "Current" ? "Current" : primary.scope,
+      first,
+      last,
+      order: existing.order,
+    });
+  });
+  return [...byKey.values()]
+    .sort((a, b) => TONE_RANK[b.tone] - TONE_RANK[a.tone] || a.order - b.order)
+    .map(({ order: _order, ...rest }) => rest);
 }

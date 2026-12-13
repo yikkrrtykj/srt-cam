@@ -476,7 +476,16 @@ async function run() {
     await assertCompact();
     const chartHeader = comparison.page.getByTestId("transmission-charts");
     const bounds = await chartHeader.getByTestId("selected-bounds").innerText();
-    const metricIds = ["network-ingress", "network-egress", "relay-disposition", "mpeg-ts"];
+    const liveMetricIds = ["network-ingress", "network-egress", "relay-disposition"];
+    const metricIds = [...liveMetricIds,"mpeg-ts"];
+    assert.equal(await comparison.page.getByTestId("mpeg-ts").count(), 0);
+    const directionSwitch = chartHeader.getByTestId("chart-direction-switch");
+    await directionSwitch.getByRole("button", {name:/出站 Output/}).click();
+    await chartHeader.getByRole("button", { name: "Send Buffer" }).waitFor();
+    await comparison.page.screenshot({path:join(output,"v405-live-output.png")});
+    await directionSwitch.getByRole("button", {name:/入站 Input/}).click();
+    await chartHeader.getByRole("button", { name: "Receive Buffer" }).waitFor();
+    assert.equal(historyRequests,1,"chart direction must reuse loaded history");
     const liveGeometry = await comparison.page.evaluate(ids => {
       const rect = id => document.querySelector('[data-testid="' + id + '"]').getBoundingClientRect();
       const charts = rect("transmission-charts");
@@ -484,7 +493,7 @@ async function run() {
         const box = rect(id);
         return [id, { gap: box.top - charts.bottom, bottom: box.bottom }];
       }));
-    }, metricIds);
+    }, liveMetricIds);
     for (const [id, box] of Object.entries(liveGeometry)) {
       assert.ok(box.gap >= 0 && box.gap <= 12 && box.bottom <= viewport.height, id + " " + JSON.stringify(box));
     }
@@ -494,6 +503,7 @@ async function run() {
     const diagnostics = comparison.page.getByTestId("technical-diagnostics");
     await comparison.page.getByRole("tab", { name: "Diagnostics" }).click();
     await textMatches(diagnostics.getByTestId("fault-diagnostics"), "Lost Packets 1,200");
+    await diagnostics.getByTestId("mpeg-ts").waitFor();
     assert.equal(await diagnostics.getByTestId("selected-bounds").innerText(), bounds);
     await comparison.page.screenshot({ path: join(output, "v405-diagnostics.png") });
     await comparison.page.getByRole("tab", { name: "实时监看" }).click();

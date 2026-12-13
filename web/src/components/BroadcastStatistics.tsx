@@ -146,9 +146,12 @@ function RelayStats({ relay, relayBytes, leg, partial }: { relay: Accounting; re
   </Section>;
 }
 
-function TransportStats({ leg, input, output, technical }: { leg: LegLiveView; input: ReturnType<typeof transportRange>; output: ReturnType<typeof transportRange>; technical: boolean }) {
+function TransportStats({ leg, input, output, technical, hasObservedMedia }: { leg: LegLiveView; input: ReturnType<typeof transportRange>; output: ReturnType<typeof transportRange>; technical: boolean; hasObservedMedia?: boolean }) {
   const a = currentAvailable(leg) && leg.sample.src_connected ? leg.sample.ingest_ts : undefined;
   const b = currentAvailable(leg) && leg.sample.dst_connected ? leg.sample.egress_ts : undefined;
+  const tsPartial = Boolean(technical && hasObservedMedia) && (input.partial || output.partial || input.observations === 0 || output.observations === 0);
+  const noErrorsInObservedTS = (input.observations > 0 && input.partial && !input.errors) || (output.observations > 0 && output.partial && !output.errors);
+  const tsErrors = input.errors + output.errors;
   const rows = [
     ["TS Packets", input.sum("ts_packets"), output.sum("ts_packets")],
     ["Continuity Errors", input.sum("cc_errors"), output.sum("cc_errors")],
@@ -165,6 +168,15 @@ function TransportStats({ leg, input, output, technical }: { leg: LegLiveView; i
   ] as [string, number | null, number | null][];
   const tsLock = (s: typeof a) => s ? s.has_ts_lock ? "Locked" : "No Lock" : "N/A";
   return <Section title="MPEG-TS Statistics" scope="Selected Range · TS Packets" testId="mpeg-ts">
+    {tsPartial && <p data-testid="ts-partial-data" className="px-3 pt-1.5 text-xs text-amber-300">
+      Partial TS Data
+      {!input.observations && " · Input MPEG-TS 暂无观测"}
+      {!output.observations && " · Output MPEG-TS 暂无观测"}
+      {noErrorsInObservedTS && " · MPEG-TS 已观测数据未见异常，部分时段缺少统计"}
+    </p>}
+    {technical && tsErrors > 0 && <p data-testid="ts-integrity-status" className="px-3 pt-1 text-xs text-red-400">
+      Media Integrity Error · Input {count(input.errors)} / Output {count(output.errors)} TS errors
+    </p>}
     <table className="workbench-table">
       <thead><tr><th scope="col">Metric</th>
         <th scope="col">Input{input.partial && input.observations > 0 && <span className={colors.warn}> · 部分</span>}</th>
@@ -271,16 +283,16 @@ export function BroadcastStatistics({ group, leg, points, relayPoints, range, lo
         </Section>
       </div>
       <TechnicalDetails leg={leg} relay={relay} relayBytes={relayBytes} />
-      <TransportStats leg={leg} input={a} output={b} technical />
+      <TransportStats leg={leg} input={a} output={b} technical hasObservedMedia={hasObservedMedia} />
     </div>;
   }
 
   return <div className="broadcast-stats space-y-2" data-testid="broadcast-statistics">
-    <div className={`broadcast-metrics grid min-w-0 gap-2 lg:grid-cols-2 ${comparison ? "" : "2xl:grid-cols-4"}`}>
+    <div className={`broadcast-metrics grid min-w-0 gap-2 ${comparison ? "lg:grid-cols-2" : "lg:grid-cols-3"}`}>
       <LinkStats leg={leg} input data={input} />
       <LinkStats leg={leg} input={false} data={output} />
       <RelayStats leg={leg} relay={relay} relayBytes={relayBytes} partial={relay.state === "incomplete" || (coverage.edges && !coverage.offset)} />
-      <TransportStats leg={leg} input={a} output={b} technical={false} />
+      {comparison && <TransportStats leg={leg} input={a} output={b} technical={false} />}
     </div>
     {(s.ingest_bonding?.enabled || s.egress_bonding?.enabled) && <Section title="Bonding Statistics" scope="Native Group / Separate Member Paths" testId="bonding-statistics">
       <div className="grid min-w-0 gap-2 lg:grid-cols-2">
