@@ -64,15 +64,20 @@ pub struct AppAccountingSnapshot {
     pub last_connect_error: String,
 }
 
+pub const PACKET_BUF_CAPACITY: usize = 2048;
+
 struct QueuedItem {
-    payload: Arc<[u8]>,
+    buf: Vec<u8>,
+    len: usize,
     rx_ns: i64,
     enqueued_ns: i64,
 }
 
 struct QueueState {
     buf: VecDeque<QueuedItem>,
+    free_pool: Vec<Vec<u8>>,
     closed: bool,
+    waiters: usize,
     receiver_state: ReceiverState,
     queue_drop_classes: QueueDropClasses,
 
@@ -101,6 +106,16 @@ struct QueueState {
     last_connect_error: String,
 }
 
+#[inline]
+fn recycle_buf(pool: &mut Vec<Vec<u8>>, max_pool: usize, buf: Vec<u8>) {
+    if buf.len() == PACKET_BUF_CAPACITY
+        && buf.capacity() <= PACKET_BUF_CAPACITY * 2
+        && pool.len() < max_pool
+    {
+        pool.push(buf);
+    }
+}
+
 /// Bounded single-producer single-consumer ring queue with single-mutex strict conservation accounting.
 ///
 /// Decouples SRT ingest from SRT egress so slow/disconnected egress NEVER stalls ingest,
@@ -113,18 +128,19 @@ pub struct RingQueue {
 
 /// RAII handle for a message currently popped from the ring queue and in-flight inside egress send.
 /// Dropping without explicitly settling accounts it to `shutdown_drop` so conservation never breaks.
-pub struct InflightPacket {
-    queue: Arc<RingQueue>,
-    payload: Arc<[u8]>,
+pub struct InflightPacket<'a> {
+    queue: &'a RingQueue,
+    buf: Vec<u8>,
+    len: usize,
     rx_ns: i64,
     enqueued_ns: i64,
     settled: bool,
 }
 
-impl InflightPacket {
+impl InflightPacket<'_> {
     #[inline]
     pub fn payload(&self) -> &[u8] {
-        &self.payload
+        &self.buf[..self.len]
     }
 
     #[inline]
@@ -139,46 +155,54 @@ impl InflightPacket {
 
     pub fn complete_tx_ok(mut self) {
         self.settled = true;
-        let len = self.payload.len() as u64;
+        let len = self.len as u64;
+        let buf = std::mem::take(&mut self.buf);
         let mut g = self.queue.inner.lock().unwrap();
         g.inflight_pkts -= 1;
         g.inflight_bytes -= len;
         g.tx_ok_pkts += 1;
         g.tx_ok_bytes += len;
+        recycle_buf(&mut g.free_pool, self.queue.cap + 4, buf);
     }
 
     pub fn complete_tx_failed(mut self, err_msg: String) {
         self.settled = true;
-        let len = self.payload.len() as u64;
+        let len = self.len as u64;
+        let buf = std::mem::take(&mut self.buf);
         let mut g = self.queue.inner.lock().unwrap();
         g.inflight_pkts -= 1;
         g.inflight_bytes -= len;
         g.tx_failed_pkts += 1;
         g.tx_failed_bytes += len;
         g.last_send_error = err_msg;
+        recycle_buf(&mut g.free_pool, self.queue.cap + 4, buf);
     }
 
     pub fn complete_shutdown_drop(mut self) {
         self.settled = true;
-        let len = self.payload.len() as u64;
+        let len = self.len as u64;
+        let buf = std::mem::take(&mut self.buf);
         let mut g = self.queue.inner.lock().unwrap();
         g.inflight_pkts -= 1;
         g.inflight_bytes -= len;
         g.shutdown_drop_pkts += 1;
         g.shutdown_drop_bytes += len;
+        recycle_buf(&mut g.free_pool, self.queue.cap + 4, buf);
     }
 }
 
-impl Drop for InflightPacket {
+impl Drop for InflightPacket<'_> {
     fn drop(&mut self) {
         if !self.settled {
             self.settled = true;
-            let len = self.payload.len() as u64;
+            let len = self.len as u64;
+            let buf = std::mem::take(&mut self.buf);
             let mut g = self.queue.inner.lock().unwrap();
             g.inflight_pkts -= 1;
             g.inflight_bytes -= len;
             g.shutdown_drop_pkts += 1;
             g.shutdown_drop_bytes += len;
+            recycle_buf(&mut g.free_pool, self.queue.cap + 4, buf);
         }
     }
 }
@@ -190,7 +214,9 @@ impl RingQueue {
             cap,
             inner: Mutex::new(QueueState {
                 buf: VecDeque::with_capacity(cap),
+                free_pool: Vec::with_capacity(cap + 4),
                 closed: false,
+                waiters: 0,
                 receiver_state: ReceiverState::Waiting,
                 queue_drop_classes: QueueDropClasses::default(),
                 rx_ok_pkts: 0,
@@ -220,22 +246,36 @@ impl RingQueue {
         }
     }
 
-    /// Record a successfully received media message and enqueue it without blocking.
-    /// Returns true if an older queued packet was evicted due to capacity overflow.
-    pub fn enqueue_rx(&self, payload: Arc<[u8]>, rx_ns: i64, enqueued_ns: i64) -> bool {
-        let len = payload.len() as u64;
+    pub fn take_buf(&self) -> Vec<u8> {
+        let mut g = self.inner.lock().unwrap();
+        g.free_pool
+            .pop()
+            .unwrap_or_else(|| vec![0u8; PACKET_BUF_CAPACITY])
+    }
+
+    /// Record a successfully received media message and swap in a fresh buffer from the pool.
+    /// Zero steady-state heap allocations once buffers circulate between ingest and egress.
+    pub fn enqueue_rx_buf(
+        &self,
+        buf: Vec<u8>,
+        len: usize,
+        rx_ns: i64,
+        enqueued_ns: i64,
+    ) -> (bool, Vec<u8>) {
+        let len_u64 = len as u64;
+        let mut reused_evicted: Option<Vec<u8>> = None;
         let mut g = self.inner.lock().unwrap();
         g.rx_ok_pkts += 1;
-        g.rx_ok_bytes += len;
+        g.rx_ok_bytes += len_u64;
         if g.closed {
             g.shutdown_drop_pkts += 1;
-            g.shutdown_drop_bytes += len;
-            return false;
+            g.shutdown_drop_bytes += len_u64;
+            return (false, buf);
         }
         let mut evicted = false;
         if g.buf.len() >= self.cap {
             if let Some(old) = g.buf.pop_front() {
-                let old_len = old.payload.len() as u64;
+                let old_len = old.len as u64;
                 g.queue_pending_pkts -= 1;
                 g.queue_pending_bytes -= old_len;
                 g.queue_drop_pkts += 1;
@@ -254,20 +294,39 @@ impl RingQueue {
                         g.queue_drop_classes.unknown_bytes += old_len;
                     }
                 }
+                if old.buf.len() == PACKET_BUF_CAPACITY
+                    && old.buf.capacity() <= PACKET_BUF_CAPACITY * 2
+                {
+                    reused_evicted = Some(old.buf);
+                }
                 evicted = true;
             }
         }
         g.buf.push_back(QueuedItem {
-            payload,
+            buf,
+            len,
             rx_ns,
             enqueued_ns,
         });
         g.queue_pending_pkts += 1;
-        g.queue_pending_bytes += len;
+        g.queue_pending_bytes += len_u64;
         if g.buf.len() > g.queue_peak {
             g.queue_peak = g.buf.len();
         }
-        self.not_empty.notify_one();
+        if g.waiters > 0 {
+            self.not_empty.notify_one();
+        }
+        let next_buf = reused_evicted
+            .or_else(|| g.free_pool.pop())
+            .unwrap_or_else(|| vec![0u8; PACKET_BUF_CAPACITY]);
+        (evicted, next_buf)
+    }
+
+    /// Record a successfully received media message and enqueue it without blocking.
+    /// Returns true if an older queued packet was evicted due to capacity overflow.
+    pub fn enqueue_rx(&self, payload: Arc<[u8]>, rx_ns: i64, enqueued_ns: i64) -> bool {
+        let len = payload.len();
+        let (evicted, _) = self.enqueue_rx_buf(payload.to_vec(), len, rx_ns, enqueued_ns);
         evicted
     }
 
@@ -277,21 +336,24 @@ impl RingQueue {
     }
 
     /// Pop the oldest queued packet into inflight state, waiting up to `timeout`.
-    pub fn pop_for_send(self: &Arc<Self>, timeout: Duration) -> Option<InflightPacket> {
+    pub fn pop_for_send(&self, timeout: Duration) -> Option<InflightPacket<'_>> {
         let mut g = self.inner.lock().unwrap();
         if g.buf.is_empty() && !g.closed {
+            g.waiters += 1;
             let (guard, _) = self.not_empty.wait_timeout(g, timeout).unwrap();
             g = guard;
+            g.waiters = g.waiters.saturating_sub(1);
         }
         let item = g.buf.pop_front()?;
-        let len = item.payload.len() as u64;
+        let len_u64 = item.len as u64;
         g.queue_pending_pkts -= 1;
-        g.queue_pending_bytes -= len;
+        g.queue_pending_bytes -= len_u64;
         g.inflight_pkts += 1;
-        g.inflight_bytes += len;
+        g.inflight_bytes += len_u64;
         Some(InflightPacket {
-            queue: Arc::clone(self),
-            payload: item.payload,
+            queue: self,
+            buf: item.buf,
+            len: item.len,
             rx_ns: item.rx_ns,
             enqueued_ns: item.enqueued_ns,
             settled: false,
@@ -305,7 +367,9 @@ impl RingQueue {
         let pkts = g.queue_pending_pkts;
         let bytes = g.queue_pending_bytes;
         if pkts > 0 {
-            g.buf.clear();
+            while let Some(item) = g.buf.pop_front() {
+                recycle_buf(&mut g.free_pool, self.cap + 4, item.buf);
+            }
             g.queue_pending_pkts = 0;
             g.queue_pending_bytes = 0;
             g.reconnect_flush_pkts += pkts;
@@ -319,7 +383,9 @@ impl RingQueue {
         let mut g = self.inner.lock().unwrap();
         g.closed = true;
         if g.queue_pending_pkts > 0 {
-            g.buf.clear();
+            while let Some(item) = g.buf.pop_front() {
+                recycle_buf(&mut g.free_pool, self.cap + 4, item.buf);
+            }
             g.shutdown_drop_pkts += g.queue_pending_pkts;
             g.shutdown_drop_bytes += g.queue_pending_bytes;
             g.queue_pending_pkts = 0;
@@ -558,5 +624,44 @@ mod tests {
         assert_eq!(final_snap.rx_ok_pkts, 4000);
         assert_eq!(final_snap.queue_pending_pkts, 0);
         assert_eq!(final_snap.inflight_pkts, 0);
+    }
+
+    #[test]
+    fn enqueue_rx_buf_recycles_steady_state_buffers_and_preserves_conservation() {
+        let q = RingQueue::new(4);
+        let mut buf = q.take_buf();
+        assert_eq!(buf.len(), PACKET_BUF_CAPACITY);
+
+        let initial_ptr = buf.as_ptr();
+        let mut ptrs = std::collections::HashSet::new();
+        ptrs.insert(initial_ptr);
+
+        for i in 0..200u64 {
+            let len = 1316;
+            buf[..len].fill((i & 0xFF) as u8);
+            let (_, next) = q.enqueue_rx_buf(buf, len, i as i64, i as i64);
+            ptrs.insert(next.as_ptr());
+            let inf = q.pop_for_send(Duration::from_millis(5)).unwrap();
+            assert_eq!(inf.payload().len(), len);
+            inf.complete_tx_ok();
+            buf = next;
+        }
+        // Only initial + at most 1 queued buffer needed in steady-state ping-pong.
+        assert!(ptrs.len() <= 3, "expected buffer reuse, saw {} allocations", ptrs.len());
+
+        // Overflow eviction returns an already allocated buffer cleanly.
+        for i in 0..10u64 {
+            let (_, next) = q.enqueue_rx_buf(buf, 1316, i as i64, i as i64);
+            buf = next;
+        }
+        assert_eq!(q.flush_for_reconnect(), (4, 4 * 1316));
+        q.close();
+
+        let snap = q.accounting_snapshot();
+        assert!(snap.conservation_ok, "snap={snap:?}");
+        assert_eq!(snap.rx_ok_pkts, 210);
+        assert_eq!(snap.tx_ok_pkts, 200);
+        assert_eq!(snap.queue_drop_pkts, 6);
+        assert_eq!(snap.reconnect_flush_pkts, 4);
     }
 }

@@ -60,6 +60,15 @@ impl PreviewHub {
         }
     }
 
+    #[inline]
+    pub fn broadcast_slice(&self, payload: &[u8]) {
+        if self.viewer_count.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        let pkt: Arc<[u8]> = Arc::from(payload);
+        self.broadcast(&pkt);
+    }
+
     pub fn subscribe(self: &Arc<Self>) -> Option<PreviewSubscription> {
         let mut guard = self.subs.lock().unwrap();
         if guard.len() >= self.max_viewers {
