@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"slices"
+	"sync"
 	"time"
 
 	"github.com/yikkrrtykj/srt-cam/internal/model"
@@ -61,6 +63,11 @@ type historyWorker struct {
 	demand   chan historyDemand
 	cancel   context.CancelFunc
 	done     chan struct{}
+
+	// In worker order, at most one running and one queued cold fill. Readers
+	// share completion, never the original request's range or snapshot.
+	mu    sync.Mutex
+	fills []historyDemand
 }
 
 type historyDemand struct {
@@ -129,7 +136,7 @@ func (s *Store) startHistoryWorker() {
 // fill completes. Keep the bounded fill useful for the next reader, but never
 // retain a request's snapshot or a reader connection while waiting.
 func (s *Store) fillRequestedHistory(ctx context.Context, job historyDemand) {
-	defer close(job.done)
+	defer s.history.finishDemand(job)
 	ctx, cancel := context.WithDeadline(ctx, job.deadline)
 	defer cancel()
 	// A failed or interrupted fill is safe: the new read snapshot below uses
@@ -151,6 +158,18 @@ func (s *Store) fillRequestedHistory(ctx context.Context, job historyDemand) {
 		return
 	}
 	_ = s.warmHistory(ctx, job.key, job.from, job.to, job.bucket, 0)
+}
+
+func (h *historyWorker) finishDemand(job historyDemand) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for i, active := range h.fills {
+		if active.done == job.done {
+			h.fills = slices.Delete(h.fills, i, i+1)
+			break
+		}
+	}
+	close(job.done)
 }
 
 func (s *Store) queueHistoryWarm(samples []model.ChannelSample) {
@@ -190,27 +209,54 @@ func fullHistoryBuckets(from, to, bucket int64) (int64, int64) {
 func (s *Store) requestHistoryFill(ctx context.Context, tx *sql.Tx, job historyDemand, covered int) *historyDemand {
 	lookback := historyLookback(job.bucket)
 	now := time.Now()
-	if s.history == nil || lookback == 0 || job.to-job.from > lookback || job.from < now.Unix()-2*lookback ||
-		job.to > now.Unix()+2 || s.db.Stats().InUse != 0 {
+	h := s.history
+	if h == nil || lookback == 0 || job.to-job.from > lookback || job.from < now.Unix()-2*lookback ||
+		job.to > now.Unix()+2 {
 		return nil
 	}
+	start := s.db.Stats().InUse == 0
 	if len(job.refresh) == 0 {
 		first, last := fullHistoryBuckets(job.from, job.to, job.bucket)
-		if lookback != 86400 || int64(covered)*2 >= (last-first)/job.bucket+1 {
+		total := (last-first)/job.bucket + 1
+		if lookback != 86400 || total-int64(covered) < 64 {
 			return nil
 		}
-		var earliest int64
-		err := tx.QueryRowContext(ctx, `SELECT ts FROM channel_samples
+		start = start && int64(covered)*2 < total
+		if start {
+			var earliest int64
+			err := tx.QueryRowContext(ctx, `SELECT ts FROM channel_samples
 WHERE node_id=? AND channel_id=? AND ts BETWEEN ? AND ? ORDER BY ts LIMIT 1`,
-			job.key.node, job.key.channel, first, last+job.bucket-1).Scan(&earliest)
-		if err != nil || (last-earliest+earliest%job.bucket)/job.bucket+1-int64(covered) < 64 {
-			return nil
+				job.key.node, job.key.channel, first, last+job.bucket-1).Scan(&earliest)
+			start = err == nil && (last-earliest+earliest%job.bucket)/job.bucket+1-int64(covered) >= 64
 		}
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if ctx.Err() != nil {
+		return nil
+	}
+	// Two viewers can open a day a few seconds apart. A matching fill can
+	// already be writing or more than half complete. Joining it needs no
+	// additional writer slot and must not extend its original deadline.
+	if len(job.refresh) == 0 {
+		near := func(a, b int64) bool { return a >= b-job.bucket && a <= b+job.bucket }
+		for _, active := range h.fills {
+			if active.key == job.key && active.bucket == job.bucket && time.Now().Before(active.deadline) &&
+				near(active.from, job.from) && near(active.to, job.to) {
+				return &active
+			}
+		}
+	}
+	if !start || s.db.Stats().InUse != 0 {
+		return nil
 	}
 	job.deadline = now.Add(12 * time.Second)
 	job.done = make(chan struct{})
 	select {
-	case s.history.demand <- job:
+	case h.demand <- job:
+		if len(job.refresh) == 0 {
+			h.fills = append(h.fills, job)
+		}
 		return &job
 	default:
 		return nil

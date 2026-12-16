@@ -75,6 +75,102 @@ func TestHistoryColdDayFillsOnlyCompleteRequestedBuckets(t *testing.T) {
 	}
 }
 
+func TestHistoryNearbyDayJoinsQueuedAndRunningFill(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	s, err := openStore(filepath.Join(t.TempDir(), "nearby.db"), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	to := time.Now().Unix()/96*96 - 5
+	from := to - 86400
+	key := historyKey{"node", "day"}
+	var rows []model.ChannelSample
+	for _, ts := range []int64{from, from + 200, to - 10, to, to + 1} {
+		rows = append(rows, timelineSample(ts, key.channel))
+	}
+	if err := s.InsertSamples(ctx, model.HostSample{Timestamp: to, NodeID: key.node}, rows); err != nil {
+		t.Fatal(err)
+	}
+	h := &historyWorker{demand: make(chan historyDemand, 1), done: make(chan struct{})}
+	s.history = h
+	defer func() { s.history = nil }()
+	request := func(job historyDemand, covered int) *historyDemand {
+		t.Helper()
+		tx, err := s.reader.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback()
+		return s.requestHistoryFill(ctx, tx, job, covered)
+	}
+	day := historyDemand{key: key, from: from, to: to, bucket: 96}
+	current := request(day, 0)
+	if current == nil {
+		t.Fatal("expected a cold day request")
+	}
+	shifted := historyDemand{key: key, from: from + 1, to: to + 1, bucket: 96}
+	joined := request(shifted, 0)
+	if joined == nil || joined.done != current.done || !joined.deadline.Equal(current.deadline) {
+		t.Fatal("adjacent window fell back to raw while the same fill was queued")
+	}
+	for _, other := range []historyDemand{
+		{key: historyKey{"other", "day"}, from: from, to: to, bucket: 96},
+		{key: historyKey{"node", "other"}, from: from, to: to, bucket: 96},
+		{key: key, from: from + 1, to: to, bucket: 95},
+		{key: key, from: from - 300, to: to - 300, bucket: 96},
+		{key: key, from: from, to: to, bucket: 96, refresh: []int64{from + 5}},
+	} {
+		if request(other, 0) != nil {
+			t.Fatalf("unrelated work joined a full queue: %+v", other)
+		}
+	}
+	running := <-h.demand
+	writer, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined = request(shifted, 600)
+	if err := writer.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if joined == nil || joined.done != running.done || len(h.demand) != 0 {
+		t.Fatal("a running fill must be reusable without taking another writer slot")
+	}
+	// An intermediate range overlaps both fills. Wait for the first one,
+	// not the second job still waiting for the worker.
+	distant := historyDemand{key: key, from: from - 160, to: to - 160, bucket: 96}
+	if queued := request(distant, 0); queued == nil || queued.done == running.done || len(h.demand) != 1 {
+		t.Fatal("expected a separate queued fill for a more distant day")
+	}
+	middle := historyDemand{key: key, from: from - 80, to: to - 80, bucket: 96}
+	if joined := request(middle, 600); joined == nil || joined.done != running.done {
+		t.Fatal("reader joined the queue instead of the running fill")
+	}
+	// Each reader still takes a fresh snapshot and clips its own edges.
+	s.fillRequestedHistory(ctx, running)
+	queued := <-h.demand
+	if joined := request(middle, 600); joined == nil || joined.done != queued.done {
+		t.Fatal("finishing one fill lost the queued fill")
+	}
+	h.finishDemand(queued)
+	for _, tc := range []struct {
+		window historyDemand
+		first  int64
+	}{{day, from}, {shifted, from + 200}} {
+		window := tc.window
+		points, err := s.QueryChannelTimeline(ctx, key.node, key.channel, window.from, window.to, 900)
+		if err != nil || len(points) == 0 || points[0].TimelineBucket.LatestTS != tc.first ||
+			points[len(points)-1].TimelineBucket.LatestTS != window.to {
+			t.Fatalf("wrong edges for %d..%d: %d points, %v", window.from, window.to, len(points), err)
+		}
+	}
+	if request(shifted, 600) != nil {
+		t.Fatal("completed fill still registered")
+	}
+}
+
 func TestHistoryFillAdmissionAndCancellation(t *testing.T) {
 	s, err := openStore(filepath.Join(t.TempDir(), "queue.db"), false)
 	if err != nil {
@@ -142,5 +238,14 @@ func TestHistoryFillAdmissionAndCancellation(t *testing.T) {
 	if job.key != (historyKey{"node", "day"}) || job.bucket != 96 {
 		t.Fatalf("wrong job: %+v", job)
 	}
-	close(job.done)
+	tx, err := s.reader.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	other := s.requestHistoryFill(ctx, tx, historyDemand{key: job.key, from: from + 1, to: to + 1, bucket: 96}, 0)
+	if other == nil || other.done != job.done || len(h.demand) != 0 {
+		t.Fatal("cancelling the first reader discarded the shared fill")
+	}
+	h.finishDemand(job)
 }
