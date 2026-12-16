@@ -51,6 +51,9 @@ struct PidEntry {
 struct TsCcState {
     snap: TsCcSnapshot,
     pids: [PidEntry; MAX_TRACKED_PIDS],
+    last_pid: u16,
+    last_idx: usize,
+    has_last: bool,
     session_locked: bool,
 }
 
@@ -59,6 +62,9 @@ impl TsCcState {
         Self {
             snap: TsCcSnapshot::default(),
             pids: [PidEntry::default(); MAX_TRACKED_PIDS],
+            last_pid: 0,
+            last_idx: 0,
+            has_last: false,
             session_locked: false,
         }
     }
@@ -67,12 +73,22 @@ impl TsCcState {
     /// monotonic process-level cumulative counters.
     fn reset_session(&mut self) {
         self.pids = [PidEntry::default(); MAX_TRACKED_PIDS];
+        self.last_pid = 0;
+        self.last_idx = 0;
+        self.has_last = false;
         self.session_locked = false;
         self.snap.active_pids = 0;
         self.snap.has_ts_lock = false;
     }
 
-    fn find_or_insert_pid(&mut self, pid: u16) -> Option<usize> {
+    #[inline]
+    fn lookup_or_insert_pid(&mut self, pid: u16) -> Option<(usize, bool)> {
+        if self.has_last && self.last_pid == pid {
+            let entry = &self.pids[self.last_idx];
+            if entry.used && entry.pid == pid {
+                return Some((self.last_idx, true));
+            }
+        }
         let mask = MAX_TRACKED_PIDS - 1;
         let start = (pid as usize * 40503) & mask;
         let mut first_empty = None;
@@ -81,9 +97,12 @@ impl TsCcState {
             let entry = &self.pids[idx];
             if entry.used {
                 if entry.pid == pid {
-                    return Some(idx);
+                    self.last_pid = pid;
+                    self.last_idx = idx;
+                    self.has_last = true;
+                    return Some((idx, true));
                 }
-            } else if first_empty.is_none() {
+            } else {
                 first_empty = Some(idx);
                 break;
             }
@@ -97,7 +116,10 @@ impl TsCcState {
                 last_payload_hash: 0,
             };
             self.snap.active_pids += 1;
-            return Some(idx);
+            self.last_pid = pid;
+            self.last_idx = idx;
+            self.has_last = true;
+            return Some((idx, false));
         }
         None
     }
@@ -207,7 +229,7 @@ impl TsCcState {
             // Adaptation-only packet (no payload): CC does not increment per ISO/IEC 13818-1.
             self.snap.adaptation_only_pkts_total += 1;
             if discontinuity {
-                if let Some(idx) = self.find_or_insert_pid(pid) {
+                if let Some((idx, _)) = self.lookup_or_insert_pid(pid) {
                     // Reset expectation to current CC so next payload packet expects (cc + 1) & 0x0F.
                     self.pids[idx].last_cc = cc;
                     self.pids[idx].dup_streak = 0;
@@ -223,10 +245,9 @@ impl TsCcState {
             self.snap.sync_errors_total += 1;
             return;
         }
-        let pay_hash = fnv1a_64(&pkt[payload_start..]);
+        let pay_hash = fast_hash_64(&pkt[payload_start..]);
 
-        let existed = self.pid_exists(pid);
-        let Some(idx) = self.find_or_insert_pid(pid) else {
+        let Some((idx, existed)) = self.lookup_or_insert_pid(pid) else {
             return;
         };
 
@@ -261,22 +282,6 @@ impl TsCcState {
             self.pids[idx].dup_streak = 0;
             self.pids[idx].last_payload_hash = pay_hash;
         }
-    }
-
-    fn pid_exists(&self, pid: u16) -> bool {
-        let mask = MAX_TRACKED_PIDS - 1;
-        let start = (pid as usize * 40503) & mask;
-        for step in 0..MAX_TRACKED_PIDS {
-            let idx = (start + step) & mask;
-            let entry = &self.pids[idx];
-            if !entry.used {
-                return false;
-            }
-            if entry.pid == pid {
-                return true;
-            }
-        }
-        false
     }
 }
 
@@ -314,12 +319,34 @@ impl TsCcMeter {
 }
 
 #[inline]
-fn fnv1a_64(bytes: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf29ce484222325;
-    for &b in bytes {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x100000001b3);
+fn fast_hash_64(bytes: &[u8]) -> u64 {
+    const K1: u64 = 0x9e37_79b9_7f4a_7c15;
+    const K2: u64 = 0xbf58_476d_1ce4_e5b9;
+    let mut h1 = (bytes.len() as u64).wrapping_mul(K1) ^ 0xcbf2_9ce4_8422_2325;
+    let mut h2 = 0x94d0_49bb_1331_11eb_u64;
+    let mut chunks = bytes.chunks_exact(16);
+    for chunk in &mut chunks {
+        let a = u64::from_le_bytes(chunk[0..8].try_into().unwrap());
+        let b = u64::from_le_bytes(chunk[8..16].try_into().unwrap());
+        h1 = (h1 ^ a).wrapping_mul(K1).rotate_left(27);
+        h2 = (h2 ^ b).wrapping_mul(K2).rotate_left(31);
     }
+    let rem = chunks.remainder();
+    if rem.len() >= 8 {
+        let a = u64::from_le_bytes(rem[0..8].try_into().unwrap());
+        h1 = (h1 ^ a).wrapping_mul(K1);
+        for &byte in &rem[8..] {
+            h2 = (h2 ^ u64::from(byte)).wrapping_mul(K2);
+        }
+    } else {
+        for &byte in rem {
+            h1 = (h1 ^ u64::from(byte)).wrapping_mul(K1);
+        }
+    }
+    let mut h = h1 ^ h2.rotate_left(19);
+    h ^= h >> 30;
+    h = h.wrapping_mul(K2);
+    h ^= h >> 27;
     h
 }
 

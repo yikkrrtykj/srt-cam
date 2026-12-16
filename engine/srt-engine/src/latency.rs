@@ -1,7 +1,8 @@
 use std::sync::Mutex;
-use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
+
+use crate::telemetry::monotonic_now_ns;
 
 /// Statistical summary of an engine-internal processing latency metric (milliseconds).
 ///
@@ -173,7 +174,7 @@ struct LatencyState {
 
 /// Bounded constant-memory latency tracker for internal engine stages.
 pub struct LatencyTracker {
-    started: Instant,
+    started_ns: i64,
     inner: Mutex<LatencyState>,
 }
 
@@ -186,7 +187,7 @@ impl Default for LatencyTracker {
 impl LatencyTracker {
     pub fn new() -> Self {
         Self {
-            started: Instant::now(),
+            started_ns: monotonic_now_ns(),
             inner: Mutex::new(LatencyState {
                 queue_wait: TimeHistogram::new(),
                 srt_send: TimeHistogram::new(),
@@ -195,26 +196,40 @@ impl LatencyTracker {
         }
     }
 
-    pub fn record_tx_ok(&self, queue_wait_ns: i64, srt_send_ns: i64, total_ns: i64) {
+    #[inline]
+    fn elapsed_ms(&self, now_ns: i64) -> u64 {
+        now_ns.saturating_sub(self.started_ns).max(0) as u64 / 1_000_000
+    }
+
+    pub fn record_tx_ok_at(&self, now_ns: i64, queue_wait_ns: i64, srt_send_ns: i64, total_ns: i64) {
+        let now_ms = self.elapsed_ms(now_ns);
         let mut g = self.inner.lock().unwrap();
-        let now_ms = self.started.elapsed().as_millis() as u64;
         g.queue_wait.record_ns(now_ms, queue_wait_ns);
         g.srt_send.record_ns(now_ms, srt_send_ns);
         g.ingest_to_egress.record_ns(now_ms, total_ns);
     }
 
-    pub fn record_tx_attempt_only(&self, queue_wait_ns: i64, srt_send_ns: i64) {
+    pub fn record_tx_attempt_at(&self, now_ns: i64, queue_wait_ns: i64, srt_send_ns: i64) {
+        let now_ms = self.elapsed_ms(now_ns);
         let mut g = self.inner.lock().unwrap();
-        let now_ms = self.started.elapsed().as_millis() as u64;
         g.queue_wait.record_ns(now_ms, queue_wait_ns);
         g.srt_send.record_ns(now_ms, srt_send_ns);
     }
 
+    pub fn record_tx_ok(&self, queue_wait_ns: i64, srt_send_ns: i64, total_ns: i64) {
+        self.record_tx_ok_at(monotonic_now_ns(), queue_wait_ns, srt_send_ns, total_ns);
+    }
+
+    pub fn record_tx_attempt_only(&self, queue_wait_ns: i64, srt_send_ns: i64) {
+        self.record_tx_attempt_at(monotonic_now_ns(), queue_wait_ns, srt_send_ns);
+    }
+
     pub fn snapshot(&self, queue_peak: usize) -> EngineLatencySnapshot {
         // Copy bounded data under the producer lock, then aggregate it off the media path.
-        let (g, now_ms) = {
+        let now_ms = self.elapsed_ms(monotonic_now_ns());
+        let g = {
             let g = self.inner.lock().unwrap();
-            (g.clone(), self.started.elapsed().as_millis() as u64)
+            g.clone()
         };
         EngineLatencySnapshot {
             queue_wait: g.queue_wait.snapshot(now_ms),
