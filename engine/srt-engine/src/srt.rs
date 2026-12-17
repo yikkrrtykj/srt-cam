@@ -1,6 +1,6 @@
 use std::ffi::CStr;
 use std::fmt;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::sync::Once;
 
 use libc::{c_char, c_int, c_void, sockaddr_in, sockaddr_in6, sockaddr_storage};
@@ -92,16 +92,33 @@ pub struct SocketOpts {
     pub snd_timeout_ms: i32,
 }
 
+#[inline]
+fn check_rc(rc: c_int) -> Result<(), SrtError> {
+    if rc == SRT_ERROR {
+        Err(SrtError::last())
+    } else {
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SocketBufInspect {
     pub udp_rcv_req: i64,
     pub udp_rcv_eff: i64,
     pub udp_snd_req: i64,
     pub udp_snd_eff: i64,
-    pub srt_rcv_eff: i64,
-    pub srt_snd_eff: i64,
     pub rcv_capped: bool,
     pub snd_capped: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct SessionMeta {
+    pub raw_fd: SRTSOCKET,
+    pub is_group: bool,
+    pub bonding_mode: String,
+    pub peer_ip: String,
+    pub encrypted: bool,
+    pub buf_inspect: SocketBufInspect,
 }
 
 #[derive(Debug, Clone)]
@@ -174,10 +191,6 @@ impl SrtSocket {
         (self.raw & SRTGROUP_MASK) != 0
     }
 
-    pub fn state(&self) -> i32 {
-        unsafe { srt_getsockstate(self.raw) }
-    }
-
     pub fn set_i32(&self, opt: c_int, val: i32) -> Result<(), SrtError> {
         let rc = unsafe {
             srt_setsockflag(
@@ -187,16 +200,11 @@ impl SrtSocket {
                 std::mem::size_of::<i32>() as c_int,
             )
         };
-        if rc == SRT_ERROR {
-            Err(SrtError::last())
-        } else {
-            Ok(())
-        }
+        check_rc(rc)
     }
 
     pub fn set_bool(&self, opt: c_int, val: bool) -> Result<(), SrtError> {
-        let b: c_int = if val { 1 } else { 0 };
-        self.set_i32(opt, b)
+        self.set_i32(opt, if val { 1 } else { 0 })
     }
 
     pub fn set_str(&self, opt: c_int, val: &str) -> Result<(), SrtError> {
@@ -208,51 +216,24 @@ impl SrtSocket {
                 val.len() as c_int,
             )
         };
-        if rc == SRT_ERROR {
-            Err(SrtError::last())
-        } else {
-            Ok(())
-        }
+        check_rc(rc)
     }
 
     pub fn get_i32(&self, opt: c_int) -> Result<i32, SrtError> {
-        let mut val: i32 = 0;
-        let mut len = std::mem::size_of::<i32>() as c_int;
-        let rc = unsafe {
-            srt_getsockflag(
-                self.raw,
-                opt,
-                (&mut val as *mut i32).cast::<c_void>(),
-                &mut len,
-            )
-        };
-        if rc == SRT_ERROR {
-            Err(SrtError::last())
-        } else {
-            Ok(val)
-        }
+        get_raw_i32(self.raw, opt)
     }
 
-    pub fn apply_common_live_opts(&self, opts: &SocketOpts, is_listener: bool) -> Result<(), SrtError> {
+    fn apply_base_live_opts(&self, opts: &SocketOpts, is_listener: bool) -> Result<(), SrtError> {
         self.set_i32(SRTO_TRANSTYPE, SRTT_LIVE)?;
         self.set_bool(SRTO_MESSAGEAPI, true)?;
         self.set_bool(SRTO_TSBPDMODE, true)?;
         self.set_bool(SRTO_TLPKTDROP, true)?;
-        self.set_bool(SRTO_NAKREPORT, true)?;
-        self.set_i32(SRTO_PAYLOADSIZE, SRT_LIVE_DEF_PLSIZE)?;
         self.set_i32(SRTO_RCVLATENCY, opts.latency_ms)?;
         self.set_i32(SRTO_PEERLATENCY, opts.latency_ms)?;
-        self.set_i32(SRTO_PEERIDLETIMEO, 5000)?;
         self.set_i32(SRTO_RCVBUF, opts.rcvbuf_bytes)?;
         self.set_i32(SRTO_SNDBUF, opts.sndbuf_bytes)?;
         self.set_i32(SRTO_UDP_RCVBUF, opts.rcvbuf_bytes)?;
         self.set_i32(SRTO_UDP_SNDBUF, opts.sndbuf_bytes)?;
-        if is_listener {
-            self.set_bool(SRTO_REUSEADDR, true)?;
-            if opts.allow_group_connect {
-                self.set_i32(SRTO_GROUPCONNECT, 1)?;
-            }
-        }
         if let Some(ref pass) = opts.passphrase {
             self.set_str(SRTO_PASSPHRASE, pass)?;
             self.set_i32(SRTO_PBKEYLEN, opts.pbkeylen)?;
@@ -260,6 +241,20 @@ impl SrtSocket {
         if !is_listener {
             if let Some(ref sid) = opts.streamid {
                 self.set_str(SRTO_STREAMID, sid)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn apply_common_live_opts(&self, opts: &SocketOpts, is_listener: bool) -> Result<(), SrtError> {
+        self.apply_base_live_opts(opts, is_listener)?;
+        self.set_bool(SRTO_NAKREPORT, true)?;
+        self.set_i32(SRTO_PAYLOADSIZE, SRT_LIVE_DEF_PLSIZE)?;
+        self.set_i32(SRTO_PEERIDLETIMEO, 5000)?;
+        if is_listener {
+            self.set_bool(SRTO_REUSEADDR, true)?;
+            if opts.allow_group_connect {
+                self.set_i32(SRTO_GROUPCONNECT, 1)?;
             }
         }
         Ok(())
@@ -277,20 +272,11 @@ impl SrtSocket {
     pub fn bind(&self, addr: SocketAddr) -> Result<(), SrtError> {
         let (storage, len) = to_sockaddr(addr);
         let rc = unsafe { srt_bind(self.raw, (&storage as *const sockaddr_storage).cast(), len) };
-        if rc == SRT_ERROR {
-            Err(SrtError::last())
-        } else {
-            Ok(())
-        }
+        check_rc(rc)
     }
 
     pub fn listen(&self, backlog: i32) -> Result<(), SrtError> {
-        let rc = unsafe { srt_listen(self.raw, backlog) };
-        if rc == SRT_ERROR {
-            Err(SrtError::last())
-        } else {
-            Ok(())
-        }
+        check_rc(unsafe { srt_listen(self.raw, backlog) })
     }
 
     pub fn accept(&self) -> Result<(SrtSocket, Option<SocketAddr>), SrtError> {
@@ -313,84 +299,115 @@ impl SrtSocket {
         let (storage, len) = to_sockaddr(addr);
         let rc =
             unsafe { srt_connect(self.raw, (&storage as *const sockaddr_storage).cast(), len) };
+        check_rc(rc)
+    }
+
+    fn sockaddr_via(
+        &self,
+        getter: unsafe extern "C" fn(SRTSOCKET, *mut libc::sockaddr, *mut c_int) -> c_int,
+    ) -> Option<SocketAddr> {
+        let mut storage: sockaddr_storage = unsafe { std::mem::zeroed() };
+        let mut len = std::mem::size_of::<sockaddr_storage>() as c_int;
+        let rc = unsafe {
+            getter(
+                self.raw,
+                (&mut storage as *mut sockaddr_storage).cast(),
+                &mut len,
+            )
+        };
         if rc == SRT_ERROR {
-            Err(SrtError::last())
+            None
         } else {
-            Ok(())
+            from_sockaddr(&storage)
         }
     }
 
     pub fn local_addr(&self) -> Option<SocketAddr> {
-        let mut storage: sockaddr_storage = unsafe { std::mem::zeroed() };
-        let mut len = std::mem::size_of::<sockaddr_storage>() as c_int;
-        let rc = unsafe {
-            srt_getsockname(
-                self.raw,
-                (&mut storage as *mut sockaddr_storage).cast(),
-                &mut len,
-            )
-        };
-        if rc == SRT_ERROR {
-            None
-        } else {
-            from_sockaddr(&storage)
-        }
+        self.sockaddr_via(srt_getsockname)
     }
 
     pub fn peer_addr(&self) -> Option<SocketAddr> {
-        let mut storage: sockaddr_storage = unsafe { std::mem::zeroed() };
-        let mut len = std::mem::size_of::<sockaddr_storage>() as c_int;
-        let rc = unsafe {
-            srt_getpeername(
-                self.raw,
-                (&mut storage as *mut sockaddr_storage).cast(),
-                &mut len,
-            )
-        };
-        if rc == SRT_ERROR {
-            None
+        self.sockaddr_via(srt_getpeername)
+    }
+
+    /// Inspect connected session metadata with at most one `srt_group_data()` FFI call.
+    pub fn inspect_session_meta(
+        &self,
+        is_ingest: bool,
+        peer_hint: Option<String>,
+        req_rcv: i32,
+        req_snd: i32,
+    ) -> SessionMeta {
+        let raw_fd = self.raw;
+        let is_group = self.is_group();
+        let bonding_mode = self.group_type_str().to_string();
+        let group_members = if is_group {
+            self.group_data().ok()
         } else {
-            from_sockaddr(&storage)
-        }
-    }
+            None
+        };
 
-    pub fn peer_ip_string(&self) -> String {
-        if self.is_group() {
-            if let Ok(members) = self.group_data() {
-                if let Some(m) = members
-                    .iter()
-                    .find(|m| m.member_state == SRT_GST_RUNNING && !m.peer_ip.is_empty())
-                    .or_else(|| members.iter().find(|m| !m.peer_ip.is_empty()))
-                {
-                    return m.peer_ip.clone();
+        let peer_ip = peer_hint
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                if is_group {
+                    group_members
+                        .as_deref()
+                        .and_then(|members| {
+                            members
+                                .iter()
+                                .find(|m| m.member_state == SRT_GST_RUNNING && !m.peer_ip.is_empty())
+                                .or_else(|| members.iter().find(|m| !m.peer_ip.is_empty()))
+                                .map(|m| m.peer_ip.clone())
+                        })
+                        .unwrap_or_default()
+                } else {
+                    self.peer_addr()
+                        .map(|a| a.ip().to_string())
+                        .unwrap_or_default()
                 }
-            }
-            return String::new();
-        }
-        self.peer_addr()
-            .map(|a| a.ip().to_string())
-            .unwrap_or_default()
-    }
+            });
 
-    pub fn is_encrypted(&self, is_ingest: bool) -> bool {
-        let opt = if is_ingest {
+        let km_opt = if is_ingest {
             SRTO_RCVKMSTATE
         } else {
             SRTO_SNDKMSTATE
         };
-        if self.is_group() {
-            if let Ok(members) = self.group_data() {
-                return members.iter().any(|m| {
-                    get_raw_i32(m.socket_id, opt)
-                        .map(|st| st == SRT_KM_S_SECURED)
-                        .unwrap_or(false)
-                });
-            }
-            return false;
+        let encrypted = if is_group {
+            group_members
+                .as_deref()
+                .map(|members| {
+                    members.iter().any(|m| {
+                        get_raw_i32(m.socket_id, km_opt)
+                            .map(|st| st == SRT_KM_S_SECURED)
+                            .unwrap_or(false)
+                    })
+                })
+                .unwrap_or(false)
+        } else {
+            self.get_i32(km_opt)
+                .map(|st| st == SRT_KM_S_SECURED)
+                .unwrap_or(false)
+        };
+
+        let target_fd = if is_group {
+            group_members
+                .as_deref()
+                .and_then(|v| v.first().map(|m| m.socket_id))
+                .unwrap_or(raw_fd)
+        } else {
+            raw_fd
+        };
+        let buf_inspect = inspect_raw_buffers(target_fd, req_rcv, req_snd);
+
+        SessionMeta {
+            raw_fd,
+            is_group,
+            bonding_mode,
+            peer_ip,
+            encrypted,
+            buf_inspect,
         }
-        self.get_i32(opt)
-            .map(|st| st == SRT_KM_S_SECURED)
-            .unwrap_or(false)
     }
 
     pub fn group_type_str(&self) -> &'static str {
@@ -434,7 +451,7 @@ impl SrtSocket {
         Ok(out)
     }
 
-    /// Read back actual kernel-effective UDP socket buffers and SRT internal buffers via `srt_getsockflag`.
+    /// Read back actual kernel-effective UDP socket buffers via `srt_getsockflag`.
     /// On Linux, kernel `getsockopt(SO_RCVBUF/SO_SNDBUF)` returns `2 * min(req, sysctl_max)`;
     /// we compare against the Linux sysctl ceiling and normalize to effective single-side bytes so
     /// operators immediately see if host `net.core.rmem_max`/`wmem_max` truncated their 32 MiB setting.
@@ -450,44 +467,12 @@ impl SrtSocket {
         inspect_raw_buffers(target_fd, req_rcv, req_snd)
     }
 
-    pub fn bistats(&self, clear: bool, instantaneous: bool) -> Result<SRT_TRACEBSTATS, SrtError> {
-        bistats_raw(self.raw, clear, instantaneous)
-    }
-
     pub fn recv_msg(&self, buf: &mut [u8]) -> Result<usize, SrtError> {
-        let mut mctrl: SRT_MSGCTRL = unsafe { std::mem::zeroed() };
-        unsafe { srt_msgctrl_init(&mut mctrl) };
-        let rc = unsafe {
-            srt_recvmsg2(
-                self.raw,
-                buf.as_mut_ptr().cast::<c_char>(),
-                buf.len() as c_int,
-                &mut mctrl,
-            )
-        };
-        if rc == SRT_ERROR {
-            Err(SrtError::last())
-        } else {
-            Ok(rc as usize)
-        }
+        recv_msg_raw(self.raw, buf)
     }
 
     pub fn send_msg(&self, payload: &[u8]) -> Result<usize, SrtError> {
-        let mut mctrl: SRT_MSGCTRL = unsafe { std::mem::zeroed() };
-        unsafe { srt_msgctrl_init(&mut mctrl) };
-        let rc = unsafe {
-            srt_sendmsg2(
-                self.raw,
-                payload.as_ptr().cast::<c_char>(),
-                payload.len() as c_int,
-                &mut mctrl,
-            )
-        };
-        if rc == SRT_ERROR {
-            Err(SrtError::last())
-        } else {
-            Ok(rc as usize)
-        }
+        send_msg_raw(self.raw, payload)
     }
 }
 
@@ -502,19 +487,20 @@ impl Drop for SrtSocket {
     }
 }
 
+#[inline]
 pub fn state_raw(raw: SRTSOCKET) -> i32 {
     unsafe { srt_getsockstate(raw) }
 }
 
+#[inline]
 pub fn recv_msg_raw(raw: SRTSOCKET, buf: &mut [u8]) -> Result<usize, SrtError> {
-    let mut mctrl: SRT_MSGCTRL = unsafe { std::mem::zeroed() };
-    unsafe { srt_msgctrl_init(&mut mctrl) };
+    // libsrt accepts NULL mctrl to use default message control, avoiding per-packet init FFI.
     let rc = unsafe {
         srt_recvmsg2(
             raw,
             buf.as_mut_ptr().cast::<c_char>(),
             buf.len() as c_int,
-            &mut mctrl,
+            std::ptr::null_mut(),
         )
     };
     if rc == SRT_ERROR {
@@ -524,15 +510,15 @@ pub fn recv_msg_raw(raw: SRTSOCKET, buf: &mut [u8]) -> Result<usize, SrtError> {
     }
 }
 
+#[inline]
 pub fn send_msg_raw(raw: SRTSOCKET, payload: &[u8]) -> Result<usize, SrtError> {
-    let mut mctrl: SRT_MSGCTRL = unsafe { std::mem::zeroed() };
-    unsafe { srt_msgctrl_init(&mut mctrl) };
+    // libsrt accepts NULL mctrl to use default message control, avoiding per-packet init FFI.
     let rc = unsafe {
         srt_sendmsg2(
             raw,
             payload.as_ptr().cast::<c_char>(),
             payload.len() as c_int,
-            &mut mctrl,
+            std::ptr::null_mut(),
         )
     };
     if rc == SRT_ERROR {
@@ -553,11 +539,7 @@ pub fn get_raw_i32(raw: SRTSOCKET, opt: c_int) -> Result<i32, SrtError> {
             &mut len,
         )
     };
-    if rc == SRT_ERROR {
-        Err(SrtError::last())
-    } else {
-        Ok(val)
-    }
+    check_rc(rc).map(|()| val)
 }
 
 pub fn bistats_raw(
@@ -574,18 +556,12 @@ pub fn bistats_raw(
             if instantaneous { 1 } else { 0 },
         )
     };
-    if rc == SRT_ERROR {
-        Err(SrtError::last())
-    } else {
-        Ok(perf)
-    }
+    check_rc(rc).map(|()| perf)
 }
 
 pub fn inspect_raw_buffers(raw: SRTSOCKET, req_rcv: i32, req_snd: i32) -> SocketBufInspect {
     let raw_udp_rcv = i64::from(get_raw_i32(raw, SRTO_UDP_RCVBUF).unwrap_or(0));
     let raw_udp_snd = i64::from(get_raw_i32(raw, SRTO_UDP_SNDBUF).unwrap_or(0));
-    let srt_rcv = i64::from(get_raw_i32(raw, SRTO_RCVBUF).unwrap_or(0));
-    let srt_snd = i64::from(get_raw_i32(raw, SRTO_SNDBUF).unwrap_or(0));
 
     let req_r = i64::from(req_rcv);
     let req_s = i64::from(req_snd);
@@ -598,8 +574,6 @@ pub fn inspect_raw_buffers(raw: SRTSOCKET, req_rcv: i32, req_snd: i32) -> Socket
         udp_rcv_eff: eff_rcv,
         udp_snd_req: req_s,
         udp_snd_eff: eff_snd,
-        srt_rcv_eff: srt_rcv,
-        srt_snd_eff: srt_snd,
         rcv_capped: eff_rcv > 0 && eff_rcv < req_r,
         snd_capped: eff_snd > 0 && eff_snd < req_s,
     }
@@ -670,24 +644,8 @@ pub fn connect_live_caller(
     };
     let group = SrtSocket::new_group(gtype)?;
     // Apply group-level options before connect_group.
-    group.set_i32(SRTO_TRANSTYPE, SRTT_LIVE)?;
-    group.set_bool(SRTO_MESSAGEAPI, true)?;
-    group.set_bool(SRTO_TSBPDMODE, true)?;
-    group.set_bool(SRTO_TLPKTDROP, true)?;
-    group.set_i32(SRTO_RCVLATENCY, opts.latency_ms)?;
-    group.set_i32(SRTO_PEERLATENCY, opts.latency_ms)?;
+    group.apply_base_live_opts(opts, false)?;
     group.set_i32(SRTO_CONNTIMEO, 3000)?;
-    group.set_i32(SRTO_RCVBUF, opts.rcvbuf_bytes)?;
-    group.set_i32(SRTO_SNDBUF, opts.sndbuf_bytes)?;
-    group.set_i32(SRTO_UDP_RCVBUF, opts.rcvbuf_bytes)?;
-    group.set_i32(SRTO_UDP_SNDBUF, opts.sndbuf_bytes)?;
-    if let Some(ref pass) = opts.passphrase {
-        group.set_str(SRTO_PASSPHRASE, pass)?;
-        group.set_i32(SRTO_PBKEYLEN, opts.pbkeylen)?;
-    }
-    if let Some(ref sid) = opts.streamid {
-        group.set_str(SRTO_STREAMID, sid)?;
-    }
 
     // Build per-member endpoint configs with optional weight (for Backup mode, descending priority).
     let mut cfgs: Vec<SRT_SOCKGROUPCONFIG> = Vec::with_capacity(targets.len());
@@ -726,9 +684,7 @@ pub fn connect_live_caller(
         unsafe { srt_delete_config(handle) };
     }
 
-    if rc == SRT_ERROR {
-        return Err(SrtError::last());
-    }
+    check_rc(rc)?;
     group.set_io_timeouts(opts.rcv_timeout_ms, opts.snd_timeout_ms);
     Ok(group)
 }
@@ -752,21 +708,16 @@ impl SrtEpoll {
     }
 
     pub fn add(&self, sock: &SrtSocket, events: c_int) -> Result<(), SrtError> {
-        let rc = unsafe { srt_epoll_add_usock(self.eid, sock.raw(), &events) };
-        if rc == SRT_ERROR {
-            Err(SrtError::last())
-        } else {
-            Ok(())
-        }
+        check_rc(unsafe { srt_epoll_add_usock(self.eid, sock.raw(), &events) })
     }
 
-    pub fn wait(&self, timeout_ms: i64) -> Result<Vec<SRT_EPOLL_EVENT>, SrtError> {
+    pub fn wait_ready(&self, timeout_ms: i64) -> Result<bool, SrtError> {
         let mut out = [SRT_EPOLL_EVENT::default(); 8];
         let rc = unsafe { srt_epoll_uwait(self.eid, out.as_mut_ptr(), out.len() as c_int, timeout_ms) };
         if rc < 0 {
             return Err(SrtError::last());
         }
-        Ok(out[..(rc as usize)].to_vec())
+        Ok(rc > 0)
     }
 }
 
@@ -839,14 +790,6 @@ pub fn from_sockaddr(storage: &sockaddr_storage) -> Option<SocketAddr> {
         }
         _ => None,
     }
-}
-
-#[allow(dead_code)]
-pub fn is_loopback_ip(ip_str: &str) -> bool {
-    ip_str
-        .parse::<IpAddr>()
-        .map(|ip| ip.is_loopback())
-        .unwrap_or(false)
 }
 
 #[cfg(test)]

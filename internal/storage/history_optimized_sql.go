@@ -64,7 +64,15 @@ WITH bucket_samples AS (
 			THEN 1 ELSE 0 END AS egress_single
 	FROM bounded_samples
 ), aggregate AS MATERIALIZED (
-	SELECT bucket_ts, MIN(ts) AS first_ts, MAX(ts) AS latest_ts, MAX(fault_rank) AS fault_rank, COUNT(*) AS sample_count,
+	SELECT bucket_ts, MIN(ts) AS first_ts, MAX(ts) AS latest_ts, MAX(fault_rank) AS fault_rank,
+		COALESCE(
+			MAX(CASE WHEN fault_rank = 5 THEN ts END),
+			MAX(CASE WHEN fault_rank = 4 THEN ts END),
+			MAX(CASE WHEN fault_rank = 3 THEN ts END),
+			MAX(CASE WHEN fault_rank = 2 THEN ts END),
+			MAX(ts)
+		) AS fault_ts,
+		COUNT(*) AS sample_count,
 		SUM(native_valid) AS native_count,
 		SUM(CASE WHEN native_valid AND json_extract(ext, '$.app_conservation_known') = 1 THEN 1 ELSE 0 END) AS app_conservation_samples,
 		COUNT(DISTINCT NULLIF(instance_id, '')) > 1 AS changed_instance,
@@ -250,26 +258,29 @@ JOIN channel_samples AS o ON o.rowid = (
 	SELECT rowid FROM channel_samples WHERE node_id = ?3 AND channel_id = ?4 AND ts = a.first_ts
 	ORDER BY rowid LIMIT 1
 )
-JOIN channel_samples AS f ON f.rowid = (
-	SELECT z.rowid FROM channel_samples AS z
-	WHERE z.node_id = ?3 AND z.channel_id = ?4 AND z.ts BETWEEN a.first_ts AND a.latest_ts
-		AND (CASE z.fault_code
-			WHEN 'CLOUD_PROCESS_DOWN' THEN 5
-			WHEN 'UPSTREAM_OFFLINE' THEN 5
-			WHEN 'DOWNSTREAM_OFFLINE' THEN 5
-			WHEN 'CLOUD_UDP_BUF_DROP' THEN 4
-			WHEN 'APP_EGRESS_ERROR' THEN 4
-			WHEN 'TS_CONTINUITY_ERROR' THEN 4
-			WHEN 'UPSTREAM_DEGRADED' THEN 3
-			WHEN 'DOWNSTREAM_DEGRADED' THEN 3
-			WHEN 'PATH_MEMBER_DEGRADED' THEN 3
-			WHEN 'CLOUD_PROCESS_RESTARTED' THEN 3
-			WHEN 'NODE_UNREACHABLE' THEN 2
-			WHEN 'STATS_STALE' THEN 2
-			WHEN 'NO_NATIVE_STATS' THEN 2
-			WHEN 'TUNNEL_LO_WARNING' THEN 2
-			ELSE 1
-		END) = a.fault_rank
-	ORDER BY z.ts DESC, z.rowid DESC LIMIT 1
-)
+JOIN channel_samples AS f ON f.rowid = CASE
+	WHEN a.fault_rank = 1 THEN l.rowid
+	ELSE (
+		SELECT z.rowid FROM channel_samples AS z
+		WHERE z.node_id = ?3 AND z.channel_id = ?4 AND z.ts = a.fault_ts
+			AND (CASE z.fault_code
+				WHEN 'CLOUD_PROCESS_DOWN' THEN 5
+				WHEN 'UPSTREAM_OFFLINE' THEN 5
+				WHEN 'DOWNSTREAM_OFFLINE' THEN 5
+				WHEN 'CLOUD_UDP_BUF_DROP' THEN 4
+				WHEN 'APP_EGRESS_ERROR' THEN 4
+				WHEN 'TS_CONTINUITY_ERROR' THEN 4
+				WHEN 'UPSTREAM_DEGRADED' THEN 3
+				WHEN 'DOWNSTREAM_DEGRADED' THEN 3
+				WHEN 'PATH_MEMBER_DEGRADED' THEN 3
+				WHEN 'CLOUD_PROCESS_RESTARTED' THEN 3
+				WHEN 'NODE_UNREACHABLE' THEN 2
+				WHEN 'STATS_STALE' THEN 2
+				WHEN 'NO_NATIVE_STATS' THEN 2
+				WHEN 'TUNNEL_LO_WARNING' THEN 2
+				ELSE 1
+			END) = a.fault_rank
+		ORDER BY z.rowid DESC LIMIT 1
+	)
+END
 ORDER BY a.bucket_ts ASC`

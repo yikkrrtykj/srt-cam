@@ -107,10 +107,10 @@ func (m *Manager) SyncEventSheet(localNodeID string, sheet config.EventSheet) {
 			if _, ok := next[leg.ChannelID]; ok {
 				continue
 			}
-			if (leg.InPort >= 20001 && leg.InPort <= 20100) || (leg.InPort >= 21111 && leg.InPort <= 21200) {
+			if apiPort := config.EngineAPIPort(leg.InPort); apiPort > 0 {
 				next[leg.ChannelID] = config.PreviewTarget{
 					ChannelID:   leg.ChannelID,
-					InputURL:    fmt.Sprintf("http://127.0.0.1:%d/v1/ts", leg.InPort+8000),
+					InputURL:    fmt.Sprintf("http://127.0.0.1:%d/v1/ts", apiPort),
 					IntervalSec: 5,
 				}
 			}
@@ -307,7 +307,10 @@ func (m *Manager) isLocalTapFlowing(ctx context.Context, tsURL string) bool {
 	if err != nil {
 		return false
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+	}()
 	if resp.StatusCode != http.StatusOK {
 		return false
 	}
@@ -331,13 +334,15 @@ func (m *Manager) fetchHTTPSnapshot(ctx context.Context, urlStr string) ([]byte,
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return nil, "", VideoMeta{}, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
 	ct := resp.Header.Get("Content-Type")
-	if strings.HasPrefix(strings.ToLower(ct), "video/") {
+	lowerCT := strings.ToLower(ct)
+	if strings.HasPrefix(lowerCT, "video/") {
 		// Stream endpoint mistakenly configured without /ts suffix -> hand off to ffmpeg
 		_ = resp.Body.Close()
-		return m.grabFFmpegKeyframe(ctx, urlStr, strings.Contains(strings.ToLower(ct), "mp2t"))
+		return m.grabFFmpegKeyframe(ctx, urlStr, strings.Contains(lowerCT, "mp2t"))
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 	if err != nil {
@@ -460,7 +465,7 @@ func ParseFFmpegVideoMeta(stderr string) VideoMeta {
 	var audioLines []string
 	hasVideo := false
 
-	for _, line := range strings.Split(stderr, "\n") {
+	for line := range strings.SplitSeq(stderr, "\n") {
 		trimmed := strings.TrimSpace(line)
 		// Stop once ffmpeg moves past Input #0 stream descriptions into Output #0 / mapping.
 		if strings.HasPrefix(trimmed, "Output #") || strings.HasPrefix(trimmed, "Stream mapping:") {
@@ -641,13 +646,15 @@ func RenderDemoMonitorSVG(label string, sample model.ChannelSample, now time.Tim
 	}
 
 	// 3. Active Mode A decoded broadcast monitor frame (realistic studio/arena multiview look)
+	upperLabel := strings.ToUpper(safeLabel)
+	isMV := strings.Contains(upperLabel, "16MV")
 	var c1, c2, badge, badgeColor string
 	switch {
-	case strings.Contains(strings.ToUpper(safeLabel), "PGM"):
+	case strings.Contains(upperLabel, "PGM"):
 		c1, c2, badge, badgeColor = "#1a283c", "#0f1724", "PGM", "#f85149"
-	case strings.Contains(strings.ToUpper(safeLabel), "MAP"):
+	case strings.Contains(upperLabel, "MAP"):
 		c1, c2, badge, badgeColor = "#162c2b", "#0e191a", "GFX", "#38bdf8"
-	case strings.Contains(strings.ToUpper(safeLabel), "16MV"):
+	case isMV:
 		c1, c2, badge, badgeColor = "#1e2433", "#11151f", "MV", "#3fb950"
 	default:
 		c1, c2, badge, badgeColor = "#1c2536", "#10151f", "LIVE", "#3fb950"
@@ -656,7 +663,6 @@ func RenderDemoMonitorSVG(label string, sample model.ChannelSample, now time.Tim
 	vuL := 44 + (sec*9+len(safeLabel)*7)%46
 	vuR := 40 + (sec*13+len(safeLabel)*5)%48
 	waveOffset := (sec * 18) % 60
-	isMV := strings.Contains(strings.ToUpper(safeLabel), "16MV")
 
 	var sceneSVG string
 	if isMV {

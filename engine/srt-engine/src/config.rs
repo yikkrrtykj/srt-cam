@@ -87,85 +87,38 @@ impl EngineConfig {
     {
         let mut cfg = Self::default();
 
-        if let Ok(v) = env::var("SRT_CHANNEL_ID") {
-            if !v.trim().is_empty() {
-                cfg.channel_id = v.trim().to_string();
-            }
+        if let Some(v) = non_empty_env("SRT_CHANNEL_ID") {
+            cfg.channel_id = v;
         }
-        if let Ok(v) = env::var("SRT_INGEST_LISTEN") {
-            if !v.trim().is_empty() {
-                cfg.ingest_listen = parse_listen_addr(&v)?;
-            }
+        if let Some(v) = non_empty_env("SRT_INGEST_LISTEN") {
+            cfg.ingest_listen = parse_listen_addr(&v)?;
         }
-        if let Ok(v) = env::var("SRT_EGRESS_LISTEN") {
-            if !v.trim().is_empty() {
-                cfg.egress = EgressMode::Listener(parse_listen_addr(&v)?);
-            }
+        if let Some(v) = non_empty_env("SRT_EGRESS_LISTEN") {
+            cfg.egress = EgressMode::Listener(parse_listen_addr(&v)?);
         }
-        if let Ok(v) = env::var("SRT_EGRESS_CALLER") {
-            if !v.trim().is_empty() {
-                cfg.egress = EgressMode::Caller(parse_caller_targets(&v)?);
-            }
+        if let Some(v) = non_empty_env("SRT_EGRESS_CALLER") {
+            cfg.egress = EgressMode::Caller(parse_caller_targets(&v)?);
         }
-        if let Ok(v) = env::var("SRT_BONDING_MODE") {
-            if !v.trim().is_empty() {
-                cfg.bonding_mode = BondingMode::parse(&v)?;
-            }
+        if let Some(v) = non_empty_env("SRT_BONDING_MODE") {
+            cfg.bonding_mode = BondingMode::parse(&v)?;
         }
-        if let Ok(v) = env::var("SRT_RCVBUF") {
-            if !v.trim().is_empty() {
-                cfg.rcvbuf_bytes = v
-                    .trim()
-                    .parse()
-                    .map_err(|_| format!("invalid SRT_RCVBUF={v:?}"))?;
-            }
-        }
-        if let Ok(v) = env::var("SRT_SNDBUF") {
-            if !v.trim().is_empty() {
-                cfg.sndbuf_bytes = v
-                    .trim()
-                    .parse()
-                    .map_err(|_| format!("invalid SRT_SNDBUF={v:?}"))?;
-            }
-        }
-        if let Ok(v) = env::var("SRT_LATENCY_MS") {
-            if !v.trim().is_empty() {
-                cfg.latency_ms = v
-                    .trim()
-                    .parse()
-                    .map_err(|_| format!("invalid SRT_LATENCY_MS={v:?}"))?;
-            }
-        }
+        parse_env_into("SRT_RCVBUF", &mut cfg.rcvbuf_bytes)?;
+        parse_env_into("SRT_SNDBUF", &mut cfg.sndbuf_bytes)?;
+        parse_env_into("SRT_LATENCY_MS", &mut cfg.latency_ms)?;
         if let Ok(v) = env::var("SRT_PASSPHRASE") {
             if !v.is_empty() {
                 cfg.passphrase = Some(v);
             }
         }
-        if let Ok(v) = env::var("SRT_PBKEYLEN") {
-            if !v.trim().is_empty() {
-                cfg.pbkeylen = v
-                    .trim()
-                    .parse()
-                    .map_err(|_| format!("invalid SRT_PBKEYLEN={v:?}"))?;
-            }
-        }
+        parse_env_into("SRT_PBKEYLEN", &mut cfg.pbkeylen)?;
         if let Ok(v) = env::var("SRT_STREAMID") {
             if !v.is_empty() {
                 cfg.streamid = Some(v);
             }
         }
-        if let Ok(v) = env::var("SRT_QUEUE_CAP") {
-            if !v.trim().is_empty() {
-                cfg.queue_cap = v
-                    .trim()
-                    .parse()
-                    .map_err(|_| format!("invalid SRT_QUEUE_CAP={v:?}"))?;
-            }
-        }
-        if let Ok(v) = env::var("SRT_API_LISTEN") {
-            if !v.trim().is_empty() {
-                cfg.api_listen = parse_listen_addr(&v)?;
-            }
+        parse_env_into("SRT_QUEUE_CAP", &mut cfg.queue_cap)?;
+        if let Some(v) = non_empty_env("SRT_API_LISTEN") {
+            cfg.api_listen = parse_listen_addr(&v)?;
         }
 
         let argv: Vec<String> = args.into_iter().map(Into::into).collect();
@@ -190,48 +143,20 @@ impl EngineConfig {
                 "--egress-listen" => cfg.egress = EgressMode::Listener(parse_listen_addr(&val)?),
                 "--egress-caller" => cfg.egress = EgressMode::Caller(parse_caller_targets(&val)?),
                 "--bonding-mode" => cfg.bonding_mode = BondingMode::parse(&val)?,
-                "--rcvbuf" => {
-                    cfg.rcvbuf_bytes = val
-                        .parse()
-                        .map_err(|_| format!("invalid --rcvbuf={val:?}"))?;
-                }
-                "--sndbuf" => {
-                    cfg.sndbuf_bytes = val
-                        .parse()
-                        .map_err(|_| format!("invalid --sndbuf={val:?}"))?;
-                }
-                "--latency-ms" => {
-                    cfg.latency_ms = val
-                        .parse()
-                        .map_err(|_| format!("invalid --latency-ms={val:?}"))?;
-                }
+                "--rcvbuf" => cfg.rcvbuf_bytes = parse_flag(&flag, &val)?,
+                "--sndbuf" => cfg.sndbuf_bytes = parse_flag(&flag, &val)?,
+                "--latency-ms" => cfg.latency_ms = parse_flag(&flag, &val)?,
                 "--passphrase" => {
                     cfg.passphrase = if val.is_empty() { None } else { Some(val) };
                 }
-                "--pbkeylen" => {
-                    cfg.pbkeylen = val
-                        .parse()
-                        .map_err(|_| format!("invalid --pbkeylen={val:?}"))?;
-                }
+                "--pbkeylen" => cfg.pbkeylen = parse_flag(&flag, &val)?,
                 "--streamid" => {
                     cfg.streamid = if val.is_empty() { None } else { Some(val) };
                 }
-                "--queue-cap" => {
-                    cfg.queue_cap = val
-                        .parse()
-                        .map_err(|_| format!("invalid --queue-cap={val:?}"))?;
-                }
+                "--queue-cap" => cfg.queue_cap = parse_flag(&flag, &val)?,
                 "--api-listen" => cfg.api_listen = parse_listen_addr(&val)?,
-                "--max-preview-viewers" => {
-                    cfg.max_preview_viewers = val
-                        .parse()
-                        .map_err(|_| format!("invalid --max-preview-viewers={val:?}"))?;
-                }
-                "--preview-timeout-sec" => {
-                    cfg.preview_timeout_sec = val
-                        .parse()
-                        .map_err(|_| format!("invalid --preview-timeout-sec={val:?}"))?;
-                }
+                "--max-preview-viewers" => cfg.max_preview_viewers = parse_flag(&flag, &val)?,
+                "--preview-timeout-sec" => cfg.preview_timeout_sec = parse_flag(&flag, &val)?,
                 other => return Err(format!("unknown flag {other}\n\n{}", usage_text())),
             }
             i += 1;
@@ -274,22 +199,46 @@ impl EngineConfig {
     }
 }
 
+fn non_empty_env(key: &str) -> Option<String> {
+    env::var(key)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+fn parse_env_into<T: std::str::FromStr>(key: &str, out: &mut T) -> Result<(), String> {
+    if let Ok(v) = env::var(key) {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            *out = trimmed
+                .parse()
+                .map_err(|_| format!("invalid {key}={v:?}"))?;
+        }
+    }
+    Ok(())
+}
+
+fn parse_flag<T: std::str::FromStr>(flag: &str, val: &str) -> Result<T, String> {
+    val.parse().map_err(|_| format!("invalid {flag}={val:?}"))
+}
+
+fn resolve_socket_addr(addr: &str, label: &str, raw_for_err: &str) -> Result<SocketAddr, String> {
+    addr.parse::<SocketAddr>().or_else(|_| {
+        addr.to_socket_addrs()
+            .ok()
+            .and_then(|mut it| it.next())
+            .ok_or_else(|| format!("invalid {label} {raw_for_err:?}"))
+    })
+}
+
 pub fn parse_listen_addr(raw: &str) -> Result<SocketAddr, String> {
     let trimmed = raw.trim();
-    let normalized = if let Some(port) = trimmed.strip_prefix(':') {
-        format!("0.0.0.0:{port}")
+    if let Some(port) = trimmed.strip_prefix(':') {
+        let normalized = format!("0.0.0.0:{port}");
+        resolve_socket_addr(&normalized, "listen address", raw)
     } else {
-        trimmed.to_string()
-    };
-    normalized
-        .parse::<SocketAddr>()
-        .or_else(|_| {
-            normalized
-                .to_socket_addrs()
-                .ok()
-                .and_then(|mut it| it.next())
-                .ok_or_else(|| format!("invalid listen address {raw:?}"))
-        })
+        resolve_socket_addr(trimmed, "listen address", raw)
+    }
 }
 
 fn parse_caller_targets(raw: &str) -> Result<Vec<SocketAddr>, String> {
@@ -299,15 +248,7 @@ fn parse_caller_targets(raw: &str) -> Result<Vec<SocketAddr>, String> {
         if s.is_empty() {
             continue;
         }
-        let addr = s
-            .parse::<SocketAddr>()
-            .or_else(|_| {
-                s.to_socket_addrs()
-                    .ok()
-                    .and_then(|mut it| it.next())
-                    .ok_or_else(|| format!("invalid egress caller address {s:?}"))
-            })?;
-        out.push(addr);
+        out.push(resolve_socket_addr(s, "egress caller address", s)?);
     }
     if out.is_empty() {
         return Err(format!("no valid caller targets in {raw:?}"));
@@ -330,7 +271,9 @@ fn usage_text() -> String {
        --pbkeylen <16|24|32>         AES key length bytes (default: 16)\n\
        --streamid <STR>              Optional SRT streamid for egress caller\n\
        --queue-cap <PKTS>            Bounded ingest->egress ring capacity (default: 512)\n\
-       --api-listen <IP:PORT>        Loopback telemetry & preview HTTP address (default: 127.0.0.1:28001)"
+       --api-listen <IP:PORT>        Loopback telemetry & preview HTTP address (default: 127.0.0.1:28001)\n\
+       --max-preview-viewers <N>     Max concurrent HTTP /v1/ts preview viewers (default: 4)\n\
+       --preview-timeout-sec <SEC>   HTTP /v1/ts preview stream timeout seconds (default: 8)"
         .to_string()
 }
 

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -26,6 +27,18 @@ import (
 	"github.com/yikkrrtykj/srt-cam/internal/storage"
 	"github.com/yikkrrtykj/srt-cam/internal/web"
 )
+
+func updateDiskNodeConfig(cfgPath string, mutate func(*config.NodeConfig)) error {
+	if cfgPath == "" {
+		return nil
+	}
+	diskCfg, err := config.LoadNodeConfig(cfgPath)
+	if err != nil {
+		return err
+	}
+	mutate(&diskCfg)
+	return config.SaveNodeConfig(cfgPath, diskCfg)
+}
 
 func main() {
 	if len(os.Args) > 1 && os.Args[1] == "hash-password" {
@@ -117,34 +130,24 @@ func main() {
 		return snap.Data, snap.ContentType, true
 	})
 	srv.SetAlertConfigCallback(*cfgPath != "", func(feishu config.FeishuConfig, th config.ThresholdConfig) error {
-		if *cfgPath != "" {
-			diskCfg, err := config.LoadNodeConfig(*cfgPath)
-			if err != nil {
-				return err
-			}
+		if err := updateDiskNodeConfig(*cfgPath, func(diskCfg *config.NodeConfig) {
 			diskCfg.Feishu = feishu
 			diskCfg.Thresholds = th
-			if err := config.SaveNodeConfig(*cfgPath, diskCfg); err != nil {
-				return err
-			}
+		}); err != nil {
+			return err
 		}
 		alertMgr.UpdateConfig(feishu)
 		col.UpdateThresholds(th)
 		return nil
 	})
 	srv.SetNodesConfigCallback(func(displayName, region, publicIP string, peers []config.PeerNodeConfig) error {
-		if *cfgPath != "" {
-			diskCfg, err := config.LoadNodeConfig(*cfgPath)
-			if err != nil {
-				return err
-			}
+		if err := updateDiskNodeConfig(*cfgPath, func(diskCfg *config.NodeConfig) {
 			diskCfg.DisplayName = displayName
 			diskCfg.Region = region
 			diskCfg.PublicIP = publicIP
 			diskCfg.Peers = peers
-			if err := config.SaveNodeConfig(*cfgPath, diskCfg); err != nil {
-				return err
-			}
+		}); err != nil {
+			return err
 		}
 		col.UpdateLocalMeta(displayName, region, publicIP)
 		clusterMgr.UpdatePeers(peers)
@@ -154,11 +157,12 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	previewMgr.SyncEventSheet(cfg.NodeID, evStore.Get())
+	initialSheet, lastEventRev := evStore.GetWithRevision()
+	previewMgr.SyncEventSheet(cfg.NodeID, initialSheet)
 	previewMgr.Start(ctx)
 
 	// Run initial sample immediately so first page load has complete live data
-	runCycle(ctx, cfg, evStore, col, clusterMgr, store, alertMgr, previewMgr, srv)
+	runCycle(ctx, cfg, evStore, &lastEventRev, col, clusterMgr, store, alertMgr, previewMgr, srv)
 
 	// Background telemetry & alert loop
 	go func() {
@@ -172,9 +176,9 @@ func main() {
 			case <-ctx.Done():
 				return
 			case <-refreshCh:
-				runCycle(ctx, cfg, evStore, col, clusterMgr, store, alertMgr, previewMgr, srv)
+				runCycle(ctx, cfg, evStore, &lastEventRev, col, clusterMgr, store, alertMgr, previewMgr, srv)
 			case <-ticker.C:
-				runCycle(ctx, cfg, evStore, col, clusterMgr, store, alertMgr, previewMgr, srv)
+				runCycle(ctx, cfg, evStore, &lastEventRev, col, clusterMgr, store, alertMgr, previewMgr, srv)
 			case <-pruneTicker.C:
 				cutoff := time.Now().Add(-time.Duration(cfg.RetentionDays) * 24 * time.Hour).Unix()
 				if n, err := store.PruneOlderThan(ctx, cutoff); err == nil && n > 0 {
@@ -210,6 +214,7 @@ func runCycle(
 	ctx context.Context,
 	cfg config.NodeConfig,
 	evStore *config.EventStore,
+	lastEventRev *uint64,
 	col *collector.Collector,
 	clusterMgr *cluster.Manager,
 	store *storage.Store,
@@ -217,36 +222,49 @@ func runCycle(
 	previewMgr *preview.Manager,
 	srv *web.Server,
 ) {
-	sheet := evStore.Get()
-	previewMgr.SyncEventSheet(cfg.NodeID, sheet)
-	localStatus, samples := col.CollectOnce(ctx, sheet)
-	if !cfg.DemoMode {
-		for i := range samples {
-			cid := samples[i].ChannelID
-			sample := samples[i]
-			if sample.Mode == model.ModeSRTRelay && sample.SrcConnected && sample.SrcMbps >= 0.1 {
-				if meta, ok := previewMgr.VideoMeta(cid, 35*time.Second); ok {
-					// Prefer inline PTS-exact FPS from srt-engine /v1/stats; fall back to ffmpeg probe FPS.
-					if sample.VideoFPS <= 0 && meta.FPS > 0 {
-						sample.VideoFPS = meta.FPS
+	sheet, rev := evStore.GetWithRevision()
+	if rev != *lastEventRev {
+		previewMgr.SyncEventSheet(cfg.NodeID, sheet)
+		*lastEventRev = rev
+	}
+
+	var localStatus model.NodeLiveStatus
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		var samples []model.ChannelSample
+		localStatus, samples = col.CollectOnce(ctx, sheet)
+		if !cfg.DemoMode {
+			for i := range samples {
+				sample := &samples[i]
+				if sample.Mode == model.ModeSRTRelay && sample.SrcConnected && sample.SrcMbps >= 0.1 {
+					if meta, ok := previewMgr.VideoMeta(sample.ChannelID, 35*time.Second); ok {
+						// Prefer inline PTS-exact FPS from srt-engine /v1/stats; fall back to ffmpeg probe FPS.
+						if sample.VideoFPS <= 0 && meta.FPS > 0 {
+							sample.VideoFPS = meta.FPS
+						}
+						sample.VideoResolution = meta.Resolution
+						sample.VideoCodec = meta.Codec
+						sample.AudioCodec = meta.AudioCodec
+						sample.AudioSampleRate = meta.AudioSampleRate
+						sample.AudioBitrateKbps = meta.AudioBitrateKbps
+						sample.AudioChannels = meta.AudioChannels
+						sample.AudioTracks = meta.AudioTracks
+						sample.AudioDetail = meta.AudioDetail
+						localStatus.Channels[sample.ChannelID] = *sample
 					}
-					sample.VideoResolution = meta.Resolution
-					sample.VideoCodec = meta.Codec
-					sample.AudioCodec = meta.AudioCodec
-					sample.AudioSampleRate = meta.AudioSampleRate
-					sample.AudioBitrateKbps = meta.AudioBitrateKbps
-					sample.AudioChannels = meta.AudioChannels
-					sample.AudioTracks = meta.AudioTracks
-					sample.AudioDetail = meta.AudioDetail
-					samples[i] = sample
-					localStatus.Channels[cid] = sample
 				}
 			}
 		}
-	}
-	_ = store.InsertSamples(ctx, localStatus.Host, samples)
+		_ = store.InsertSamples(ctx, localStatus.Host, samples)
+	}()
+	go func() {
+		defer wg.Done()
+		clusterMgr.PollPeers(ctx, sheet)
+	}()
+	wg.Wait()
 
-	clusterMgr.PollPeers(ctx, sheet)
 	ov := srv.UpdateSnapshot(localStatus, sheet)
 
 	primaryHealthy := clusterMgr.CheckPrimaryHealthy(ctx)

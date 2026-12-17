@@ -1,8 +1,6 @@
 package diagnosis
 
 import (
-	"strings"
-
 	"github.com/yikkrrtykj/srt-cam/internal/config"
 	"github.com/yikkrrtykj/srt-cam/internal/model"
 )
@@ -10,7 +8,7 @@ import (
 // DiagnoseSample preserves the legacy priority result and records independent
 // evidence for the workbench. Only contemporaneous observations qualify.
 func DiagnoseSample(s *model.ChannelSample, host model.HostSample, cctx ChannelContext, th config.ThresholdConfig) {
-	s.FaultCode, s.FaultLayer, s.FaultSummary = DiagnoseChannel(*s, host, cctx, th)
+	s.FaultCode, s.FaultLayer, s.FaultSummary = diagnoseChannel(s, host, cctx, th)
 	s.DiagnosticObservations = nil
 	mark := func(code string) {
 		if s.DiagnosticObservations == nil {
@@ -84,11 +82,7 @@ func observeDirection(mark func(string), direction string, stats *model.LegTelem
 			mark(direction + "_unavailable")
 			return
 		}
-		path := bonding.GroupState == "degraded" || bonding.PathTotalDropped > 0
-		for _, member := range bonding.Members {
-			path = path || strings.EqualFold(member.Status, "broken")
-		}
-		if path {
+		if _, degraded := bondingPathStatus(bonding); degraded {
 			mark(direction + "_path")
 		}
 		native := bonding.NativeGroup

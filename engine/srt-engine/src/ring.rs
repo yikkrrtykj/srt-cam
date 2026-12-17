@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -107,12 +107,29 @@ struct QueueState {
 }
 
 #[inline]
+fn is_recyclable_buf(buf: &Vec<u8>) -> bool {
+    buf.len() == PACKET_BUF_CAPACITY && buf.capacity() <= PACKET_BUF_CAPACITY * 2
+}
+
+#[inline]
 fn recycle_buf(pool: &mut Vec<Vec<u8>>, max_pool: usize, buf: Vec<u8>) {
-    if buf.len() == PACKET_BUF_CAPACITY
-        && buf.capacity() <= PACKET_BUF_CAPACITY * 2
-        && pool.len() < max_pool
-    {
+    if is_recyclable_buf(&buf) && pool.len() < max_pool {
         pool.push(buf);
+    }
+}
+
+impl QueueState {
+    fn drain_pending(&mut self, max_pool: usize) -> (u64, u64) {
+        let pkts = self.queue_pending_pkts;
+        let bytes = self.queue_pending_bytes;
+        if pkts > 0 {
+            while let Some(item) = self.buf.pop_front() {
+                recycle_buf(&mut self.free_pool, max_pool, item.buf);
+            }
+            self.queue_pending_pkts = 0;
+            self.queue_pending_bytes = 0;
+        }
+        (pkts, bytes)
     }
 }
 
@@ -153,56 +170,41 @@ impl InflightPacket<'_> {
         self.enqueued_ns
     }
 
-    pub fn complete_tx_ok(mut self) {
+    #[inline]
+    fn settle(&mut self, account: impl FnOnce(&mut QueueState, u64)) {
         self.settled = true;
         let len = self.len as u64;
         let buf = std::mem::take(&mut self.buf);
         let mut g = self.queue.inner.lock().unwrap();
         g.inflight_pkts -= 1;
         g.inflight_bytes -= len;
-        g.tx_ok_pkts += 1;
-        g.tx_ok_bytes += len;
+        account(&mut g, len);
         recycle_buf(&mut g.free_pool, self.queue.cap + 4, buf);
+    }
+
+    pub fn complete_tx_ok(mut self) {
+        self.settle(|g, len| {
+            g.tx_ok_pkts += 1;
+            g.tx_ok_bytes += len;
+        });
     }
 
     pub fn complete_tx_failed(mut self, err_msg: String) {
-        self.settled = true;
-        let len = self.len as u64;
-        let buf = std::mem::take(&mut self.buf);
-        let mut g = self.queue.inner.lock().unwrap();
-        g.inflight_pkts -= 1;
-        g.inflight_bytes -= len;
-        g.tx_failed_pkts += 1;
-        g.tx_failed_bytes += len;
-        g.last_send_error = err_msg;
-        recycle_buf(&mut g.free_pool, self.queue.cap + 4, buf);
-    }
-
-    pub fn complete_shutdown_drop(mut self) {
-        self.settled = true;
-        let len = self.len as u64;
-        let buf = std::mem::take(&mut self.buf);
-        let mut g = self.queue.inner.lock().unwrap();
-        g.inflight_pkts -= 1;
-        g.inflight_bytes -= len;
-        g.shutdown_drop_pkts += 1;
-        g.shutdown_drop_bytes += len;
-        recycle_buf(&mut g.free_pool, self.queue.cap + 4, buf);
+        self.settle(|g, len| {
+            g.tx_failed_pkts += 1;
+            g.tx_failed_bytes += len;
+            g.last_send_error = err_msg;
+        });
     }
 }
 
 impl Drop for InflightPacket<'_> {
     fn drop(&mut self) {
         if !self.settled {
-            self.settled = true;
-            let len = self.len as u64;
-            let buf = std::mem::take(&mut self.buf);
-            let mut g = self.queue.inner.lock().unwrap();
-            g.inflight_pkts -= 1;
-            g.inflight_bytes -= len;
-            g.shutdown_drop_pkts += 1;
-            g.shutdown_drop_bytes += len;
-            recycle_buf(&mut g.free_pool, self.queue.cap + 4, buf);
+            self.settle(|g, len| {
+                g.shutdown_drop_pkts += 1;
+                g.shutdown_drop_bytes += len;
+            });
         }
     }
 }
@@ -247,10 +249,8 @@ impl RingQueue {
     }
 
     pub fn take_buf(&self) -> Vec<u8> {
-        let mut g = self.inner.lock().unwrap();
-        g.free_pool
-            .pop()
-            .unwrap_or_else(|| vec![0u8; PACKET_BUF_CAPACITY])
+        let pooled = self.inner.lock().unwrap().free_pool.pop();
+        pooled.unwrap_or_else(|| vec![0u8; PACKET_BUF_CAPACITY])
     }
 
     /// Record a successfully received media message and swap in a fresh buffer from the pool.
@@ -263,68 +263,70 @@ impl RingQueue {
         enqueued_ns: i64,
     ) -> (bool, Vec<u8>) {
         let len_u64 = len as u64;
-        let mut reused_evicted: Option<Vec<u8>> = None;
-        let mut g = self.inner.lock().unwrap();
-        g.rx_ok_pkts += 1;
-        g.rx_ok_bytes += len_u64;
-        if g.closed {
-            g.shutdown_drop_pkts += 1;
-            g.shutdown_drop_bytes += len_u64;
-            return (false, buf);
-        }
-        let mut evicted = false;
-        if g.buf.len() >= self.cap {
-            if let Some(old) = g.buf.pop_front() {
-                let old_len = old.len as u64;
-                g.queue_pending_pkts -= 1;
-                g.queue_pending_bytes -= old_len;
-                g.queue_drop_pkts += 1;
-                g.queue_drop_bytes += old_len;
-                match g.receiver_state {
-                    ReceiverState::Waiting => {
-                        g.queue_drop_classes.waiting_pkts += 1;
-                        g.queue_drop_classes.waiting_bytes += old_len;
-                    }
-                    ReceiverState::Connected => {
-                        g.queue_drop_classes.connected_pkts += 1;
-                        g.queue_drop_classes.connected_bytes += old_len;
-                    }
-                    ReceiverState::Unknown => {
-                        g.queue_drop_classes.unknown_pkts += 1;
-                        g.queue_drop_classes.unknown_bytes += old_len;
-                    }
-                }
-                if old.buf.len() == PACKET_BUF_CAPACITY
-                    && old.buf.capacity() <= PACKET_BUF_CAPACITY * 2
-                {
-                    reused_evicted = Some(old.buf);
-                }
-                evicted = true;
+        let (evicted, should_notify, pooled) = {
+            let mut reused_evicted: Option<Vec<u8>> = None;
+            let mut g = self.inner.lock().unwrap();
+            g.rx_ok_pkts += 1;
+            g.rx_ok_bytes += len_u64;
+            if g.closed {
+                g.shutdown_drop_pkts += 1;
+                g.shutdown_drop_bytes += len_u64;
+                return (false, buf);
             }
-        }
-        g.buf.push_back(QueuedItem {
-            buf,
-            len,
-            rx_ns,
-            enqueued_ns,
-        });
-        g.queue_pending_pkts += 1;
-        g.queue_pending_bytes += len_u64;
-        if g.buf.len() > g.queue_peak {
-            g.queue_peak = g.buf.len();
-        }
-        if g.waiters > 0 {
+            let mut evicted = false;
+            if g.buf.len() >= self.cap {
+                if let Some(old) = g.buf.pop_front() {
+                    let old_len = old.len as u64;
+                    g.queue_pending_pkts -= 1;
+                    g.queue_pending_bytes -= old_len;
+                    g.queue_drop_pkts += 1;
+                    g.queue_drop_bytes += old_len;
+                    match g.receiver_state {
+                        ReceiverState::Waiting => {
+                            g.queue_drop_classes.waiting_pkts += 1;
+                            g.queue_drop_classes.waiting_bytes += old_len;
+                        }
+                        ReceiverState::Connected => {
+                            g.queue_drop_classes.connected_pkts += 1;
+                            g.queue_drop_classes.connected_bytes += old_len;
+                        }
+                        ReceiverState::Unknown => {
+                            g.queue_drop_classes.unknown_pkts += 1;
+                            g.queue_drop_classes.unknown_bytes += old_len;
+                        }
+                    }
+                    if is_recyclable_buf(&old.buf) {
+                        reused_evicted = Some(old.buf);
+                    }
+                    evicted = true;
+                }
+            }
+            g.buf.push_back(QueuedItem {
+                buf,
+                len,
+                rx_ns,
+                enqueued_ns,
+            });
+            g.queue_pending_pkts += 1;
+            g.queue_pending_bytes += len_u64;
+            if g.buf.len() > g.queue_peak {
+                g.queue_peak = g.buf.len();
+            }
+            let should_notify = g.waiters > 0;
+            let pooled = reused_evicted.or_else(|| g.free_pool.pop());
+            (evicted, should_notify, pooled)
+        };
+        if should_notify {
             self.not_empty.notify_one();
         }
-        let next_buf = reused_evicted
-            .or_else(|| g.free_pool.pop())
-            .unwrap_or_else(|| vec![0u8; PACKET_BUF_CAPACITY]);
+        let next_buf = pooled.unwrap_or_else(|| vec![0u8; PACKET_BUF_CAPACITY]);
         (evicted, next_buf)
     }
 
     /// Record a successfully received media message and enqueue it without blocking.
     /// Returns true if an older queued packet was evicted due to capacity overflow.
-    pub fn enqueue_rx(&self, payload: Arc<[u8]>, rx_ns: i64, enqueued_ns: i64) -> bool {
+    #[cfg(test)]
+    pub fn enqueue_rx(&self, payload: std::sync::Arc<[u8]>, rx_ns: i64, enqueued_ns: i64) -> bool {
         let len = payload.len();
         let (evicted, _) = self.enqueue_rx_buf(payload.to_vec(), len, rx_ns, enqueued_ns);
         evicted
@@ -364,14 +366,8 @@ impl RingQueue {
     /// cleanly at the live edge, recording exact flushed packet and byte counts separately from queue overflow.
     pub fn flush_for_reconnect(&self) -> (u64, u64) {
         let mut g = self.inner.lock().unwrap();
-        let pkts = g.queue_pending_pkts;
-        let bytes = g.queue_pending_bytes;
+        let (pkts, bytes) = g.drain_pending(self.cap + 4);
         if pkts > 0 {
-            while let Some(item) = g.buf.pop_front() {
-                recycle_buf(&mut g.free_pool, self.cap + 4, item.buf);
-            }
-            g.queue_pending_pkts = 0;
-            g.queue_pending_bytes = 0;
             g.reconnect_flush_pkts += pkts;
             g.reconnect_flush_bytes += bytes;
         }
@@ -380,16 +376,14 @@ impl RingQueue {
 
     /// Close queue on engine shutdown, moving remaining buffered packets into `shutdown_drop`.
     pub fn close(&self) {
-        let mut g = self.inner.lock().unwrap();
-        g.closed = true;
-        if g.queue_pending_pkts > 0 {
-            while let Some(item) = g.buf.pop_front() {
-                recycle_buf(&mut g.free_pool, self.cap + 4, item.buf);
+        {
+            let mut g = self.inner.lock().unwrap();
+            g.closed = true;
+            let (pkts, bytes) = g.drain_pending(self.cap + 4);
+            if pkts > 0 {
+                g.shutdown_drop_pkts += pkts;
+                g.shutdown_drop_bytes += bytes;
             }
-            g.shutdown_drop_pkts += g.queue_pending_pkts;
-            g.shutdown_drop_bytes += g.queue_pending_bytes;
-            g.queue_pending_pkts = 0;
-            g.queue_pending_bytes = 0;
         }
         self.not_empty.notify_all();
     }
@@ -412,8 +406,16 @@ impl RingQueue {
         g.last_connect_error.clear();
     }
 
-    pub fn cap(&self) -> usize {
-        self.cap
+    #[inline]
+    pub fn rx_totals(&self) -> (u64, u64) {
+        let g = self.inner.lock().unwrap();
+        (g.rx_ok_pkts, g.rx_ok_bytes)
+    }
+
+    #[inline]
+    pub fn rx_tx_bytes(&self) -> (u64, u64) {
+        let g = self.inner.lock().unwrap();
+        (g.rx_ok_bytes, g.tx_ok_bytes)
     }
 
     /// Return a single-mutex-consistent conservation snapshot across all packet and byte counters.
@@ -476,6 +478,7 @@ impl RingQueue {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
     use std::thread;
 
     #[test]

@@ -54,7 +54,6 @@ struct TsCcState {
     last_pid: u16,
     last_idx: usize,
     has_last: bool,
-    session_locked: bool,
 }
 
 impl TsCcState {
@@ -65,7 +64,6 @@ impl TsCcState {
             last_pid: 0,
             last_idx: 0,
             has_last: false,
-            session_locked: false,
         }
     }
 
@@ -76,7 +74,6 @@ impl TsCcState {
         self.last_pid = 0;
         self.last_idx = 0;
         self.has_last = false;
-        self.session_locked = false;
         self.snap.active_pids = 0;
         self.snap.has_ts_lock = false;
     }
@@ -139,7 +136,7 @@ impl TsCcState {
         let mut parsed_any = false;
         while off + TS_PACKET_SIZE <= n {
             if payload[off] != TS_SYNC_BYTE {
-                if self.session_locked || parsed_any {
+                if self.snap.has_ts_lock || parsed_any {
                     self.snap.sync_errors_total += 1;
                 }
                 // Try resyncing to a valid 0x47 boundary (require next 188-byte boundary sync if room).
@@ -169,7 +166,7 @@ impl TsCcState {
 
             // Before accepting the very first TS lock on an unknown payload, require either
             // exact 188-byte multiple with 0x47 at every boundary (when >= 2 packets) or valid header.
-            if !self.session_locked && !parsed_any && n >= 2 * TS_PACKET_SIZE {
+            if !self.snap.has_ts_lock && !parsed_any && n >= 2 * TS_PACKET_SIZE {
                 if payload[off + TS_PACKET_SIZE] != TS_SYNC_BYTE {
                     self.snap.non_ts_payloads_total += 1;
                     return;
@@ -178,7 +175,6 @@ impl TsCcState {
 
             self.inspect_ts_packet(&payload[off..off + TS_PACKET_SIZE]);
             parsed_any = true;
-            self.session_locked = true;
             self.snap.has_ts_lock = true;
             off += TS_PACKET_SIZE;
         }
@@ -211,11 +207,9 @@ impl TsCcState {
 
         if afc == 2 || afc == 3 {
             let afl = usize::from(pkt[4]);
-            if afl > 0 && 5 < TS_PACKET_SIZE {
-                if (pkt[5] & 0x80) != 0 {
-                    discontinuity = true;
-                    self.snap.discontinuity_events_total += 1;
-                }
+            if afl > 0 && (pkt[5] & 0x80) != 0 {
+                discontinuity = true;
+                self.snap.discontinuity_events_total += 1;
             }
             payload_start = 5 + afl;
         }

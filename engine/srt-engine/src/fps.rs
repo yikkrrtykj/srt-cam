@@ -228,11 +228,7 @@ impl TsFpsMeter {
                 }
                 return;
             }
-            let step = 5 + es_info_len;
-            if step == 0 {
-                return;
-            }
-            i += step;
+            i += 5 + es_info_len;
         }
     }
 
@@ -272,7 +268,7 @@ impl TsFpsMeter {
 
         let mut best_steps = 0usize;
         let mut best_dt = 0i64;
-        let mut best_pts_span_ns = 0i64;
+        let mut best_pts_diff = 0i64;
         let mut has_base_pts = has_pts;
         let mut base_pts = pts;
         let mut min_pts_off = 0i64;
@@ -299,11 +295,11 @@ impl TsFpsMeter {
             if dt >= FPS_MIN_WINDOW_NS {
                 best_steps = steps;
                 best_dt = dt;
-                if has_base_pts && max_pts_off > min_pts_off {
-                    best_pts_span_ns = ((max_pts_off - min_pts_off) as i128 * 100_000 / 9) as i64;
+                best_pts_diff = if has_base_pts && max_pts_off > min_pts_off {
+                    max_pts_off - min_pts_off
                 } else {
-                    best_pts_span_ns = 0;
-                }
+                    0
+                };
                 if dt >= FPS_TARGET_WINDOW_NS {
                     break;
                 }
@@ -321,8 +317,11 @@ impl TsFpsMeter {
         }
 
         let mut eff_dt = best_dt;
-        if best_pts_span_ns > best_dt + PTS_BURST_MARGIN_NS && best_pts_span_ns <= PTS_MAX_SPAN_NS {
-            eff_dt = best_pts_span_ns;
+        if best_pts_diff > 0 {
+            let best_pts_span_ns = (best_pts_diff as i128 * 100_000 / 9) as i64;
+            if best_pts_span_ns > best_dt + PTS_BURST_MARGIN_NS && best_pts_span_ns <= PTS_MAX_SPAN_NS {
+                eff_dt = best_pts_span_ns;
+            }
         }
         let fps = (best_steps as f64) / ((eff_dt as f64) / 1e9);
         self.publish_fps(fps, now_ns);

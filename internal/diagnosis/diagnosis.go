@@ -34,6 +34,15 @@ func DiagnoseChannel(
 	cctx ChannelContext,
 	th config.ThresholdConfig,
 ) (model.FaultCode, string, string) {
+	return diagnoseChannel(&sample, host, cctx, th)
+}
+
+func diagnoseChannel(
+	sample *model.ChannelSample,
+	host model.HostSample,
+	cctx ChannelContext,
+	th config.ThresholdConfig,
+) (model.FaultCode, string, string) {
 	if cctx.StreamDisabled {
 		return model.FaultStreamStopped, "none", "已停止"
 	}
@@ -237,17 +246,21 @@ func protocolStatsMissing(stats *model.LegTelemetry) bool {
 	return stats != nil && (stats.Status == "unavailable" || stats.Status == "stale" || stats.Status == "invalid")
 }
 
-func checkBondingPathDegraded(b *model.BondingGroupStatus, label string) string {
+func bondingPathStatus(b *model.BondingGroupStatus) (broken int, degraded bool) {
 	if b == nil || !b.Enabled {
-		return ""
+		return 0, false
 	}
-	broken := 0
 	for _, m := range b.Members {
 		if strings.EqualFold(m.Status, "broken") {
 			broken++
 		}
 	}
-	if broken == 0 && b.GroupState != "degraded" && b.PathTotalDropped == 0 {
+	return broken, broken > 0 || b.GroupState == "degraded" || b.PathTotalDropped > 0
+}
+
+func checkBondingPathDegraded(b *model.BondingGroupStatus, label string) string {
+	broken, degraded := bondingPathStatus(b)
+	if !degraded {
 		return ""
 	}
 	path := fmt.Sprintf("%s Bonding 成员路径降级 · %d 条断开 · 路径弃包 %d", label, broken, b.PathTotalDropped)

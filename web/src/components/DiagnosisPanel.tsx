@@ -8,6 +8,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { StatusBadge } from "@/components/ui/badge";
+import { CLOCK_SKEW_LIMIT_MS, sameRoute } from "@/lib/broadcastTelemetry";
 import { cn } from "@/lib/utils";
 
 interface Props {
@@ -246,9 +247,9 @@ export function DiagnosisPanel({ group, liveUnavailable, highRttMs, cleanView, o
       {data && (
         <>
           {data.legs.map(({ leg, error: legError }) => {
-            const live = group.legs.find(l => l.node_id === leg.node_id && l.channel_id === leg.channel_id);
+            const live = group.legs.find(l => sameRoute(l, leg));
             const skew = live?.clock_skew_ms ?? 0;
-            if (!legError && Math.abs(skew) < 2000) return null;
+            if (!legError && Math.abs(skew) < CLOCK_SKEW_LIMIT_MS) return null;
             return <p key={`${leg.node_id}/${leg.channel_id}`} className="text-xs text-amber-300">
               {leg.role} · {leg.node_id}/{leg.channel_id} · {legError ? `历史不可用 · ${legError}`
                 : `节点时钟偏差约 ${(skew / 1000).toFixed(1)} s，已从同步曲线排除`}

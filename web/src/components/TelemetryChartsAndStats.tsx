@@ -1,12 +1,27 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import * as echarts from "echarts";
-import type { ChannelSample, GroupTimelineResponse, LegLiveView, SignalGroupLiveView } from "@/types";
+import type { GroupTimelineResponse, LegLiveView, SignalGroupLiveView } from "@/types";
 import { api, formatTime, getCachedTimeline, setCachedTimeline, timelineRoutes } from "@/api";
 import { cn } from "@/lib/utils";
 import { mergeLiveTimeline, retainFailedTimelineLegs } from "@/lib/rollingTimeline.ts";
 import { BroadcastStatistics, HistoryStatus, StreamOverview } from "@/components/BroadcastStatistics";
-import { observedBitrate, observedRTT, observedSRTLink, srtPacketsToMbps } from "@/lib/broadcastTelemetry";
+import {
+  CLOCK_SKEW_LIMIT_MS,
+  observedBitrate,
+  observedRTT,
+  observedSRTLink,
+  sameRoute,
+  srtPacketsToMbps,
+  withLiveAvailability,
+} from "@/lib/broadcastTelemetry";
 import { srtSingleDropCount, srtGroupDropCount, srtRetransCount } from "@/lib/historicalTelemetry";
+import {
+  CHART_LABEL_COLOR,
+  CHART_SPLIT_COLOR,
+  computeGapThresholdSec,
+  createDarkTooltipBase,
+  createTimeAxis,
+} from "@/lib/chartUtils";
 import { wallRoutes } from "@/components/WallDualTelemetry";
 
 interface Props {
@@ -18,12 +33,12 @@ interface Props {
 }
 
 const WINDOWS = [
-  { label: "5分钟", short: "5m", sec: 5 * 60 },
-  { label: "15分钟", short: "15m", sec: 15 * 60 },
-  { label: "30分钟", short: "30m", sec: 30 * 60 },
-  { label: "1小时", short: "1h", sec: 3600 },
-  { label: "2小时", short: "2h", sec: 2 * 3600 },
-  { label: "24小时", short: "24h", sec: 24 * 3600 },
+  { label: "5分钟", sec: 5 * 60 },
+  { label: "15分钟", sec: 15 * 60 },
+  { label: "30分钟", sec: 30 * 60 },
+  { label: "1小时", sec: 3600 },
+  { label: "2小时", sec: 2 * 3600 },
+  { label: "24小时", sec: 24 * 3600 },
 ];
 
 // Broadcast instrument trace colors (no neon purple)
@@ -33,77 +48,43 @@ const COLOR_AMBER = "#F59E0B";
 const COLOR_CRIMSON = "#EF4444";
 const REALTIME_SYNC_GROUP = "srt-cam-realtime-sync";
 
-function toSeries<T extends { ts: number }>(
-  items: T[],
-  gapThresholdSec: number,
-  pick: (item: T, dtSec: number) => number | null,
-  cadenceSec = 2
-): Array<[number, number | null]> {
-  const out: Array<[number, number | null]> = [];
-  const firstDt = items.length > 1 ? Math.max(items[1].ts - items[0].ts, cadenceSec) : cadenceSec;
+function formatChartTooltip(raw: unknown): string {
+  const items = (Array.isArray(raw) ? raw : [raw]) as Array<{
+    axisValue?: number | string;
+    marker?: string;
+    seriesName?: string;
+    value?: unknown;
+  }>;
+  if (!items.length) return "";
+  const lines: string[] = [];
   for (let i = 0; i < items.length; i++) {
-    const cur = items[i];
-    const dtSec = i > 0 ? Math.max(cur.ts - items[i - 1].ts, cadenceSec) : firstDt;
-    if (i > 0 && cur.ts - items[i - 1].ts > gapThresholdSec) {
-      out.push([(items[i - 1].ts + 1) * 1000, null]);
+    const p = items[i];
+    const val = Array.isArray(p.value) ? p.value[1] : p.value;
+    if (typeof val !== "number" || !Number.isFinite(val)) continue;
+    const name = p.seriesName ?? "";
+    let formatted: string;
+    if (name.includes("fps")) {
+      formatted = `${val.toFixed(2)} fps`;
+    } else if (name.includes("ms")) {
+      formatted = `${val.toFixed(1)} ms`;
+    } else {
+      const decimals = val > 0 && val < 0.01 ? 4 : 2;
+      formatted = `${val.toFixed(decimals)} Mb/s`;
     }
-    out.push([cur.ts * 1000, pick(cur, dtSec)]);
+    lines.push(`<div style="display:flex;justify-content:space-between;gap:12px;"><span>${p.marker ?? ""}${name}</span><strong style="font-variant-numeric:tabular-nums;">${formatted}</strong></div>`);
   }
-  return out;
+  if (!lines.length) return "";
+  const tsMs = Array.isArray(items[0].value) ? Number(items[0].value[0]) : Number(items[0].axisValue ?? 0);
+  const header = Number.isFinite(tsMs) && tsMs > 0 ? formatTime(Math.floor(tsMs / 1000)) : "";
+  return (header ? `<div style="margin-bottom:4px;color:#94a3b8;font-size:11px;">${header}</div>` : "") + lines.join("");
 }
 
-function fpsSeriesPoint(s: ChannelSample): number | null {
-  const fps = s.video_fps ?? 0;
-  return observedSRTLink(s, true) && fps > 0 ? Number(fps.toFixed(2)) : null;
-}
+const CHART_TOOLTIP = {
+  ...createDarkTooltipBase(11.5),
+  formatter: formatChartTooltip,
+};
 
-function calcLegRetransMbps(
-  s: ChannelSample,
-  isInput: boolean,
-  dtSec: number,
-  cadenceSec: number
-): number | null {
-  const cnt = srtRetransCount(s, isInput);
-  return srtPacketsToMbps(s, isInput, cnt, dtSec, cadenceSec);
-}
-
-function calcLegDropMbps(
-  s: ChannelSample,
-  isInput: boolean,
-  dtSec: number,
-  cadenceSec: number
-): number | null {
-  const bondingEnabled = isInput ? s.ingest_bonding?.enabled : s.egress_bonding?.enabled;
-  const cnt = bondingEnabled ? srtGroupDropCount(s, isInput) : srtSingleDropCount(s, isInput);
-  return srtPacketsToMbps(s, isInput, cnt, dtSec, cadenceSec);
-}
-
-function calcRateAndFpsAxes(
-  samples: ChannelSample[],
-  isInput: boolean,
-  cadenceSec: number
-): {
-  rateMax: number;
-  rateInterval: number;
-  fpsMin: number;
-  fpsMax: number;
-  fpsInterval: number;
-} {
-  let maxRate = 0;
-  let maxFps = 0;
-  const firstDt = samples.length > 1 ? Math.max(samples[1].ts - samples[0].ts, cadenceSec) : cadenceSec;
-  for (let i = 0; i < samples.length; i++) {
-    const s = samples[i];
-    maxRate = Math.max(maxRate, observedBitrate(s, isInput) ?? 0);
-    const dt = i > 0 ? Math.max(s.ts - samples[i - 1].ts, cadenceSec) : firstDt;
-    const r = calcLegRetransMbps(s, isInput, dt, cadenceSec);
-    if (r != null && r > maxRate) maxRate = r;
-    const d = calcLegDropMbps(s, isInput, dt, cadenceSec);
-    if (d != null && d > maxRate) maxRate = d;
-    const f = fpsSeriesPoint(s) ?? 0;
-    if (f > maxFps) maxFps = f;
-  }
-
+function computeRateAndFpsAxes(maxRate: number, maxFps: number) {
   let rateMax = 12;
   let splits = 6;
   if (maxRate <= 11.8) {
@@ -170,6 +151,7 @@ export function TelemetryChartsAndStats({ group, legIdx, technical, compare = fa
   const safeIdx = legIdx < group.legs.length ? legIdx : 0;
   const activeLeg = group.legs[safeIdx];
   const paired = compare ? wallRoutes(group) : undefined;
+  const showCharts = !technical && !paired && Boolean(activeLeg);
 
   // Initial history load + light 60s SQLite reconciliation; live 2s ticks come from SSE below.
   useEffect(() => {
@@ -235,26 +217,9 @@ export function TelemetryChartsAndStats({ group, legIdx, technical, compare = fa
     });
   }, [group, windowSec, customRange, loadedScope, scopeKey, liveUnavailable, historyFailed]);
 
+  // Manage ECharts instances and ResizeObserver strictly on chart mount/unmount.
   useEffect(() => {
-    return () => {
-      leftInstRef.current?.dispose();
-      rightInstRef.current?.dispose();
-      leftInstRef.current = null;
-      rightInstRef.current = null;
-    };
-  }, []);
-
-  const activeLegHistory = useMemo(() => {
-    if (!timeline || loadedScope !== scopeKey || timeline.group.id !== group.id || !activeLeg) return null;
-    return (
-      timeline.legs.find(
-        (l) => l.leg.node_id === activeLeg.node_id && l.leg.channel_id === activeLeg.channel_id
-      ) ?? null
-    );
-  }, [timeline, activeLeg, group.id, loadedScope, scopeKey]);
-
-  useEffect(() => {
-    if (technical || paired) {
+    if (!showCharts) {
       leftInstRef.current?.dispose();
       rightInstRef.current?.dispose();
       leftInstRef.current = null;
@@ -263,102 +228,145 @@ export function TelemetryChartsAndStats({ group, legIdx, technical, compare = fa
     }
     const leftEl = leftChartRef.current;
     const rightEl = rightChartRef.current;
-    if (!leftEl || !rightEl || !timeline || !activeLegHistory) {
-      leftInstRef.current?.clear();
-      rightInstRef.current?.clear();
-      return;
-    }
+    if (!leftEl || !rightEl) return;
 
-    if (leftInstRef.current && leftInstRef.current.getDom() !== leftEl) {
-      leftInstRef.current.dispose();
-      leftInstRef.current = null;
-    }
-    if (rightInstRef.current && rightInstRef.current.getDom() !== rightEl) {
-      rightInstRef.current.dispose();
-      rightInstRef.current = null;
-    }
-    const cLeft = leftInstRef.current ?? echarts.init(leftEl);
-    const cRight = rightInstRef.current ?? echarts.init(rightEl);
-    leftInstRef.current = cLeft;
-    rightInstRef.current = cRight;
+    const cLeft = echarts.init(leftEl);
+    const cRight = echarts.init(rightEl);
     cLeft.group = REALTIME_SYNC_GROUP;
     cRight.group = REALTIME_SYNC_GROUP;
     echarts.connect(REALTIME_SYNC_GROUP);
+    leftInstRef.current = cLeft;
+    rightInstRef.current = cRight;
 
-    const splitColor = "rgba(255,255,255,0.045)";
-    const axisColor = "#232730";
-    const labelColor = "#757E8F";
-    const formatChartTooltip = (raw: unknown): string => {
-      const items = (Array.isArray(raw) ? raw : [raw]) as Array<{
-        axisValue?: number | string;
-        marker?: string;
-        seriesName?: string;
-        value?: unknown;
-      }>;
-      const valid = items.filter((p) => {
-        const val = Array.isArray(p.value) ? p.value[1] : p.value;
-        return typeof val === "number" && Number.isFinite(val);
-      });
-      if (!items.length || !valid.length) return "";
-      const tsMs = Array.isArray(items[0].value) ? Number(items[0].value[0]) : Number(items[0].axisValue ?? 0);
-      const header = Number.isFinite(tsMs) && tsMs > 0 ? formatTime(Math.floor(tsMs / 1000)) : "";
-      const lines = valid.map((p) => {
-        const val = Array.isArray(p.value) ? Number(p.value[1]) : Number(p.value);
-        const name = p.seriesName ?? "";
-        let formatted: string;
-        if (name.includes("fps")) {
-          formatted = `${val.toFixed(2)} fps`;
-        } else if (name.includes("ms")) {
-          formatted = `${val.toFixed(1)} ms`;
-        } else {
-          const decimals = val > 0 && val < 0.01 ? 4 : 2;
-          formatted = `${val.toFixed(decimals)} Mb/s`;
-        }
-        return `<div style="display:flex;justify-content:space-between;gap:12px;"><span>${p.marker ?? ""}${name}</span><strong style="font-variant-numeric:tabular-nums;">${formatted}</strong></div>`;
-      });
-      return (header ? `<div style="margin-bottom:4px;color:#94a3b8;font-size:11px;">${header}</div>` : "") + lines.join("");
-    };
+    const ro = new ResizeObserver(() => {
+      cLeft.resize();
+      cRight.resize();
+    });
+    ro.observe(leftEl);
+    ro.observe(rightEl);
 
-    const tooltipStyle = {
-      trigger: "axis" as const,
-      confine: true,
-      appendToBody: true,
-      axisPointer: { type: "line" as const, lineStyle: { color: "#4E5768", type: "dashed" as const } },
-      backgroundColor: "rgba(17, 19, 24, 0.96)",
-      borderColor: "#2C3240",
-      textStyle: { color: "#F1F3F6", fontSize: 11.5 },
-      formatter: formatChartTooltip,
+    return () => {
+      ro.disconnect();
+      cLeft.dispose();
+      cRight.dispose();
+      leftInstRef.current = null;
+      rightInstRef.current = null;
     };
+  }, [showCharts]);
+
+  const activeLegHistory = useMemo(() => {
+    if (!timeline || loadedScope !== scopeKey || timeline.group.id !== group.id || !activeLeg) return null;
+    return timeline.legs.find((l) => sameRoute(l.leg, activeLeg)) ?? null;
+  }, [timeline, activeLeg, group.id, loadedScope, scopeKey]);
+
+  // Update chart options in a single pass over samples without recreating instances or ResizeObserver.
+  useEffect(() => {
+    if (!showCharts) return;
+    const cLeft = leftInstRef.current;
+    const cRight = rightInstRef.current;
+    if (!cLeft || !cRight) return;
+    if (!timeline || !activeLegHistory) {
+      cLeft.clear();
+      cRight.clear();
+      return;
+    }
 
     const chartRange = activeLegHistory.retained_range ?? { from: timeline.from_ts, to: timeline.to_ts };
     const spanSec = customRange ? Math.max(1, chartRange.to - chartRange.from) : Math.max(chartRange.to - chartRange.from, windowSec);
-    const gapThresholdSec = Math.max(30, Math.ceil((spanSec / 600) * 3));
+    const gapThresholdSec = computeGapThresholdSec(spanSec);
     const cadenceSec = activeLegHistory.sample_interval_sec ?? 2;
     const isInput = chartDir === "input";
-
-    const xAxis = {
-      type: "time" as const,
-      min: chartRange.from * 1000,
-      max: chartRange.to * 1000,
-      axisLine: { lineStyle: { color: axisColor } },
-      axisTick: { show: false },
-      axisLabel: {
-        color: labelColor,
-        fontSize: 10,
-        formatter: (v: number) => {
-          const d = new Date(v);
-          const pad = (n: number) => String(n).padStart(2, "0");
-          if (spanSec >= 12 * 3600) return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
-          return formatTime(Math.floor(v / 1000));
-        },
-      },
-    };
+    const xAxis = createTimeAxis(chartRange.from, chartRange.to, spanSec, 10);
 
     const samples = activeLegHistory.samples;
+    const rttData: Array<[number, number | null]> = [];
+    const bufData: Array<[number, number | null]> = [];
+    const latData: Array<[number, number | null]> = [];
+    const rateData: Array<[number, number | null]> = [];
+    const fpsData: Array<[number, number | null]> = [];
+    const retransData: Array<[number, number | null]> = [];
+    const droppedData: Array<[number, number | null]> = [];
+
+    let leftHasPositive = false;
+    let maxRate = 0;
+    let maxFps = 0;
+    const firstDt = samples.length > 1 ? Math.max(samples[1].ts - samples[0].ts, cadenceSec) : cadenceSec;
+
+    for (let i = 0; i < samples.length; i++) {
+      const s = samples[i];
+      const tsMs = s.ts * 1000;
+      const isGap = i > 0 && s.ts - samples[i - 1].ts > gapThresholdSec;
+      const gapMs = isGap ? (samples[i - 1].ts + 1) * 1000 : 0;
+      const dt = i > 0 ? Math.max(s.ts - samples[i - 1].ts, cadenceSec) : firstDt;
+      const bondingEnabled = isInput ? s.ingest_bonding?.enabled : s.egress_bonding?.enabled;
+      const dirLinked = observedSRTLink(s, isInput);
+
+      if (showRtt) {
+        if (isGap) rttData.push([gapMs, null]);
+        const rtt = observedRTT(s, isInput);
+        if (rtt != null) {
+          leftHasPositive = true;
+          rttData.push([tsMs, Number(rtt.toFixed(1))]);
+        } else {
+          rttData.push([tsMs, null]);
+        }
+      }
+      if (showBuf) {
+        if (isGap) bufData.push([gapMs, null]);
+        if (dirLinked && !bondingEnabled) {
+          const v = (isInput ? s.src_buf_ms : s.dst_buf_ms) ?? 0;
+          if (v > 0) leftHasPositive = true;
+          bufData.push([tsMs, Number(v.toFixed(1))]);
+        } else {
+          bufData.push([tsMs, null]);
+        }
+      }
+      if (showLatency) {
+        if (isGap) latData.push([gapMs, null]);
+        const lat = (isInput ? s.src_tsbpd_ms : s.dst_tsbpd_ms) ?? 0;
+        if (dirLinked && !bondingEnabled && lat > 0) {
+          leftHasPositive = true;
+          latData.push([tsMs, Number(lat.toFixed(1))]);
+        } else {
+          latData.push([tsMs, null]);
+        }
+      }
+
+      const rateVal = observedBitrate(s, isInput);
+      if (rateVal != null && rateVal > maxRate) maxRate = rateVal;
+      if (showRate) {
+        if (isGap) rateData.push([gapMs, null]);
+        rateData.push([tsMs, rateVal != null ? Number(rateVal.toFixed(2)) : null]);
+      }
+
+      const rawFps = s.video_fps ?? 0;
+      const fpsVal = (isInput ? dirLinked : observedSRTLink(s, true)) && rawFps > 0
+        ? Number(rawFps.toFixed(2))
+        : null;
+      if (fpsVal != null && fpsVal > maxFps) maxFps = fpsVal;
+      if (showFps) {
+        if (isGap) fpsData.push([gapMs, null]);
+        fpsData.push([tsMs, fpsVal]);
+      }
+
+      const retransMbps = srtPacketsToMbps(s, isInput, srtRetransCount(s, isInput), dt, cadenceSec);
+      if (retransMbps != null && retransMbps > maxRate) maxRate = retransMbps;
+      if (showRetrans) {
+        if (isGap) retransData.push([gapMs, null]);
+        retransData.push([tsMs, retransMbps]);
+      }
+
+      const dropCnt = bondingEnabled ? srtGroupDropCount(s, isInput) : srtSingleDropCount(s, isInput);
+      const dropMbps = srtPacketsToMbps(s, isInput, dropCnt, dt, cadenceSec);
+      if (dropMbps != null && dropMbps > maxRate) maxRate = dropMbps;
+      if (showDropped) {
+        if (isGap) droppedData.push([gapMs, null]);
+        droppedData.push([tsMs, dropMbps]);
+      }
+    }
 
     // Chart 1: Single-direction Delay & Buffer (ms), <= 3 series
     const leftSeries: echarts.SeriesOption[] = [];
-    let leftHasPositive = false;
     if (showRtt) {
       leftSeries.push({
         name: "RTT (ms)",
@@ -366,12 +374,7 @@ export function TelemetryChartsAndStats({ group, legIdx, technical, compare = fa
         showSymbol: false,
         itemStyle: { color: COLOR_WHITE },
         lineStyle: { width: 1.7, color: COLOR_WHITE },
-        data: toSeries(samples, gapThresholdSec, (s) => {
-          const rtt = observedRTT(s, isInput);
-          if (rtt == null) return null;
-          leftHasPositive = true;
-          return Number(rtt.toFixed(1));
-        }),
+        data: rttData,
       });
     }
     if (showBuf) {
@@ -381,13 +384,7 @@ export function TelemetryChartsAndStats({ group, legIdx, technical, compare = fa
         showSymbol: false,
         itemStyle: { color: COLOR_TEAL },
         lineStyle: { width: 1.5, color: COLOR_TEAL },
-        data: toSeries(samples, gapThresholdSec, (s) => {
-          const bondingEnabled = isInput ? s.ingest_bonding?.enabled : s.egress_bonding?.enabled;
-          if (!observedSRTLink(s, isInput) || bondingEnabled) return null;
-          const v = (isInput ? s.src_buf_ms : s.dst_buf_ms) ?? 0;
-          if (v > 0) leftHasPositive = true;
-          return Number(v.toFixed(1));
-        }),
+        data: bufData,
       });
     }
     if (showLatency) {
@@ -397,32 +394,26 @@ export function TelemetryChartsAndStats({ group, legIdx, technical, compare = fa
         showSymbol: false,
         itemStyle: { color: COLOR_AMBER },
         lineStyle: { width: 1.5, color: COLOR_AMBER },
-        data: toSeries(samples, gapThresholdSec, (s) => {
-          const bondingEnabled = isInput ? s.ingest_bonding?.enabled : s.egress_bonding?.enabled;
-          const lat = (isInput ? s.src_tsbpd_ms : s.dst_tsbpd_ms) ?? 0;
-          if (!observedSRTLink(s, isInput) || bondingEnabled || !(lat > 0)) return null;
-          leftHasPositive = true;
-          return Number(lat.toFixed(1));
-        }),
+        data: latData,
       });
     }
 
     cLeft.setOption(
       {
         animation: false,
-        tooltip: tooltipStyle,
+        tooltip: CHART_TOOLTIP,
         grid: { left: 44, right: 12, top: 22, bottom: 20 },
         xAxis,
         yAxis: {
           type: "value",
           name: "ms",
           nameGap: 6,
-          nameTextStyle: { color: labelColor, fontSize: 10 },
+          nameTextStyle: { color: CHART_LABEL_COLOR, fontSize: 10 },
           min: 0,
           minInterval: 1,
           ...(!leftHasPositive ? { max: 100 } : {}),
-          splitLine: { lineStyle: { color: splitColor } },
-          axisLabel: { color: labelColor, fontSize: 10 },
+          splitLine: { lineStyle: { color: CHART_SPLIT_COLOR } },
+          axisLabel: { color: CHART_LABEL_COLOR, fontSize: 10 },
         },
         series: leftSeries,
       },
@@ -440,10 +431,7 @@ export function TelemetryChartsAndStats({ group, legIdx, technical, compare = fa
         itemStyle: { color: COLOR_TEAL },
         lineStyle: { width: 1.8, color: COLOR_TEAL },
         areaStyle: { color: "rgba(45, 212, 191, 0.12)" },
-        data: toSeries(samples, gapThresholdSec, (s) => {
-          const v = observedBitrate(s, isInput);
-          return v != null ? Number(v.toFixed(2)) : null;
-        }),
+        data: rateData,
       });
     }
     if (showFps) {
@@ -454,7 +442,7 @@ export function TelemetryChartsAndStats({ group, legIdx, technical, compare = fa
         showSymbol: false,
         itemStyle: { color: COLOR_WHITE },
         lineStyle: { width: 1.5, color: COLOR_WHITE },
-        data: toSeries(samples, gapThresholdSec, (s) => fpsSeriesPoint(s)),
+        data: fpsData,
       });
     }
     if (showRetrans) {
@@ -465,7 +453,7 @@ export function TelemetryChartsAndStats({ group, legIdx, technical, compare = fa
         showSymbol: false,
         itemStyle: { color: COLOR_AMBER },
         lineStyle: { width: 1.5, color: COLOR_AMBER },
-        data: toSeries(samples, gapThresholdSec, (s, dt) => calcLegRetransMbps(s, isInput, dt, cadenceSec), cadenceSec),
+        data: retransData,
       });
     }
     if (showDropped) {
@@ -475,11 +463,11 @@ export function TelemetryChartsAndStats({ group, legIdx, technical, compare = fa
         yAxisIndex: 0,
         barMaxWidth: 5,
         itemStyle: { color: COLOR_CRIMSON },
-        data: toSeries(samples, gapThresholdSec, (s, dt) => calcLegDropMbps(s, isInput, dt, cadenceSec), cadenceSec),
+        data: droppedData,
       });
     }
 
-    const axes = calcRateAndFpsAxes(samples, isInput, cadenceSec);
+    const axes = computeRateAndFpsAxes(maxRate, maxFps);
     const rightYAxis: echarts.YAXisComponentOption[] = [
       {
         type: "value",
@@ -489,7 +477,7 @@ export function TelemetryChartsAndStats({ group, legIdx, technical, compare = fa
         min: 0,
         max: axes.rateMax,
         interval: axes.rateInterval,
-        splitLine: { lineStyle: { color: splitColor } },
+        splitLine: { lineStyle: { color: CHART_SPLIT_COLOR } },
         axisLabel: { color: COLOR_TEAL, fontSize: 10 },
       },
       {
@@ -508,7 +496,7 @@ export function TelemetryChartsAndStats({ group, legIdx, technical, compare = fa
     cRight.setOption(
       {
         animation: false,
-        tooltip: tooltipStyle,
+        tooltip: CHART_TOOLTIP,
         grid: { left: 40, right: 40, top: 22, bottom: 20 },
         xAxis,
         yAxis: rightYAxis,
@@ -516,22 +504,11 @@ export function TelemetryChartsAndStats({ group, legIdx, technical, compare = fa
       },
       { notMerge: true }
     );
-
-    const ro = new ResizeObserver(() => {
-      cLeft.resize();
-      cRight.resize();
-    });
-    ro.observe(leftEl);
-    ro.observe(rightEl);
-    return () => {
-      ro.disconnect();
-    };
   }, [
+    showCharts,
     timeline,
     activeLegHistory,
     windowSec,
-    technical,
-    Boolean(paired),
     customRange,
     chartDir,
     showRtt,
@@ -543,34 +520,49 @@ export function TelemetryChartsAndStats({ group, legIdx, technical, compare = fa
     showDropped,
   ]);
 
+  const responseRange = useMemo(
+    () => (loadedScope === scopeKey && timeline?.group.id === group.id
+      ? { from: timeline.from_ts, to: timeline.to_ts }
+      : undefined),
+    [loadedScope, scopeKey, timeline, group.id],
+  );
+  const selected = customRange ?? responseRange;
+
+  const { single, pairedRoutes } = useMemo(() => {
+    const build = (leg: LegLiveView) => {
+      const history = responseRange ? timeline?.legs.find((l) => sameRoute(l.leg, leg)) : undefined;
+      // A returned group range only covers the routes actually present in that response.
+      const loadedRange = history && (history.error ? history.retained_range : responseRange);
+      const events = history?.retained_events ?? (responseRange ? timeline?.events ?? [] : []);
+      const relayRange = loadedRange ?? selected;
+      const points = history?.samples ?? [];
+      const relayPoints = relayRange ? points.filter((p) => {
+        const bounds = p.relay_interval_bounds;
+        return !bounds || (bounds.from_ms >= relayRange.from * 1000 && bounds.to_ms < (relayRange.to + 1) * 1000);
+      }) : [];
+      return {
+        group, leg: withLiveAvailability(leg, liveUnavailable), points, relayPoints, range: selected, loadedRange, events,
+        cadence: history?.sample_interval_sec, historical: customRange !== null, technical,
+        comparison: Boolean(paired), historyFailed: historyFailed || Boolean(history?.error || (responseRange && !history)),
+      };
+    };
+    if (paired) {
+      return {
+        single: null,
+        pairedRoutes: [
+          ["Primary", paired.primary, build(paired.primary)],
+          ["Backup", paired.backup, build(paired.backup)],
+        ] as const,
+      };
+    }
+    return {
+      single: activeLeg ? build(activeLeg) : null,
+      pairedRoutes: null,
+    };
+  }, [group, activeLeg, paired, timeline, responseRange, selected, liveUnavailable, customRange, technical, historyFailed]);
+
   if (!activeLeg) return null;
 
-  const responseRange = loadedScope === scopeKey && timeline?.group.id === group.id
-    ? { from: timeline.from_ts, to: timeline.to_ts } : undefined;
-  const selected = customRange ?? responseRange;
-  const currentLeg = (leg: LegLiveView) => liveUnavailable ? {
-    ...leg, sample: { ...leg.sample, stats_status: "stale" as const, stats_stale: true },
-  } : leg;
-
-  function routeData(leg: LegLiveView) {
-    const history = responseRange ? timeline?.legs.find(l =>
-      l.leg.node_id === leg.node_id && l.leg.channel_id === leg.channel_id) : undefined;
-    // A returned group range only covers the routes actually present in that response.
-    const loadedRange = history && (history.error ? history.retained_range : responseRange);
-    const events = history?.retained_events ?? (responseRange ? timeline?.events ?? [] : []);
-    const relayRange = loadedRange ?? selected;
-    const points = history?.samples ?? [];
-    const relayPoints = relayRange ? points.filter((p) => {
-      const bounds = p.relay_interval_bounds;
-      return !bounds || (bounds.from_ms >= relayRange.from * 1000 && bounds.to_ms < (relayRange.to + 1) * 1000);
-    }) : [];
-    return {
-      group, leg: currentLeg(leg), points, relayPoints, range: selected, loadedRange, events,
-      cadence: history?.sample_interval_sec, historical: customRange !== null, technical,
-      comparison: Boolean(paired), historyFailed: historyFailed || Boolean(history?.error || (responseRange && !history)),
-    };
-  }
-  const single = paired ? null : routeData(activeLeg);
   const chartNotice = single && !single.loadedRange && (
     <div className="pointer-events-none absolute inset-0 flex items-center justify-center text-[11.5px] text-[#aab4c3]">
       {single.historyFailed ? "历史曲线不可用" : "正在加载曲线数据..."}
@@ -693,23 +685,22 @@ export function TelemetryChartsAndStats({ group, legIdx, technical, compare = fa
         </div>
         </section>}
       </div>
-      {paired ? <div data-testid="route-compare" className="route-compare grid min-w-0 gap-x-3 gap-y-2 xl:grid-cols-2">
-        {([["Primary", paired.primary], ["Backup", paired.backup]] as const).map(([role, leg]) => {
-          const data = routeData(leg);
-          return <section key={role} data-testid="compare-route" data-role={leg.role} className="min-w-0 space-y-2">
+      {pairedRoutes ? <div data-testid="route-compare" className="route-compare grid min-w-0 gap-x-3 gap-y-2 xl:grid-cols-2">
+        {pairedRoutes.map(([role, leg, data]) => (
+          <section key={role} data-testid="compare-route" data-role={leg.role} className="min-w-0 space-y-2">
             <div data-testid="compare-overview" className="min-w-0 rounded-md border border-[#292e38] bg-[#111316] px-3 py-2">
               <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
                 <h2 className="break-all font-semibold">{role} · {leg.node_name || leg.node_id}</h2>
                 <HistoryStatus loadedRange={data.loadedRange} historyFailed={data.historyFailed} />
               </div>
               <div className="break-all text-xs text-[#aab4c3]">{leg.node_id} / {leg.channel_id}</div>
-              {leg.clock_skew_ms != null && Math.abs(leg.clock_skew_ms) >= 2000 &&
+              {leg.clock_skew_ms != null && Math.abs(leg.clock_skew_ms) >= CLOCK_SKEW_LIMIT_MS &&
                 <p className="text-xs text-amber-300">节点时钟偏差约 {(leg.clock_skew_ms / 1000).toFixed(1)} s · 历史沿用节点采样时间</p>}
               <div className="mt-2"><StreamOverview group={group} leg={data.leg} /></div>
             </div>
             <BroadcastStatistics {...data} />
-          </section>;
-        })}
+          </section>
+        ))}
       </div> : single && <BroadcastStatistics {...single} />}
     </div>
   );

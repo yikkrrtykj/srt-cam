@@ -1,23 +1,103 @@
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread;
 use std::time::Duration;
 
 use srt_sys::*;
 
 use crate::config::{BondingMode, EgressMode, EngineConfig};
-use crate::fps::{FpsReader, TsFpsMeter};
+use crate::fps::TsFpsMeter;
 use crate::http_api::{HttpApiDeps, HttpApiServer};
 use crate::latency::LatencyTracker;
 use crate::preview::PreviewHub;
 use crate::ring::{ReceiverState, RingQueue};
 use crate::srt::{
     connect_live_caller, create_live_listener, ensure_srt_started, recv_msg_raw, send_msg_raw,
-    srt_version_string, state_raw, SocketOpts, SrtEpoll, SrtSocket,
+    srt_version_string, state_raw, SessionMeta, SocketOpts, SrtEpoll, SrtSocket,
 };
-use crate::telemetry::{monotonic_now_ns, unix_now_sec, EngineTelemetry, StatsSnapshot};
+use crate::telemetry::{monotonic_now_ns, unix_now_sec, EngineTelemetry};
 use crate::ts_cc::TsCcMeter;
+
+struct ShutdownWait {
+    lock: Mutex<bool>,
+    cv: Condvar,
+}
+
+impl ShutdownWait {
+    fn new() -> Self {
+        Self {
+            lock: Mutex::new(false),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn notify(&self) {
+        *self.lock.lock().unwrap() = true;
+        self.cv.notify_all();
+    }
+
+    fn wait_timeout(&self, dur: Duration) -> bool {
+        let g = self.lock.lock().unwrap();
+        if *g {
+            return true;
+        }
+        let (g, _) = self.cv.wait_timeout(g, dur).unwrap();
+        *g
+    }
+}
+
+fn bind_listener_with_epoll(
+    role: &str,
+    addr: SocketAddr,
+    opts: &SocketOpts,
+) -> Result<(SrtSocket, SrtEpoll, SocketAddr), String> {
+    let listener = create_live_listener(addr, opts)
+        .map_err(|e| format!("bind {role} listener {addr}: {e}"))?;
+    let _ = listener.set_bool(SRTO_RCVSYN, false);
+    let epoll = SrtEpoll::new().map_err(|e| format!("{role} epoll create: {e}"))?;
+    epoll
+        .add(&listener, SRT_EPOLL_IN | SRT_EPOLL_ERR)
+        .map_err(|e| format!("{role} epoll add: {e}"))?;
+    let bound = listener.local_addr().unwrap_or(addr);
+    Ok((listener, epoll, bound))
+}
+
+fn accept_with_epoll(
+    listener: &SrtSocket,
+    epoll: &SrtEpoll,
+    role: &str,
+    ring: &RingQueue,
+) -> Option<(SrtSocket, Option<SocketAddr>)> {
+    if let Ok(pair) = listener.accept() {
+        return Some(pair);
+    }
+    if !epoll.wait_ready(150).unwrap_or(false) {
+        return None;
+    }
+    match listener.accept() {
+        Ok(pair) => Some(pair),
+        Err(err) => {
+            if !err.is_timeout_or_wouldblock() {
+                ring.record_connect_error(format!("{role} accept failed: {err}"));
+            }
+            None
+        }
+    }
+}
+
+fn prepare_session(
+    sock: &SrtSocket,
+    is_ingest: bool,
+    peer_hint: Option<String>,
+    rcvbuf: i32,
+    sndbuf: i32,
+) -> SessionMeta {
+    let _ = sock.set_bool(SRTO_RCVSYN, true);
+    let _ = sock.set_bool(SRTO_SNDSYN, true);
+    sock.set_io_timeouts(200, 200);
+    sock.inspect_session_meta(is_ingest, peer_hint, rcvbuf, sndbuf)
+}
 
 /// Running native point-to-point SRT media engine instance (1-in -> 1-out, zero local UDP hops).
 pub struct EngineHandle {
@@ -25,13 +105,9 @@ pub struct EngineHandle {
     egress_listen_addr: Option<SocketAddr>,
     api_server: HttpApiServer,
     shutdown: Arc<AtomicBool>,
+    shutdown_wait: Arc<ShutdownWait>,
     ring: Arc<RingQueue>,
     telemetry: Arc<EngineTelemetry>,
-    fps_reader: FpsReader,
-    ingest_ts: Arc<TsCcMeter>,
-    egress_ts: Arc<TsCcMeter>,
-    latency: Arc<LatencyTracker>,
-    preview_hub: Arc<PreviewHub>,
     workers: Vec<thread::JoinHandle<()>>,
 }
 
@@ -49,6 +125,7 @@ impl EngineHandle {
         let egress_ts = Arc::new(TsCcMeter::new());
         let latency = Arc::new(LatencyTracker::new());
         let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_wait = Arc::new(ShutdownWait::new());
 
         let active_ingest: Arc<RwLock<Option<SrtSocket>>> = Arc::new(RwLock::new(None));
         let active_egress: Arc<RwLock<Option<SrtSocket>>> = Arc::new(RwLock::new(None));
@@ -66,26 +143,14 @@ impl EngineHandle {
         };
 
         // 1. Bind ingest listener & register epoll synchronously before returning.
-        let ingest_listener = create_live_listener(cfg.ingest_listen, &base_opts)
-            .map_err(|e| format!("bind ingest listener {}: {e}", cfg.ingest_listen))?;
-        let _ = ingest_listener.set_bool(SRTO_RCVSYN, false);
-        let ingest_epoll = SrtEpoll::new().map_err(|e| format!("ingest epoll create: {e}"))?;
-        ingest_epoll
-            .add(&ingest_listener, SRT_EPOLL_IN | SRT_EPOLL_ERR)
-            .map_err(|e| format!("ingest epoll add: {e}"))?;
-        let ingest_addr = ingest_listener.local_addr().unwrap_or(cfg.ingest_listen);
+        let (ingest_listener, ingest_epoll, ingest_addr) =
+            bind_listener_with_epoll("ingest", cfg.ingest_listen, &base_opts)?;
         telemetry.set_src_buf(ingest_listener.inspect_buffers(cfg.rcvbuf_bytes, cfg.sndbuf_bytes));
 
         // 2. Bind egress listener & register epoll synchronously if running in Listener mode.
         let (egress_listener, egress_epoll, egress_listen_addr) = match &cfg.egress {
             EgressMode::Listener(addr) => {
-                let ln = create_live_listener(*addr, &base_opts)
-                    .map_err(|e| format!("bind egress listener {addr}: {e}"))?;
-                let _ = ln.set_bool(SRTO_RCVSYN, false);
-                let ep = SrtEpoll::new().map_err(|e| format!("egress epoll create: {e}"))?;
-                ep.add(&ln, SRT_EPOLL_IN | SRT_EPOLL_ERR)
-                    .map_err(|e| format!("egress epoll add: {e}"))?;
-                let bound = ln.local_addr().unwrap_or(*addr);
+                let (ln, ep, bound) = bind_listener_with_epoll("egress", *addr, &base_opts)?;
                 telemetry.set_dst_buf(ln.inspect_buffers(cfg.rcvbuf_bytes, cfg.sndbuf_bytes));
                 (Some(ln), Some(ep), Some(bound))
             }
@@ -98,7 +163,7 @@ impl EngineHandle {
             HttpApiDeps {
                 telemetry: Arc::clone(&telemetry),
                 ring: Arc::clone(&ring),
-                fps: fps_reader.clone(),
+                fps: fps_reader,
                 ingest_ts: Arc::clone(&ingest_ts),
                 egress_ts: Arc::clone(&egress_ts),
                 latency: Arc::clone(&latency),
@@ -148,6 +213,7 @@ impl EngineHandle {
             let egress_ts = Arc::clone(&egress_ts);
             let latency = Arc::clone(&latency);
             let shutdown = Arc::clone(&shutdown);
+            let shutdown_wait = Arc::clone(&shutdown_wait);
             let active_egress = Arc::clone(&active_egress);
             let egress_mode = cfg.egress.clone();
             let bonding_mode = cfg.bonding_mode;
@@ -167,6 +233,7 @@ impl EngineHandle {
                         latency,
                         active_egress,
                         shutdown,
+                        shutdown_wait,
                     );
                 })
                 .map_err(|e| format!("spawn egress thread: {e}"))?;
@@ -178,6 +245,7 @@ impl EngineHandle {
             let telemetry = Arc::clone(&telemetry);
             let ring = Arc::clone(&ring);
             let shutdown = Arc::clone(&shutdown);
+            let shutdown_wait = Arc::clone(&shutdown_wait);
             let active_ingest = Arc::clone(&active_ingest);
             let active_egress = Arc::clone(&active_egress);
             let interval = Duration::from_millis(cfg.stats_interval_ms.max(100));
@@ -191,6 +259,7 @@ impl EngineHandle {
                         active_ingest,
                         active_egress,
                         shutdown,
+                        shutdown_wait,
                     );
                 })
                 .map_err(|e| format!("spawn stats thread: {e}"))?;
@@ -202,13 +271,9 @@ impl EngineHandle {
             egress_listen_addr,
             api_server,
             shutdown,
+            shutdown_wait,
             ring,
             telemetry,
-            fps_reader,
-            ingest_ts,
-            egress_ts,
-            latency,
-            preview_hub,
             workers,
         })
     }
@@ -229,21 +294,9 @@ impl EngineHandle {
         self.telemetry.instance_id()
     }
 
-    pub fn snapshot(&self) -> StatsSnapshot {
-        let app = self.ring.accounting_snapshot();
-        let lat = self.latency.snapshot(app.queue_peak);
-        self.telemetry.stats_snapshot(
-            self.fps_reader.fps(monotonic_now_ns()),
-            self.preview_hub.viewer_count(),
-            app,
-            self.ingest_ts.snapshot(),
-            self.egress_ts.snapshot(),
-            lat,
-        )
-    }
-
     pub fn stop(&mut self) {
         self.shutdown.store(true, Ordering::Relaxed);
+        self.shutdown_wait.notify();
         self.ring.close();
         self.api_server.stop();
         for h in self.workers.drain(..) {
@@ -275,59 +328,43 @@ fn ingest_loop(
     let mut recv_buf = ring.take_buf();
 
     while !shutdown.load(Ordering::Relaxed) {
-        let accepted = match listener.accept() {
-            Ok(pair) => pair,
-            Err(_) => {
-                let events = match epoll.wait(150) {
-                    Ok(ev) => ev,
-                    Err(_) => continue,
-                };
-                if events.is_empty() {
-                    continue;
-                }
-                match listener.accept() {
-                    Ok(pair) => pair,
-                    Err(err) => {
-                        if !err.is_timeout_or_wouldblock() {
-                            ring.record_connect_error(format!("ingest accept failed: {err}"));
-                        }
-                        continue;
-                    }
-                }
-            }
+        let Some((sock, peer_opt)) = accept_with_epoll(&listener, &epoll, "ingest", &ring) else {
+            continue;
         };
-        let (sock, peer_opt) = accepted;
 
-        let _ = sock.set_bool(SRTO_RCVSYN, true);
-        let _ = sock.set_bool(SRTO_SNDSYN, true);
-        sock.set_io_timeouts(200, 200);
-        let raw_fd = sock.raw();
-        let is_group = sock.is_group();
-        let bonding_mode = sock.group_type_str().to_string();
-        let peer_ip = peer_opt
-            .map(|a| a.ip().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| sock.peer_ip_string());
-        let encrypted = sock.is_encrypted(true);
-        let buf_inspect = sock.inspect_buffers(rcvbuf, sndbuf);
+        let meta = prepare_session(
+            &sock,
+            true,
+            peer_opt.map(|a| a.ip().to_string()),
+            rcvbuf,
+            sndbuf,
+        );
+        let raw_fd = meta.raw_fd;
 
         eprintln!(
             "[srt-engine] ingest connected peer={} group={} mode={} rcvbuf={}/{} (capped={})",
-            peer_ip,
-            is_group,
-            if bonding_mode.is_empty() {
+            meta.peer_ip,
+            meta.is_group,
+            if meta.bonding_mode.is_empty() {
                 "single"
             } else {
-                &bonding_mode
+                &meta.bonding_mode
             },
-            buf_inspect.udp_rcv_eff,
-            buf_inspect.udp_rcv_req,
-            buf_inspect.rcv_capped
+            meta.buf_inspect.udp_rcv_eff,
+            meta.buf_inspect.udp_rcv_req,
+            meta.buf_inspect.rcv_capped
         );
 
         {
             let mut slot = active_ingest.write().unwrap();
-            telemetry.on_ingest_connected(raw_fd, peer_ip, encrypted, is_group, bonding_mode, buf_inspect);
+            telemetry.on_ingest_connected(
+                raw_fd,
+                meta.peer_ip,
+                meta.encrypted,
+                meta.is_group,
+                meta.bonding_mode,
+                meta.buf_inspect,
+            );
             *slot = Some(sock);
         }
         fps_meter.reset();
@@ -354,8 +391,7 @@ fn ingest_loop(
                     recv_buf = next_buf;
                 }
                 Err(err) if err.is_timeout_or_wouldblock() => {
-                    let st = state_raw(raw_fd);
-                    if st >= SRTS_BROKEN {
+                    if state_raw(raw_fd) >= SRTS_BROKEN {
                         break;
                     }
                     continue;
@@ -368,11 +404,8 @@ fn ingest_loop(
             }
         }
 
-        let finished_sock = {
-            let mut slot = active_ingest.write().unwrap();
-            slot.take()
-        };
-        let app_rx_bytes = ring.accounting_snapshot().rx_ok_bytes;
+        let finished_sock = active_ingest.write().unwrap().take();
+        let (app_rx_bytes, _) = ring.rx_tx_bytes();
         telemetry.on_ingest_disconnected(finished_sock.as_ref(), app_rx_bytes);
         drop(finished_sock);
         fps_meter.reset();
@@ -394,6 +427,7 @@ fn egress_loop(
     latency: Arc<LatencyTracker>,
     active_egress: Arc<RwLock<Option<SrtSocket>>>,
     shutdown: Arc<AtomicBool>,
+    shutdown_wait: Arc<ShutdownWait>,
 ) {
     match mode {
         EgressMode::Listener(_) => {
@@ -402,28 +436,10 @@ fn egress_loop(
             };
 
             while !shutdown.load(Ordering::Relaxed) {
-                let accepted = match listener.accept() {
-                    Ok(pair) => pair,
-                    Err(_) => {
-                        let events = match epoll.wait(150) {
-                            Ok(ev) => ev,
-                            Err(_) => continue,
-                        };
-                        if events.is_empty() {
-                            continue;
-                        }
-                        match listener.accept() {
-                            Ok(pair) => pair,
-                            Err(err) => {
-                                if !err.is_timeout_or_wouldblock() {
-                                    ring.record_connect_error(format!("egress accept failed: {err}"));
-                                }
-                                continue;
-                            }
-                        }
-                    }
+                let Some((sock, peer_opt)) = accept_with_epoll(&listener, &epoll, "egress", &ring)
+                else {
+                    continue;
                 };
-                let (sock, peer_opt) = accepted;
                 run_egress_session(
                     sock,
                     peer_opt.map(|a| a.ip().to_string()),
@@ -459,10 +475,8 @@ fn egress_loop(
                     Err(err) => {
                         // Connect failure is tracked strictly separately from media send failures!
                         ring.record_connect_error(format!("egress caller connect failed: {err}"));
-                        let mut slept = 0u64;
-                        while slept < backoff_ms && !shutdown.load(Ordering::Relaxed) {
-                            thread::sleep(Duration::from_millis(50));
-                            slept += 50;
+                        if shutdown_wait.wait_timeout(Duration::from_millis(backoff_ms)) {
+                            break;
                         }
                         backoff_ms = (backoff_ms * 2).min(2000);
                     }
@@ -484,17 +498,8 @@ fn run_egress_session(
     active_egress: &Arc<RwLock<Option<SrtSocket>>>,
     shutdown: &Arc<AtomicBool>,
 ) {
-    let _ = sock.set_bool(SRTO_RCVSYN, true);
-    let _ = sock.set_bool(SRTO_SNDSYN, true);
-    sock.set_io_timeouts(200, 200);
-    let raw_fd = sock.raw();
-    let is_group = sock.is_group();
-    let bonding_mode = sock.group_type_str().to_string();
-    let peer_ip = peer_hint
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| sock.peer_ip_string());
-    let encrypted = sock.is_encrypted(false);
-    let buf_inspect = sock.inspect_buffers(opts.rcvbuf_bytes, opts.sndbuf_bytes);
+    let meta = prepare_session(&sock, false, peer_hint, opts.rcvbuf_bytes, opts.sndbuf_bytes);
+    let raw_fd = meta.raw_fd;
 
     // Flush stale queued backlog when egress connects so decoder starts at live edge,
     // recording exact flushed pkts/bytes into reconnect_flush_* for full conservation.
@@ -504,23 +509,30 @@ fn run_egress_session(
     egress_ts.reset_session();
     eprintln!(
         "[srt-engine] egress connected peer={} group={} mode={} sndbuf={}/{} (capped={}) flushed_stale={} ({} B)",
-        peer_ip,
-        is_group,
-        if bonding_mode.is_empty() {
+        meta.peer_ip,
+        meta.is_group,
+        if meta.bonding_mode.is_empty() {
             "single"
         } else {
-            &bonding_mode
+            &meta.bonding_mode
         },
-        buf_inspect.udp_snd_eff,
-        buf_inspect.udp_snd_req,
-        buf_inspect.snd_capped,
+        meta.buf_inspect.udp_snd_eff,
+        meta.buf_inspect.udp_snd_req,
+        meta.buf_inspect.snd_capped,
         flushed_pkts,
         flushed_bytes
     );
 
     {
         let mut slot = active_egress.write().unwrap();
-        telemetry.on_egress_connected(raw_fd, peer_ip, encrypted, is_group, bonding_mode, buf_inspect);
+        telemetry.on_egress_connected(
+            raw_fd,
+            meta.peer_ip,
+            meta.encrypted,
+            meta.is_group,
+            meta.bonding_mode,
+            meta.buf_inspect,
+        );
         *slot = Some(sock);
     }
     ring.set_receiver_state(ReceiverState::Connected);
@@ -555,14 +567,16 @@ fn run_egress_session(
                     let send_done_ns = monotonic_now_ns();
                     let fatal = err.is_fatal_disconnect() || state_raw(raw_fd) >= SRTS_BROKEN;
                     let err_str = err.to_string();
-                    inflight.complete_tx_failed(err_str.clone());
+                    if fatal {
+                        eprintln!("[srt-engine] egress session ended: {err_str}");
+                    }
+                    inflight.complete_tx_failed(err_str);
                     latency.record_tx_attempt_at(
                         send_done_ns,
                         queue_wait_ns,
                         send_done_ns.saturating_sub(send_start_ns),
                     );
                     if fatal {
-                        eprintln!("[srt-engine] egress session ended: {err_str}");
                         break;
                     }
                 }
@@ -571,11 +585,8 @@ fn run_egress_session(
     }
 
     ring.set_receiver_state(ReceiverState::Waiting);
-    let finished_sock = {
-        let mut slot = active_egress.write().unwrap();
-        slot.take()
-    };
-    let app_tx_bytes = ring.accounting_snapshot().tx_ok_bytes;
+    let finished_sock = active_egress.write().unwrap().take();
+    let (_, app_tx_bytes) = ring.rx_tx_bytes();
     telemetry.on_egress_disconnected(finished_sock.as_ref(), app_tx_bytes);
     drop(finished_sock);
     egress_ts.reset_session();
@@ -589,25 +600,20 @@ fn stats_loop(
     active_ingest: Arc<RwLock<Option<SrtSocket>>>,
     active_egress: Arc<RwLock<Option<SrtSocket>>>,
     shutdown: Arc<AtomicBool>,
+    shutdown_wait: Arc<ShutdownWait>,
 ) {
-    let step = Duration::from_millis(50);
     while !shutdown.load(Ordering::Relaxed) {
-        let mut elapsed = Duration::ZERO;
-        while elapsed < interval && !shutdown.load(Ordering::Relaxed) {
-            thread::sleep(step);
-            elapsed += step;
-        }
-        if shutdown.load(Ordering::Relaxed) {
+        if shutdown_wait.wait_timeout(interval) || shutdown.load(Ordering::Relaxed) {
             break;
         }
-        let app = ring.accounting_snapshot();
+        let (app_rx_bytes, app_tx_bytes) = ring.rx_tx_bytes();
         let in_guard = active_ingest.read().unwrap();
         let out_guard = active_egress.read().unwrap();
         telemetry.sample_tick(
             in_guard.as_ref(),
             out_guard.as_ref(),
-            app.rx_ok_bytes,
-            app.tx_ok_bytes,
+            app_rx_bytes,
+            app_tx_bytes,
         );
     }
 }

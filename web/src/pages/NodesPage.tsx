@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Check, Copy, Pencil, Plus, RefreshCw, Server, Terminal, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 import type { AuditEntry, NodeLiveStatus, NodesConfigView, PeerNodeView } from "@/types";
@@ -14,7 +14,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { cn } from "@/lib/utils";
-import { copyToClipboard } from "@/lib/clipboard";
+import { useCopyFeedback } from "@/lib/clipboard";
 
 interface Props {
   nodes: NodeLiveStatus[];
@@ -27,7 +27,7 @@ export function NodesPage({ nodes, onNodesChanged }: Props) {
   const [audits, setAudits] = useState<AuditEntry[]>([]);
   const [nodesCfg, setNodesCfg] = useState<NodesConfigView | null>(null);
   const [loading, setLoading] = useState(false);
-  const [copiedKey, setCopiedKey] = useState("");
+  const { copiedKey, copy: copyText } = useCopyFeedback(1600);
 
   // Edit local node dialog state
   const [localDialogOpen, setLocalDialogOpen] = useState(false);
@@ -63,17 +63,6 @@ export function NodesPage({ nodes, onNodesChanged }: Props) {
   useEffect(() => {
     void loadAll();
   }, []);
-
-  async function copyText(key: string, label: string, text: string) {
-    const ok = await copyToClipboard(text);
-    if (ok) {
-      setCopiedKey(key);
-      toast.success(`已复制${label}`);
-      window.setTimeout(() => setCopiedKey((cur) => (cur === key ? "" : cur)), 1600);
-    } else {
-      toast.error("复制失败");
-    }
-  }
 
   function openEditLocal() {
     if (!nodesCfg) return;
@@ -162,7 +151,10 @@ export function NodesPage({ nodes, onNodesChanged }: Props) {
   }
 
   const localId = nodesCfg?.local.node_id;
-  const peerById = new Map((nodesCfg?.peers ?? []).map((p) => [p.node_id, p]));
+  const peerById = useMemo(
+    () => new Map((nodesCfg?.peers ?? []).map((p) => [p.node_id, p])),
+    [nodesCfg?.peers],
+  );
 
   return (
     <div className="mx-auto max-w-[1280px] p-4 lg:p-6 space-y-5">

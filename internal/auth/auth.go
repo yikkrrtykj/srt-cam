@@ -30,6 +30,7 @@ const (
 
 type attemptWindow struct {
 	failures int
+	lastFail time.Time
 	lockedTo time.Time
 }
 
@@ -148,13 +149,16 @@ func (m *Manager) VerifyClusterToken(r *http.Request) bool {
 	return subtle.ConstantTimeCompare([]byte(given), []byte(m.clusterToken)) == 1
 }
 
+func (m *Manager) signMAC(enc string) string {
+	mac := hmac.New(sha256.New, m.secret)
+	mac.Write([]byte(enc))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
 func (m *Manager) signToken(username string, expUnix int64) string {
 	payload := fmt.Sprintf("%s|%d", username, expUnix)
 	enc := base64.RawURLEncoding.EncodeToString([]byte(payload))
-	mac := hmac.New(sha256.New, m.secret)
-	mac.Write([]byte(enc))
-	sig := hex.EncodeToString(mac.Sum(nil))
-	return enc + "." + sig
+	return enc + "." + m.signMAC(enc)
 }
 
 func (m *Manager) verifyToken(tok string) (string, bool) {
@@ -162,9 +166,7 @@ func (m *Manager) verifyToken(tok string) (string, bool) {
 	if len(parts) != 2 {
 		return "", false
 	}
-	mac := hmac.New(sha256.New, m.secret)
-	mac.Write([]byte(parts[0]))
-	expectedSig := hex.EncodeToString(mac.Sum(nil))
+	expectedSig := m.signMAC(parts[0])
 	if subtle.ConstantTimeCompare([]byte(parts[1]), []byte(expectedSig)) != 1 {
 		return "", false
 	}
@@ -183,6 +185,13 @@ func (m *Manager) verifyToken(tok string) (string, bool) {
 	return fields[0], true
 }
 
+func (w *attemptWindow) isExpired(now time.Time) bool {
+	if !w.lockedTo.IsZero() {
+		return now.After(w.lockedTo)
+	}
+	return !w.lastFail.IsZero() && now.Sub(w.lastFail) > lockoutDuration
+}
+
 func (m *Manager) isLocked(ip string) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -190,24 +199,34 @@ func (m *Manager) isLocked(ip string) bool {
 	if !ok {
 		return false
 	}
-	if time.Now().After(w.lockedTo) && !w.lockedTo.IsZero() {
+	now := time.Now()
+	if w.isExpired(now) {
 		delete(m.attempts, ip)
 		return false
 	}
-	return !w.lockedTo.IsZero() && time.Now().Before(w.lockedTo)
+	return !w.lockedTo.IsZero() && now.Before(w.lockedTo)
 }
 
 func (m *Manager) recordFailure(ip string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	now := time.Now()
+	if len(m.attempts) >= 64 {
+		for k, v := range m.attempts {
+			if v.isExpired(now) {
+				delete(m.attempts, k)
+			}
+		}
+	}
 	w, ok := m.attempts[ip]
-	if !ok {
+	if !ok || w.isExpired(now) {
 		w = &attemptWindow{}
 		m.attempts[ip] = w
 	}
 	w.failures++
+	w.lastFail = now
 	if w.failures >= maxFailedAttempts {
-		w.lockedTo = time.Now().Add(lockoutDuration)
+		w.lockedTo = now.Add(lockoutDuration)
 	}
 }
 

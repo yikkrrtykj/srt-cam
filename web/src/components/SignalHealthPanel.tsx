@@ -1,9 +1,11 @@
+import type { ReactNode } from "react";
 import { ArrowRight, Lock, RotateCcw } from "lucide-react";
 import type { BondingGroupStatus, BondingMemberStatus, LegLiveView, SignalGroupLiveView } from "@/types";
-import { formatUptime, legTone, type BroadcastTone } from "@/api";
+import { formatUptime, legTone, roleLabel, type BroadcastTone } from "@/api";
 import { StatusBadge, TallyDot } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { abnormalQueueDrops } from "@/lib/broadcastTelemetry";
 import { cn } from "@/lib/utils";
 
 export interface LegWindowStats {
@@ -16,12 +18,6 @@ interface Props {
   legStats?: Record<string, LegWindowStats>;
   highRttMs?: number;
   onRestartLeg?: (leg: LegLiveView) => void;
-}
-
-function roleLabel(role: string): string {
-  if (role === "primary") return "主路";
-  if (role === "backup") return "备路";
-  return "单路";
 }
 
 function connBadge(connected: boolean, mbps: number, awaiting = false): { label: string; tone: BroadcastTone } {
@@ -69,6 +65,88 @@ function memberStatusMeta(status: string): { label: string; tone: BroadcastTone 
   if (st === "idle") return { label: "待命", tone: "idle" };
   if (st === "pending") return { label: "建链中", tone: "warn" };
   return { label: "断开", tone: "crit" };
+}
+
+function DirectionStageCard({
+  title,
+  badge,
+  device,
+  peerIp,
+  mbps,
+  pathMbps,
+  rttMs,
+  middle,
+  lostLabel,
+  lost,
+  retransLabel,
+  retrans,
+  dropLabel,
+  dropped,
+}: {
+  title: string;
+  badge: { label: string; tone: BroadcastTone };
+  device: string;
+  peerIp: string;
+  mbps: number;
+  pathMbps?: number;
+  rttMs: number;
+  middle: ReactNode;
+  lostLabel: string;
+  lost: number;
+  retransLabel: string;
+  retrans: number;
+  dropLabel: string;
+  dropped: number;
+}) {
+  const showPathRate = (pathMbps ?? 0) > 0 && mbps > 0 && (pathMbps ?? 0) > mbps * 1.15;
+  return (
+    <div className="rounded-md border border-[#1E222B] bg-[#0E1014] p-3 flex flex-col gap-2.5">
+      <div className="flex items-center justify-between">
+        <span className="text-[11px] font-medium text-[#7C8596]">{title}</span>
+        <StatusBadge tone={badge.tone}>{badge.label}</StatusBadge>
+      </div>
+      <div>
+        <div className="text-[13px] font-medium text-[#F1F3F6] truncate">{device}</div>
+        <div className="tabular mt-0.5 flex flex-wrap gap-x-3 text-[11.5px] text-[#98A1B0]">
+          <span>IP {peerIp || "-"}</span>
+          <span>
+            {mbps.toFixed(2)} Mb/s
+            {showPathRate && (
+              <span className="text-[10.5px] text-[#6F7889]">
+                {" "}
+                (物理 {(pathMbps ?? 0).toFixed(2)})
+              </span>
+            )}
+          </span>
+          <span>RTT {rttMs > 0 ? `${rttMs.toFixed(0)}ms` : "-"}</span>
+        </div>
+      </div>
+
+      {middle}
+
+      <div className="grid grid-cols-3 gap-1.5 pt-0.5">
+        <div className="rounded border border-[#1E222B] bg-[#13161B] px-2 py-1.5">
+          <div className="text-[10px] text-[#757E8F]">{lostLabel}</div>
+          <div className="tabular text-[12.5px] font-medium text-[#E6E9EF]">{lost}</div>
+        </div>
+        <div className="rounded border border-[#1E222B] bg-[#13161B] px-2 py-1.5">
+          <div className="text-[10px] text-[#757E8F]">{retransLabel}</div>
+          <div className="tabular text-[12.5px] font-medium text-[#E6E9EF]">{retrans}</div>
+        </div>
+        <div className="rounded border border-[#1E222B] bg-[#13161B] px-2 py-1.5">
+          <div className="text-[10px] text-[#757E8F]">{dropLabel}</div>
+          <div
+            className={cn(
+              "tabular text-[12.5px] font-medium",
+              dropped > 0 ? "text-[#F87171]" : "text-[#98A1B0]"
+            )}
+          >
+            {dropped}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
 }
 
 function BondingGroupStrip({
@@ -204,8 +282,7 @@ export function SignalHealthPanel({ group, legStats, highRttMs, onRestartLeg }: 
         const bufEffCandidates = [s.src_buf_eff_bytes ?? 0, s.dst_buf_eff_bytes ?? 0].filter((v) => v > 0);
         const bufEff = bufEffCandidates.length > 0 ? Math.min(...bufEffCandidates) : 0;
         const drops = s.queue_drop_classes;
-        const waitingDrops = drops?.waiting_pkts ?? 0;
-        const abnormalDrops = (s.app_queue_drops ?? 0) - waitingDrops;
+        const { waiting: waitingDrops, abnormal: abnormalDrops } = abnormalQueueDrops(s);
         const appErrs =
           (s.app_send_errs ?? 0) +
           abnormalDrops +
@@ -214,11 +291,6 @@ export function SignalHealthPanel({ group, legStats, highRttMs, onRestartLeg }: 
         const hasIngestBonding = Boolean(s.ingest_bonding?.enabled);
         const hasEgressBonding = Boolean(s.egress_bonding?.enabled);
         const showLegacyBonding = !hasIngestBonding && !hasEgressBonding && (s.bonding_members?.length ?? 0) > 0;
-
-        const showIngestPathRate =
-          (s.ingest_path_mbps ?? 0) > 0 && s.src_mbps > 0 && (s.ingest_path_mbps ?? 0) > s.src_mbps * 1.15;
-        const showEgressPathRate =
-          (s.egress_path_mbps ?? 0) > 0 && s.dst_mbps > 0 && (s.egress_path_mbps ?? 0) > s.dst_mbps * 1.15;
 
         return (
           <div
@@ -326,66 +398,34 @@ export function SignalHealthPanel({ group, legStats, highRttMs, onRestartLeg }: 
             {/* 3-Stage Fault Isolation Grid */}
             <div className="grid grid-cols-1 lg:grid-cols-[1fr_24px_0.85fr_24px_1fr] items-stretch gap-2 p-3">
               {/* Stage 1: Ingest */}
-              <div className="rounded-md border border-[#1E222B] bg-[#0E1014] p-3 flex flex-col gap-2.5">
-                <div className="flex items-center justify-between">
-                  <span className="text-[11px] font-medium text-[#7C8596]">推流端 · 发端</span>
-                  <StatusBadge tone={srcBadge.tone}>{srcBadge.label}</StatusBadge>
-                </div>
-                <div>
-                  <div className="text-[13px] font-medium text-[#F1F3F6] truncate">
-                    {leg.src_device || "发端编码器"}
-                  </div>
-                  <div className="tabular mt-0.5 flex flex-wrap gap-x-3 text-[11.5px] text-[#98A1B0]">
-                    <span>IP {s.src_peer_ip || "-"}</span>
-                    <span>
-                      {s.src_mbps.toFixed(2)} Mb/s
-                      {showIngestPathRate && (
-                        <span className="text-[10.5px] text-[#6F7889]">
-                          {" "}
-                          (物理 {(s.ingest_path_mbps ?? 0).toFixed(2)})
-                        </span>
-                      )}
-                    </span>
-                    <span>RTT {s.src_rtt_ms > 0 ? `${s.src_rtt_ms.toFixed(0)}ms` : "-"}</span>
-                  </div>
-                </div>
-
-                <div className="space-y-1">
-                  <div className="flex items-center justify-between text-[11px]">
-                    <span className="text-[#7C8596]">建议延迟参考 / SRT 接收延迟设置</span>
-                    <span className={cn("tabular", textTone(marginLevel))}>
-                      {hasTSBPD
-                        ? `${fourXRTT.toFixed(0)} / ${s.src_tsbpd_ms.toFixed(0)} ms`
-                        : "-"}
-                    </span>
-                  </div>
-                  <p className="text-[10px] text-[#98A1B0]">4×RTT · 延迟配置经验参考</p>
-                </div>
-
-                <div className="grid grid-cols-3 gap-1.5 pt-0.5">
-                  <div className="rounded border border-[#1E222B] bg-[#13161B] px-2 py-1.5">
-                    <div className="text-[10px] text-[#757E8F]">检测丢包</div>
-                    <div className="tabular text-[12.5px] font-medium text-[#E6E9EF]">{s.src_lost}</div>
-                  </div>
-                  <div className="rounded border border-[#1E222B] bg-[#13161B] px-2 py-1.5">
-                    <div className="text-[10px] text-[#757E8F]">重传接收</div>
-                    <div className="tabular text-[12.5px] font-medium text-[#E6E9EF]">{s.src_retrans}</div>
-                  </div>
-                  <div className="rounded border border-[#1E222B] bg-[#13161B] px-2 py-1.5">
-                    <div className="text-[10px] text-[#757E8F]">
-                      {hasIngestBonding ? "SRT 组接收丢弃" : "SRT 接收丢弃"}
+              <DirectionStageCard
+                title="推流端 · 发端"
+                badge={srcBadge}
+                device={leg.src_device || "发端编码器"}
+                peerIp={s.src_peer_ip}
+                mbps={s.src_mbps}
+                pathMbps={s.ingest_path_mbps}
+                rttMs={s.src_rtt_ms}
+                lostLabel="检测丢包"
+                lost={s.src_lost}
+                retransLabel="重传接收"
+                retrans={s.src_retrans}
+                dropLabel={hasIngestBonding ? "SRT 组接收丢弃" : "SRT 接收丢弃"}
+                dropped={s.src_dropped}
+                middle={
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between text-[11px]">
+                      <span className="text-[#7C8596]">建议延迟参考 / SRT 接收延迟设置</span>
+                      <span className={cn("tabular", textTone(marginLevel))}>
+                        {hasTSBPD
+                          ? `${fourXRTT.toFixed(0)} / ${s.src_tsbpd_ms.toFixed(0)} ms`
+                          : "-"}
+                      </span>
                     </div>
-                    <div
-                      className={cn(
-                        "tabular text-[12.5px] font-medium",
-                        s.src_dropped > 0 ? "text-[#F87171]" : "text-[#98A1B0]"
-                      )}
-                    >
-                      {s.src_dropped}
-                    </div>
+                    <p className="text-[10px] text-[#98A1B0]">4×RTT · 延迟配置经验参考</p>
                   </div>
-                </div>
-              </div>
+                }
+              />
 
               <div className="hidden lg:flex items-center justify-center text-[#454D5C]">
                 <ArrowRight className="h-4 w-4" />
@@ -455,67 +495,37 @@ export function SignalHealthPanel({ group, legStats, highRttMs, onRestartLeg }: 
               </div>
 
               {/* Stage 3: Egress */}
-              <div className="rounded-md border border-[#1E222B] bg-[#0E1014] p-3 flex flex-col gap-2.5">
-                <div className="flex items-center justify-between">
-                  <span className="text-[11px] font-medium text-[#7C8596]">拉流端 · 收端</span>
-                  <StatusBadge tone={dstBadge.tone}>{dstBadge.label}</StatusBadge>
-                </div>
-                <div>
-                  <div className="text-[13px] font-medium text-[#F1F3F6] truncate">
-                    {leg.dst_device || "收端解码器"}
-                  </div>
-                  <div className="tabular mt-0.5 flex flex-wrap gap-x-3 text-[11.5px] text-[#98A1B0]">
-                    <span>IP {s.dst_peer_ip || "-"}</span>
-                    <span>
-                      {s.dst_mbps.toFixed(2)} Mb/s
-                      {showEgressPathRate && (
-                        <span className="text-[10.5px] text-[#6F7889]">
-                          {" "}
-                          (物理 {(s.egress_path_mbps ?? 0).toFixed(2)})
-                        </span>
-                      )}
-                    </span>
-                    <span>RTT {s.dst_rtt_ms > 0 ? `${s.dst_rtt_ms.toFixed(0)}ms` : "-"}</span>
-                  </div>
-                </div>
-
-                <div className="space-y-1">
-                  <div className="flex items-center justify-between text-[11px]">
-                    <span className="text-[#7C8596]">拉流时延 (告警阈值 {rttThreshold}ms)</span>
-                    <span className={cn("tabular", textTone(dstRttLevel))}>
-                      {s.dst_rtt_ms > 0 ? `${s.dst_rtt_ms.toFixed(0)} ms` : "-"}
-                    </span>
-                  </div>
-                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#1D212A]">
-                    <div
-                      className={cn("h-full transition-all", barColor(dstRttLevel))}
-                      style={{ width: `${dstFlowing && s.dst_rtt_ms > 0 ? dstRttPct : 0}%` }}
-                    />
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-3 gap-1.5 pt-0.5">
-                  <div className="rounded border border-[#1E222B] bg-[#13161B] px-2 py-1.5">
-                    <div className="text-[10px] text-[#757E8F]">出站检测丢包</div>
-                    <div className="tabular text-[12.5px] font-medium text-[#E6E9EF]">{s.dst_lost}</div>
-                  </div>
-                  <div className="rounded border border-[#1E222B] bg-[#13161B] px-2 py-1.5">
-                    <div className="text-[10px] text-[#757E8F]">重传发送</div>
-                    <div className="tabular text-[12.5px] font-medium text-[#E6E9EF]">{s.dst_retrans}</div>
-                  </div>
-                  <div className="rounded border border-[#1E222B] bg-[#13161B] px-2 py-1.5">
-                    <div className="text-[10px] text-[#757E8F]">SRT 发送丢弃</div>
-                    <div
-                      className={cn(
-                        "tabular text-[12.5px] font-medium",
-                        s.dst_dropped > 0 ? "text-[#F87171]" : "text-[#98A1B0]"
-                      )}
-                    >
-                      {s.dst_dropped}
+              <DirectionStageCard
+                title="拉流端 · 收端"
+                badge={dstBadge}
+                device={leg.dst_device || "收端解码器"}
+                peerIp={s.dst_peer_ip}
+                mbps={s.dst_mbps}
+                pathMbps={s.egress_path_mbps}
+                rttMs={s.dst_rtt_ms}
+                lostLabel="出站检测丢包"
+                lost={s.dst_lost}
+                retransLabel="重传发送"
+                retrans={s.dst_retrans}
+                dropLabel="SRT 发送丢弃"
+                dropped={s.dst_dropped}
+                middle={
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between text-[11px]">
+                      <span className="text-[#7C8596]">拉流时延 (告警阈值 {rttThreshold}ms)</span>
+                      <span className={cn("tabular", textTone(dstRttLevel))}>
+                        {s.dst_rtt_ms > 0 ? `${s.dst_rtt_ms.toFixed(0)} ms` : "-"}
+                      </span>
+                    </div>
+                    <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#1D212A]">
+                      <div
+                        className={cn("h-full transition-all", barColor(dstRttLevel))}
+                        style={{ width: `${dstFlowing && s.dst_rtt_ms > 0 ? dstRttPct : 0}%` }}
+                      />
                     </div>
                   </div>
-                </div>
-              </div>
+                }
+              />
             </div>
 
             {/* Independent Bidirectional Native SRT Bonding Member Strips */}

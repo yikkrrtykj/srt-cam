@@ -110,7 +110,7 @@ func measureGoStream(ctx context.Context, store *Store, from, to int64) (int64, 
 		}
 		bucketPackets += n
 		var sample model.ChannelSample
-		decodeV4Ext(ext, &sample)
+		decodeV4Ext([]byte(ext), &sample)
 		if group := sample.EgressBonding; group != nil && group.NativeGroup.GroupDropPkts != nil {
 			groupDrops += *group.NativeGroup.GroupDropPkts
 		}
@@ -219,12 +219,19 @@ func TestHistorySQLParity(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(original) != len(got) {
-			t.Fatalf("point count: want %d got %d", len(original), len(got))
+		streamed, err := queryChannelIntervalStream(ctx, store.reader, "node", "bench", window[0], window[1], timelineBucketWidth(window[0], window[1], int(window[2])))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(original) != len(got) || len(original) != len(streamed) {
+			t.Fatalf("point count: want %d got sql=%d stream=%d", len(original), len(got), len(streamed))
 		}
 		for i := range original {
 			if !reflect.DeepEqual(original[i], got[i]) {
-				t.Fatalf("window %v point %d differs from V4.0.2", window, i)
+				t.Fatalf("window %v point %d sql differs from V4.0.2", window, i)
+			}
+			if !reflect.DeepEqual(original[i], streamed[i]) {
+				t.Fatalf("window %v point %d stream differs from V4.0.2\nwant: %+v\ngot:  %+v", window, i, original[i], streamed[i])
 			}
 		}
 	}

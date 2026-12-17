@@ -56,6 +56,8 @@ struct TimeBucket {
     bins: [u32; HISTOGRAM_BINS],
     samples: usize,
     max_us: u32,
+    min_bin: u16,
+    max_bin: u16,
 }
 
 impl TimeBucket {
@@ -65,6 +67,75 @@ impl TimeBucket {
             bins: [0; HISTOGRAM_BINS],
             samples: 0,
             max_us: 0,
+            min_bin: HISTOGRAM_BINS as u16,
+            max_bin: 0,
+        }
+    }
+
+    #[inline]
+    fn reset(&mut self, epoch: u64) {
+        if self.samples > 0 {
+            self.bins[self.min_bin as usize..=self.max_bin as usize].fill(0);
+        }
+        self.epoch = epoch;
+        self.samples = 0;
+        self.max_us = 0;
+        self.min_bin = HISTOGRAM_BINS as u16;
+        self.max_bin = 0;
+    }
+}
+
+struct MergedHistogramWindow {
+    bins: [u64; HISTOGRAM_BINS],
+    lo_bin: usize,
+    hi_bin: usize,
+    samples: usize,
+    max_us: u32,
+    samples_total: u64,
+    all_time_max_us: u32,
+    last_sample_ms: Option<u64>,
+    earliest_epoch: u64,
+}
+
+impl MergedHistogramWindow {
+    fn empty() -> Self {
+        Self {
+            bins: [0; HISTOGRAM_BINS],
+            lo_bin: HISTOGRAM_BINS,
+            hi_bin: 0,
+            samples: 0,
+            max_us: 0,
+            samples_total: 0,
+            all_time_max_us: 0,
+            last_sample_ms: None,
+            earliest_epoch: 0,
+        }
+    }
+
+    fn into_snapshot(self, now_ms: u64) -> LatencyMetricSnapshot {
+        let max_ms = (self.samples_total > 0).then(|| us_to_ms(self.all_time_max_us));
+        let (p50_ms, p95_ms, p99_ms) = if self.samples > 0 {
+            percentiles_50_95_99(
+                &self.bins,
+                self.lo_bin,
+                self.hi_bin,
+                self.samples,
+                self.max_us,
+            )
+        } else {
+            (None, None, None)
+        };
+        LatencyMetricSnapshot {
+            samples_total: self.samples_total,
+            window_samples: self.samples,
+            window_ms: now_ms.saturating_sub(self.earliest_epoch * 1_000),
+            last_sample_age_ms: self.last_sample_ms.map(|ms| now_ms.saturating_sub(ms)),
+            p50_ms,
+            p95_ms,
+            p99_ms,
+            interval_max_ms: (self.samples > 0).then(|| us_to_ms(self.max_us)),
+            lifetime_max_ms: max_ms,
+            max_ms,
         }
     }
 }
@@ -92,80 +163,127 @@ impl TimeHistogram {
         let epoch = now_ms / 1_000;
         let bucket = &mut self.buckets[(epoch % WINDOW_SECONDS as u64) as usize];
         if bucket.epoch != epoch {
-            *bucket = TimeBucket::new(epoch);
+            bucket.reset(epoch);
         }
-        bucket.bins[histogram_bin(us)] += 1;
+        let bin = histogram_bin(us);
+        bucket.bins[bin] += 1;
         bucket.samples += 1;
         bucket.max_us = bucket.max_us.max(us);
+        let bin_u16 = bin as u16;
+        if bin_u16 < bucket.min_bin {
+            bucket.min_bin = bin_u16;
+        }
+        if bin_u16 > bucket.max_bin {
+            bucket.max_bin = bin_u16;
+        }
         self.samples_total += 1;
         self.all_time_max_us = self.all_time_max_us.max(us);
         self.last_sample_ms = Some(now_ms);
     }
 
-    fn snapshot(&self, now_ms: u64) -> LatencyMetricSnapshot {
+    fn copy_window_into(&self, now_ms: u64, out: &mut MergedHistogramWindow) {
         let earliest_epoch = (now_ms / 1_000).saturating_sub((WINDOW_SECONDS - 1) as u64);
-        let mut bins = [0u64; HISTOGRAM_BINS];
-        let mut samples = 0;
-        let mut max_us = 0;
-        for bucket in self.buckets.iter().filter(|b| b.epoch >= earliest_epoch && b.samples != 0) {
-            samples += bucket.samples;
-            max_us = max_us.max(bucket.max_us);
-            for (total, count) in bins.iter_mut().zip(bucket.bins.iter()) {
-                *total += u64::from(*count);
+        out.earliest_epoch = earliest_epoch;
+        out.samples_total = self.samples_total;
+        out.all_time_max_us = self.all_time_max_us;
+        out.last_sample_ms = self.last_sample_ms;
+        if self.samples_total == 0 {
+            return;
+        }
+        for bucket in self
+            .buckets
+            .iter()
+            .filter(|b| b.epoch >= earliest_epoch && b.samples != 0)
+        {
+            out.samples += bucket.samples;
+            out.max_us = out.max_us.max(bucket.max_us);
+            let lo = bucket.min_bin as usize;
+            let hi = bucket.max_bin as usize;
+            if lo < out.lo_bin {
+                out.lo_bin = lo;
+            }
+            if hi > out.hi_bin {
+                out.hi_bin = hi;
+            }
+            for idx in lo..=hi {
+                out.bins[idx] += u64::from(bucket.bins[idx]);
             }
         }
-        let max_ms = (self.samples_total > 0).then(|| us_to_ms(self.all_time_max_us));
-        LatencyMetricSnapshot {
-            samples_total: self.samples_total,
-            window_samples: samples,
-            window_ms: now_ms.saturating_sub(earliest_epoch * 1_000),
-            last_sample_age_ms: self.last_sample_ms.map(|ms| now_ms.saturating_sub(ms)),
-            p50_ms: percentile(&bins, samples, 50, max_us),
-            p95_ms: percentile(&bins, samples, 95, max_us),
-            p99_ms: percentile(&bins, samples, 99, max_us),
-            interval_max_ms: (samples > 0).then(|| us_to_ms(max_us)),
-            lifetime_max_ms: max_ms,
-            max_ms,
-        }
+    }
+
+    #[cfg(test)]
+    fn snapshot(&self, now_ms: u64) -> LatencyMetricSnapshot {
+        let mut win = MergedHistogramWindow::empty();
+        self.copy_window_into(now_ms, &mut win);
+        win.into_snapshot(now_ms)
     }
 }
 
+#[inline]
 fn histogram_bin(us: u32) -> usize {
     if us == 0 {
         return 0;
     }
     let exponent = us.ilog2() as usize;
     let base = 1u64 << exponent;
-    let subdivision = (u64::from(us) - base) * SUB_BUCKETS as u64 / base;
+    // SUB_BUCKETS is 16 (1 << 4) and base is an exact power of two (1 << exponent).
+    let subdivision = ((u64::from(us) - base) << 4) >> exponent;
     1 + exponent * SUB_BUCKETS + subdivision as usize
 }
 
-fn percentile(bins: &[u64], samples: usize, pct: u64, max_us: u32) -> Option<f64> {
-    if samples == 0 {
-        return None;
+#[inline]
+fn bin_midpoint_ms(idx: usize, max_us: u32) -> f64 {
+    if idx == 0 {
+        return 0.0;
     }
-    let mut rank = (samples as u64 * pct).div_ceil(100);
-    for (idx, &count) in bins.iter().enumerate() {
-        if count >= rank {
-            if idx == 0 {
-                return Some(0.0);
-            }
-            let exponent = (idx - 1) / SUB_BUCKETS;
-            let subdivision = (idx - 1) % SUB_BUCKETS;
-            let base = 1u64 << exponent;
-            let midpoint = base + (base * (2 * subdivision + 1) as u64) / (2 * SUB_BUCKETS) as u64;
-            return Some(us_to_ms(midpoint.min(u64::from(max_us)) as u32));
+    let exponent = (idx - 1) / SUB_BUCKETS;
+    let subdivision = (idx - 1) % SUB_BUCKETS;
+    let base = 1u64 << exponent;
+    let midpoint = base + (base * (2 * subdivision + 1) as u64) / (2 * SUB_BUCKETS) as u64;
+    us_to_ms(midpoint.min(u64::from(max_us)) as u32)
+}
+
+fn percentiles_50_95_99(
+    bins: &[u64; HISTOGRAM_BINS],
+    lo_bin: usize,
+    hi_bin: usize,
+    samples: usize,
+    max_us: u32,
+) -> (Option<f64>, Option<f64>, Option<f64>) {
+    if samples == 0 || lo_bin > hi_bin {
+        return (None, None, None);
+    }
+    let s = samples as u64;
+    let r50 = (s * 50).div_ceil(100);
+    let r95 = (s * 95).div_ceil(100);
+    let r99 = (s * 99).div_ceil(100);
+    let mut p50 = None;
+    let mut p95 = None;
+    let mut p99 = None;
+    let mut cum = 0u64;
+    for (idx, &count) in bins[..=hi_bin].iter().enumerate().skip(lo_bin) {
+        if count == 0 {
+            continue;
         }
-        rank -= count;
+        cum += count;
+        if p50.is_none() && cum >= r50 {
+            p50 = Some(bin_midpoint_ms(idx, max_us));
+        }
+        if p95.is_none() && cum >= r95 {
+            p95 = Some(bin_midpoint_ms(idx, max_us));
+        }
+        if cum >= r99 {
+            p99 = Some(bin_midpoint_ms(idx, max_us));
+            break;
+        }
     }
-    None
+    (p50, p95, p99)
 }
 
 fn us_to_ms(us: u32) -> f64 {
     f64::from(us) / 1000.0
 }
 
-#[derive(Clone)]
 struct LatencyState {
     queue_wait: TimeHistogram,
     srt_send: TimeHistogram,
@@ -216,25 +334,28 @@ impl LatencyTracker {
         g.srt_send.record_ns(now_ms, srt_send_ns);
     }
 
+    #[cfg(test)]
     pub fn record_tx_ok(&self, queue_wait_ns: i64, srt_send_ns: i64, total_ns: i64) {
         self.record_tx_ok_at(monotonic_now_ns(), queue_wait_ns, srt_send_ns, total_ns);
     }
 
-    pub fn record_tx_attempt_only(&self, queue_wait_ns: i64, srt_send_ns: i64) {
-        self.record_tx_attempt_at(monotonic_now_ns(), queue_wait_ns, srt_send_ns);
-    }
-
     pub fn snapshot(&self, queue_peak: usize) -> EngineLatencySnapshot {
-        // Copy bounded data under the producer lock, then aggregate it off the media path.
+        // Initialize merge buffers off-lock, merge only populated bin slices under the mutex,
+        // then compute percentiles off the media path.
         let now_ms = self.elapsed_ms(monotonic_now_ns());
-        let g = {
+        let mut qw = MergedHistogramWindow::empty();
+        let mut send = MergedHistogramWindow::empty();
+        let mut total = MergedHistogramWindow::empty();
+        {
             let g = self.inner.lock().unwrap();
-            g.clone()
-        };
+            g.queue_wait.copy_window_into(now_ms, &mut qw);
+            g.srt_send.copy_window_into(now_ms, &mut send);
+            g.ingest_to_egress.copy_window_into(now_ms, &mut total);
+        }
         EngineLatencySnapshot {
-            queue_wait: g.queue_wait.snapshot(now_ms),
-            srt_send: g.srt_send.snapshot(now_ms),
-            ingest_to_egress: g.ingest_to_egress.snapshot(now_ms),
+            queue_wait: qw.into_snapshot(now_ms),
+            srt_send: send.into_snapshot(now_ms),
+            ingest_to_egress: total.into_snapshot(now_ms),
             queue_peak,
         }
     }
@@ -252,6 +373,26 @@ mod tests {
         assert!(snap.queue_wait.p50_ms.is_none());
         assert!(snap.srt_send.p99_ms.is_none());
         assert!(snap.ingest_to_egress.max_ms.is_none());
+    }
+
+    #[test]
+    fn histogram_bin_bitshift_matches_division_formula() {
+        let cases = [
+            0u32, 1, 2, 3, 4, 15, 16, 17, 31, 32, 63, 64, 1000, 1023, 1024, 65535, 1_000_000,
+            (1u32 << 31) - 1,
+            1u32 << 31,
+            u32::MAX,
+        ];
+        for us in cases {
+            let expected = if us == 0 {
+                0
+            } else {
+                let exp = us.ilog2() as usize;
+                let base = 1u64 << exp;
+                1 + exp * SUB_BUCKETS + ((u64::from(us) - base) * SUB_BUCKETS as u64 / base) as usize
+            };
+            assert_eq!(histogram_bin(us), expected, "mismatch for us={us}");
+        }
     }
 
     #[test]

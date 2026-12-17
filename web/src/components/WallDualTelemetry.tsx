@@ -1,6 +1,6 @@
-import { directionLoss, compactResolution, formatAudioSummary, formatVideoFps, groupStatusMeta, legTone, type BroadcastTone } from "@/api";
+import { directionLoss, compactResolution, formatAudioSummary, formatVideoFps, groupStatusMeta, legTone, roleLabel, type BroadcastTone } from "@/api";
 import { TallyDot } from "@/components/ui/badge";
-import { currentAvailable, currentBitrate, currentObservations, currentRTT, directionAvailable, isLiveSample, successfulConnections } from "@/lib/broadcastTelemetry";
+import { abnormalQueueDrops, currentAvailable, currentBitrate, currentObservations, currentRTT, directionAvailable, isLiveSample, successfulConnections } from "@/lib/broadcastTelemetry";
 import { srtRetransCount } from "@/lib/historicalTelemetry";
 import { cn } from "@/lib/utils";
 import type { LegLiveView, SignalGroupLiveView } from "@/types";
@@ -88,8 +88,7 @@ export function wallRouteTelemetry(leg: LegLiveView, group: SignalGroupLiveView,
   const ingress = unavailable ? null : linkReading(leg, true, highRttMs, observations);
   const egress = unavailable ? null : linkReading(leg, false, highRttMs, observations);
   const failures = s.app_send_errs ?? 0;
-  const waiting = s.queue_drop_classes?.waiting_pkts ?? 0;
-  const drops = Math.max(0, (s.app_queue_drops ?? 0) - waiting);
+  const { waiting, abnormal: drops } = abnormalQueueDrops(s);
   const relayErrors = [
     failures && `发送失败 ${failures}`, drops && `队列丢弃 ${drops}`,
     s.app_rx_errors && `接收失败 ${s.app_rx_errors}`,
@@ -178,13 +177,13 @@ export function LiveRouteSummary({ readings, selected, onSelect }: {
       {readings.length > 1 && <span className="ml-auto">点击线路查看下方详情</span>}
     </div>
     {readings.map(({ leg, ingress, egress, relay, relayTone, unavailable, additional, state }) => {
-      const role = leg.role === "primary" ? "主路" : leg.role === "backup" ? "备路" : "单路";
+      const role = roleLabel(leg.role);
       const cells = [
         { label: "入站", text: ingress?.text, tone: ingress?.tone },
         { label: "转发", text: relay, tone: relayTone },
         { label: "出站", text: egress?.text, tone: egress?.tone },
       ];
-      return <button type="button" key={JSON.stringify([leg.node_id, leg.channel_id])}
+      return <button type="button" key={`${leg.node_id}\0${leg.channel_id}`}
         data-role={leg.role} aria-pressed={selected === leg} onClick={() => onSelect(leg)}
         className={cn("grid w-full min-w-0 items-center gap-x-4 gap-y-1 border-t border-[#242932] px-3 py-2 text-left hover:bg-[#1c222c] lg:grid-cols-[minmax(0,0.7fr)_repeat(3,minmax(0,1fr))]",
           selected === leg && "bg-[#171e28] shadow-[inset_2px_0_#78baff]")}>
