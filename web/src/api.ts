@@ -245,18 +245,20 @@ export const api = {
     }),
 };
 
+export function pad2(n: number): string {
+  return String(n).padStart(2, "0");
+}
+
 export function formatTime(unixSec: number): string {
   if (!unixSec) return "-";
   const d = new Date(unixSec * 1000);
-  const pad = (n: number) => String(n).padStart(2, "0");
-  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  return `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
 }
 
 export function formatDateTime(unixSec: number): string {
   if (!unixSec) return "-";
   const d = new Date(unixSec * 1000);
-  const pad = (n: number) => String(n).padStart(2, "0");
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
 }
 
 export function formatUptime(sec: number): string {
@@ -269,18 +271,10 @@ export function formatUptime(sec: number): string {
   return `${mins}分`;
 }
 
-export function formatBytes(bytes: number): string {
-  if (!bytes || bytes <= 0) return "-";
-  if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(2)} GB`;
-  if (bytes >= 1024 ** 2) return `${(bytes / 1024 ** 2).toFixed(1)} MB`;
-  if (bytes >= 1024) return `${(bytes / 1024).toFixed(0)} KB`;
-  return `${bytes} B`;
-}
-
-export function formatPct(part: number, total: number): string {
-  if (!total || total <= 0 || !part || part <= 0) return "0.00%";
-  const pct = (part / total) * 100;
-  return pct >= 10 ? `${pct.toFixed(1)}%` : `${pct.toFixed(2)}%`;
+export function roleLabel(role: string): string {
+  if (role === "primary") return "主路";
+  if (role === "backup") return "备路";
+  return "单路";
 }
 
 function formatAudioChannelsLabel(ch?: string): string {
@@ -303,22 +297,20 @@ export function formatVideoFps(leg?: LegLiveView): {
   text: string;
   fullText: string;
   compactFullText: string;
-  metaText: string;
   tooltip: string;
 } {
   if (!leg || !leg.node_online) {
-    return { text: "-", fullText: "-", compactFullText: "-", metaText: "", tooltip: "未检测到视频流" };
+    return { text: "-", fullText: "-", compactFullText: "-", tooltip: "未检测到视频流" };
   }
   const s = leg.sample;
   if (!s.src_connected || s.src_mbps < 0.1) {
-    return { text: "-", fullText: "-", compactFullText: "-", metaText: "", tooltip: "当前无视频信号" };
+    return { text: "-", fullText: "-", compactFullText: "-", tooltip: "当前无视频信号" };
   }
   if (s.encrypted) {
     return {
       text: "-",
       fullText: "-",
       compactFullText: "-",
-      metaText: "",
       tooltip: "加密 SRT 流不解密载荷，无法探测视频帧率",
     };
   }
@@ -334,7 +326,6 @@ export function formatVideoFps(leg?: LegLiveView): {
         text: metaText,
         fullText: metaText,
         compactFullText: compactMeta || metaText,
-        metaText,
         tooltip: metaText,
       };
     }
@@ -342,7 +333,6 @@ export function formatVideoFps(leg?: LegLiveView): {
       text: "探测中",
       fullText: "探测中",
       compactFullText: "探测中",
-      metaText: "",
       tooltip: "正在探测视频帧率与分辨率",
     };
   }
@@ -353,7 +343,6 @@ export function formatVideoFps(leg?: LegLiveView): {
     text: `${fpsNum} fps`,
     fullText: fullParts.join(" · "),
     compactFullText: compactParts.join(" · "),
-    metaText,
     tooltip: fullParts.join(" · "),
   };
 }
@@ -362,7 +351,6 @@ export function formatAudioSummary(leg?: LegLiveView): {
   text: string;
   fullText: string;
   compactFullText: string;
-  metaText: string;
   tone: BroadcastTone;
   tooltip: string;
 } {
@@ -371,7 +359,6 @@ export function formatAudioSummary(leg?: LegLiveView): {
       text: "-",
       fullText: "-",
       compactFullText: "-",
-      metaText: "",
       tone: "idle",
       tooltip: "未检测到音频流",
     };
@@ -382,7 +369,6 @@ export function formatAudioSummary(leg?: LegLiveView): {
       text: "-",
       fullText: "-",
       compactFullText: "-",
-      metaText: "",
       tone: "idle",
       tooltip: "当前无音视频信号",
     };
@@ -392,7 +378,6 @@ export function formatAudioSummary(leg?: LegLiveView): {
       text: "-",
       fullText: "-",
       compactFullText: "-",
-      metaText: "",
       tone: "idle",
       tooltip: "加密 SRT 流不解密载荷，无法读取音频参数",
     };
@@ -409,7 +394,6 @@ export function formatAudioSummary(leg?: LegLiveView): {
         text: "无音轨",
         fullText: "无音轨",
         compactFullText: "无音轨",
-        metaText: "",
         tone: "warn",
         tooltip: "已检测到视频画面，但流中未发现音轨（请检查编码器音频开关）",
       };
@@ -418,7 +402,6 @@ export function formatAudioSummary(leg?: LegLiveView): {
       text: "探测中",
       fullText: "探测中",
       compactFullText: "探测中",
-      metaText: "",
       tone: "idle",
       tooltip: "正在随缩略图探测音频采样率与码率",
     };
@@ -455,9 +438,6 @@ export function formatAudioSummary(leg?: LegLiveView): {
   }
   const compactFullText = compactParts.length > 0 ? compactParts.join(" · ") : text;
   const fullText = chLabel ? `${compactFullText} · ${chLabel}` : compactFullText;
-  const metaText = [s.audio_codec, chLabel, tracks > 1 ? `${tracks}音轨` : ""]
-    .filter(Boolean)
-    .join(" · ");
 
   const tooltip =
     s.audio_detail ||
@@ -470,10 +450,10 @@ export function formatAudioSummary(leg?: LegLiveView): {
       .filter(Boolean)
       .join(" · ");
 
-  return { text, fullText, compactFullText, metaText, tone: "ok", tooltip };
+  return { text, fullText, compactFullText, tone: "ok", tooltip };
 }
 
-export interface ChannelLossSummary {
+interface ChannelLossSummary {
   text: string;
   tone: BroadcastTone;
   detail: string;
@@ -499,9 +479,15 @@ export function directionLoss(leg: LegLiveView, input: boolean) {
 }
 
 // Single-route tiles retain the V4.0.4 priority. Never add counters from opposite directions.
-export function channelLossSummary(leg?: LegLiveView): ChannelLossSummary {
+export function channelLossSummary(
+  leg?: LegLiveView,
+  precomputed?: { ingress?: ReturnType<typeof directionLoss> | null; egress?: ReturnType<typeof directionLoss> | null },
+): ChannelLossSummary {
   if (!leg) return { text: "N/A", tone: "idle", detail: "最近采样 · SRT 统计不可用" };
-  const pair = [directionLoss(leg, true), directionLoss(leg, false)];
+  const pair = [
+    precomputed?.ingress ?? directionLoss(leg, true),
+    precomputed?.egress ?? directionLoss(leg, false),
+  ];
   const detail = "最近采样 · " + pair.map(m => m.detail).join(" · ");
   const drop = pair.find(m => m.group && m.drops) ?? pair.find(m => m.drops);
   if (drop) return {
@@ -522,6 +508,17 @@ export function resolveNodeHost(nodes: { node_id: string; public_ip: string }[],
     return window.location.hostname;
   }
   return "<服务器IP>";
+}
+
+export function legSrtUrls(
+  nodes: { node_id: string; public_ip: string }[],
+  leg: { node_id: string; in_port: number; out_port: number },
+): { pushUrl: string; pullUrl: string } {
+  const host = resolveNodeHost(nodes, leg.node_id);
+  return {
+    pushUrl: `srt://${host}:${leg.in_port}`,
+    pullUrl: `srt://${host}:${leg.out_port}`,
+  };
 }
 
 export function auditActionText(action: string): string {
@@ -576,7 +573,7 @@ export function faultLayerLabel(layer: string): string {
 
 export type BroadcastTone = "ok" | "warn" | "crit" | "idle";
 
-export function isGroupAwaitingDownstream(g: SignalGroupLiveView): boolean {
+function isGroupAwaitingDownstream(g: SignalGroupLiveView): boolean {
   return (
     g.enabled &&
     g.legs.length > 0 &&
@@ -597,9 +594,6 @@ export function groupStatusMeta(g: SignalGroupLiveView): { label: string; tone: 
   }
   if (g.severity === "DEGRADED_SINGLE") {
     const onlineLegs = g.legs.filter((l) => l.node_online);
-    if (onlineLegs.some((l) => l.sample.fault_code === "STATS_STALE")) {
-      return { label: "遥测过期", tone: "warn" };
-    }
     if (onlineLegs.some((l) => l.sample.fault_code === "CLOUD_PROCESS_RESTARTED")) {
       return { label: "通道已重启", tone: "warn" };
     }

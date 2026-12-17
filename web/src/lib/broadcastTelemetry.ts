@@ -1,10 +1,31 @@
-import type { FaultEvent, ChannelSample, LegLiveView, SignalGroupLiveView, TSContinuitySample } from "../types";
-import { hasSingleCoverage, summarizeProtocol, tsHistory, usableNative } from "./historicalTelemetry.ts";
+import type { FaultEvent, ChannelSample, LegLiveView, SignalGroupLiveView } from "../types";
+import { hasSingleCoverage, summarizeProtocol, tsHistory, usableNative, type TSNumericKey } from "./historicalTelemetry.ts";
 import { historicalFindings, observationFinding } from "./workbenchHistory.ts";
 import { summarizeRelay } from "./relayDisposition.ts";
 
 export type Tone = "ok" | "warn" | "bad" | "unknown";
 export type Range = { from: number; to: number };
+
+export const CLOCK_SKEW_LIMIT_MS = 2000;
+const NUMBER_FMT = new Intl.NumberFormat("en-US");
+
+export function sameRoute(
+  a: { node_id: string; channel_id: string },
+  b: { node_id: string; channel_id: string },
+): boolean {
+  return a.node_id === b.node_id && a.channel_id === b.channel_id;
+}
+
+export function withLiveAvailability(leg: LegLiveView, liveUnavailable: boolean): LegLiveView {
+  return liveUnavailable
+    ? { ...leg, sample: { ...leg.sample, stats_status: "stale", stats_stale: true } }
+    : leg;
+}
+
+export function abnormalQueueDrops(sample: ChannelSample): { waiting: number; abnormal: number } {
+  const waiting = sample.queue_drop_classes?.waiting_pkts ?? 0;
+  return { waiting, abnormal: Math.max(0, (sample.app_queue_drops ?? 0) - waiting) };
+}
 
 export function isLiveSample(leg: LegLiveView): boolean {
   const s = leg.sample;
@@ -29,12 +50,13 @@ export function currentObservations(leg: LegLiveView) {
   const s = leg.sample;
   if (!isLiveSample(leg) || !s.diagnostic_observations || !(s.ts > 0)) return;
   const findings = new Map<string, Finding>();
+  const available = currentAvailable(leg);
   for (const [code, span] of Object.entries(s.diagnostic_observations)) {
     if (span?.first_ts !== s.ts || span.last_ts !== s.ts) continue;
     const finding = observationFinding(code, s);
     if (!finding) continue;
     // Process and telemetry state can be known without native media counters.
-    if (!currentAvailable(leg) && !["planned_stop", "relay_inactive", "relay_interruption", "telemetry_unavailable"].includes(code)) continue;
+    if (!available && !["planned_stop", "relay_inactive", "relay_interruption", "telemetry_unavailable"].includes(code)) continue;
     if (finding.segment === "SRT Input" && code !== "input_unavailable" && !directionAvailable(leg, true)) continue;
     if (finding.segment === "SRT Output" && code !== "output_unavailable" && !directionAvailable(leg, false)) continue;
     findings.set(code, finding);
@@ -101,43 +123,62 @@ export function streamState(group: SignalGroupLiveView, leg: LegLiveView, input:
 
 export function directionalRange(points: ChannelSample[], input: boolean) {
   const protocol = summarizeProtocol(points, input);
-  const values = points.flatMap((p) => {
+  let packets = 0;
+  let bytes = 0;
+  let valuesCount = 0;
+  let reconnects = 0;
+  let reconnectCount = 0;
+  let instanceChanged = false;
+
+  for (let i = 0; i < points.length; i++) {
+    const p = points[i];
+    if (p.timeline_bucket?.instance_changed) instanceChanged = true;
+    if (p.connection_changes) {
+      reconnects += input ? p.connection_changes.source_reconnect : p.connection_changes.destination_reconnect;
+      reconnectCount++;
+    }
     const group = input ? p.ingest_bonding : p.egress_bonding;
     const dir = input ? p.ingest_stats : p.egress_stats;
     const evidence = input ? p.timeline_bucket?.ingest_evidence : p.timeline_bucket?.egress_evidence;
-    const packets = input ? p.src_packets : p.dst_packets;
-    const bytes = input ? p.src_bytes : p.dst_bytes;
+    const legPackets = input ? p.src_packets : p.dst_packets;
+    const legBytes = input ? p.src_bytes : p.dst_bytes;
     if (p.timeline_bucket) {
       // The aggregate's byte total cannot be split further without inventing a
       // value for the single-socket part of a mixed or partially observed bucket.
       if (!evidence || evidence.group_samples || evidence.single_samples === 0 ||
-          (evidence.single_samples !== p.timeline_bucket.samples && !hasSingleCoverage(p, evidence))) return [];
+          (evidence.single_samples !== p.timeline_bucket.samples && !hasSingleCoverage(p, evidence))) continue;
     } else if (!usableNative(p) || group?.enabled ||
-        (dir?.status !== "ok" && ((p.protocol_counters_version ?? 0) !== 0 || !(packets && packets > 0)))) {
-      return [];
+        (dir?.status !== "ok" && ((p.protocol_counters_version ?? 0) !== 0 || !(legPackets && legPackets > 0)))) {
+      continue;
     }
-    return [{ packets: p.protocol_counters_version === 1
-      ? (input ? p.src_protocol_packets : p.dst_protocol_packets) ?? 0 : packets ?? 0, bytes: bytes ?? 0 }];
-  });
-  const reconnect = points.flatMap(p => p.connection_changes ? [
-    input ? p.connection_changes.source_reconnect : p.connection_changes.destination_reconnect,
-  ] : []);
-  const sum = (key: "bytes" | "packets") => values.length ? values.reduce((n, p) => n + p[key], 0) : null;
-  return { ...protocol, packets: sum("packets"), bytes: sum("bytes"),
-    reconnects: reconnect.length ? reconnect.reduce((n, p) => n + p, 0) : null,
-    partial: protocol.partial || (values.length > 0 && values.length < points.length) ||
-      (reconnect.length > 0 && (reconnect.length < points.length || points.some(p => p.timeline_bucket?.instance_changed))),
+    packets += p.protocol_counters_version === 1
+      ? (input ? p.src_protocol_packets : p.dst_protocol_packets) ?? 0 : legPackets ?? 0;
+    bytes += legBytes ?? 0;
+    valuesCount++;
+  }
+
+  return {
+    ...protocol,
+    packets: valuesCount > 0 ? packets : null,
+    bytes: valuesCount > 0 ? bytes : null,
+    reconnects: reconnectCount > 0 ? reconnects : null,
+    partial: protocol.partial || (valuesCount > 0 && valuesCount < points.length) ||
+      (reconnectCount > 0 && (reconnectCount < points.length || instanceChanged)),
   };
 }
 
 export function transportRange(points: ChannelSample[], input: boolean) {
-  const { samples, observations, partial } = tsHistory(points, input);
-  const sum = (key: keyof Omit<TSContinuitySample, "active_pids" | "has_ts_lock">) => {
-    const total = samples.reduce((n, p) => n + (p[key] ?? 0), 0);
+  const { totals, observations, partial } = tsHistory(points, input);
+  const sum = (key: TSNumericKey) => {
+    const total = totals[key];
     return observations > 0 || total > 0 ? total : null;
   };
-  return { sum, observations, partial,
-    errors: (sum("cc_errors") ?? 0) + (sum("sync_errors") ?? 0) + (sum("tei_errors") ?? 0) };
+  return {
+    sum,
+    observations,
+    partial,
+    errors: (sum("cc_errors") ?? 0) + (sum("sync_errors") ?? 0) + (sum("tei_errors") ?? 0),
+  };
 }
 
 export function relayCoverage(accounting: ReturnType<typeof summarizeRelay>, selected?: Range) {
@@ -181,12 +222,12 @@ function historyFinding(results: Finding[], input: boolean, d: ReturnType<typeof
   const segment = input ? "SRT Input" : "SRT Output";
   if ((d.singleDropped ?? 0) > 0 || (d.groupDropped ?? 0) > 0) {
     results.push({ segment, name: input ? "Input Network Degradation" : "Output Network Degradation", tone: "bad",
-      evidence: [d.singleDropped ? `${input ? "Skipped Packets" : "Dropped Packets"} ${d.singleDropped.toLocaleString("en-US")}` : "",
-        d.groupDropped ? `Group Drops ${d.groupDropped.toLocaleString("en-US")}` : ""].filter(Boolean).join(" · "),
+      evidence: [d.singleDropped ? `${input ? "Skipped Packets" : "Dropped Packets"} ${NUMBER_FMT.format(d.singleDropped)}` : "",
+        d.groupDropped ? `Group Drops ${NUMBER_FMT.format(d.groupDropped)}` : ""].filter(Boolean).join(" · "),
       check: input ? "对齐发送端统计，检查入口、出口链路和恢复窗口。" : "对齐接收端 Decoder 的收流、弃包和画面。" });
   } else if ((d.lost ?? 0) > 0 || (d.retrans ?? 0) > 0) {
     results.push({ segment, name: "Loss / Retransmission Observed", tone: "warn",
-      evidence: `Lost Packets ${d.lost?.toLocaleString("en-US") ?? "N/A"} · ${input ? "Retransmitted (RX)" : "Resent Packets"} ${d.retrans?.toLocaleString("en-US") ?? "N/A"}`,
+      evidence: `Lost Packets ${d.lost != null ? NUMBER_FMT.format(d.lost) : "N/A"} · ${input ? "Retransmitted (RX)" : "Resent Packets"} ${d.retrans != null ? NUMBER_FMT.format(d.retrans) : "N/A"}`,
       check: "对照 RTT、缓冲变化和最终弃包，确认实际画面。" });
   }
   if (ts.errors > 0) results.push({ segment, name: "Media Integrity Error", tone: "bad",
@@ -236,14 +277,14 @@ export function fieldFindings(group: SignalGroupLiveView, leg: LegLiveView, poin
   historyFinding(results, false, output, outputTS);
   const t = relay.totals;
   if ((t.connected ?? 0) > 0) results.push({ segment: "Relay", name: "Relay Queue Pressure", tone: "bad",
-    evidence: `Connected Drops ${t.connected!.toLocaleString("en-US")}`,
+    evidence: `Connected Drops ${NUMBER_FMT.format(t.connected!)}`,
     check: "先对照 Send Buffer、Output RTT、队列趋势，再检查 VPS CPU 和 UDP 错误。" });
   if ((t.failed ?? 0) > 0) results.push({ segment: "Relay", name: "Relay Send Failure", tone: "bad",
-    evidence: `Send Errors ${t.failed!.toLocaleString("en-US")}`, check: "检查发送 socket、会话状态和成功提交数量。" });
+    evidence: `Send Errors ${NUMBER_FMT.format(t.failed!)}`, check: "检查发送 socket、会话状态和成功提交数量。" });
   if ((t.waiting ?? 0) > 0) results.push({ segment: "Relay", name: "Waiting for Receiver", tone: "warn",
-    evidence: `Waiting Drops ${t.waiting!.toLocaleString("en-US")}`, check: "核对接收端开始拉流的时刻。" });
+    evidence: `Waiting Drops ${NUMBER_FMT.format(t.waiting!)}`, check: "核对接收端开始拉流的时刻。" });
   if ((t.unknown ?? 0) + (t.unclassified ?? 0) > 0) results.push({ segment: "Relay", name: "Queue Drops · State Unknown", tone: "warn",
-    evidence: `Unknown-state / Unclassified Drops ${((t.unknown ?? 0) + (t.unclassified ?? 0)).toLocaleString("en-US")}`,
+    evidence: `Unknown-state / Unclassified Drops ${NUMBER_FMT.format((t.unknown ?? 0) + (t.unclassified ?? 0))}`,
     check: "保留已知弃包，查接收端会话时间与引擎版本。" });
   if (relay.state === "mismatch" || relayBytes.state === "mismatch") results.push({ segment: "Relay", name: "Accounting Mismatch", tone: "bad",
     evidence: "应用媒体消息或字节守恒校验存在差异。", check: "打开 Diagnostics，比较期初、期末、在途和实例记录。" });

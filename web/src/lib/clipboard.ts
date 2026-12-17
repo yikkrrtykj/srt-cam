@@ -1,3 +1,6 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import { toast } from "sonner";
+
 /**
  * Copy text to clipboard reliably on both HTTPS (Clipboard API) and plain HTTP IP:port
  * deployments (execCommand fallback, dialog-focus-trap safe).
@@ -38,4 +41,35 @@ export async function copyToClipboard(text: string): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+export function useCopyFeedback(resetMs = 1500) {
+  const [copiedKey, setCopiedKey] = useState("");
+  const timerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+    };
+  }, []);
+
+  const copy = useCallback(
+    async (key: string, label: string, text: string) => {
+      const ok = await copyToClipboard(text);
+      if (ok) {
+        setCopiedKey(key);
+        toast.success(`已复制${label}`);
+        if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+        timerRef.current = window.setTimeout(() => {
+          timerRef.current = null;
+          setCopiedKey((cur) => (cur === key ? "" : cur));
+        }, resetMs);
+      } else {
+        toast.error("复制失败");
+      }
+    },
+    [resetMs],
+  );
+
+  return { copiedKey, copy };
 }

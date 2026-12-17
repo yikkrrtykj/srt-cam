@@ -21,9 +21,10 @@ import {
   formatAudioSummary,
   formatVideoFps,
   groupStatusMeta,
+  legSrtUrls,
   legTone,
   redundancyText,
-  resolveNodeHost,
+  roleLabel,
 } from "@/api";
 import { RouteThumbnail } from "@/components/RouteThumbnail";
 import { LiveRouteSummary, WallDualTelemetry, wallGroupStatus, wallPreviewLeg, wallRouteTelemetry, wallRoutes, type WallPreview } from "@/components/WallDualTelemetry";
@@ -39,8 +40,9 @@ import { Switch } from "@/components/ui/switch";
 import { TallyDot } from "@/components/ui/badge";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
-import { copyToClipboard } from "@/lib/clipboard";
-import { currentBitrate, currentRTT, directionAvailable } from "@/lib/broadcastTelemetry";
+import { useCopyFeedback } from "@/lib/clipboard";
+import { useStreamPowerControl } from "@/lib/useStreamPowerControl";
+import { currentBitrate, currentRTT, directionAvailable, withLiveAvailability } from "@/lib/broadcastTelemetry";
 
 type ViewMode = "workbench" | "multiviewer";
 type SubTab = "realtime" | "diagnosis" | "technical" | "compare" | "logs";
@@ -114,14 +116,21 @@ export function MonitorPage({
   const [search, setSearch] = useState("");
   const [legIdx, setLegIdx] = useState(0);
   const [busyToggleId, setBusyToggleId] = useState<string | null>(null);
-  const [powerBusyId, setPowerBusyId] = useState<string | null>(null);
-  const [copiedKey, setCopiedKey] = useState("");
+  const { copiedKey, copy: copyAddress } = useCopyFeedback();
   const [wallPreviews, setWallPreviews] = useState<Record<string, WallPreview>>({});
-  const [stopConfirm, setStopConfirm] = useState<{
-    groupId: string;
-    signalName: string;
-    activeMbps: number;
-  } | null>(null);
+  const {
+    powerBusyId,
+    stopConfirm,
+    clearStopConfirm,
+    requestPowerToggle,
+    confirmStop,
+  } = useStreamPowerControl({
+    getActiveMbps: (groupId) => {
+      const g = overview.groups.find((item) => item.id === groupId);
+      return g ? maxLiveFlowOf(g) : 0;
+    },
+    onChanged: () => onRefresh(),
+  });
   const [restartTarget, setRestartTarget] = useState<{
     nodeId: string;
     nodeName: string;
@@ -154,7 +163,7 @@ export function MonitorPage({
     const readings = primary && backup ? [primary, backup] : single ?
       [wallRouteTelemetry(single, group, liveUnavailable, highRttMs)] : [];
     const status = wallGroupStatus(group, readings[0], readings[1]);
-    return [group.id, { primary, backup, readings, status }] as const;
+    return [group.id, { routes, primary, backup, readings, status }] as const;
   })), [overview.groups, liveUnavailable, highRttMs]);
 
   const alertGroups = useMemo(() => new Set(overview.groups.filter(g => {
@@ -211,9 +220,11 @@ export function MonitorPage({
     setLegIdx(0);
   }, [activeGroup?.id]);
 
+  const activeReading = activeGroup ? wallStatus.get(activeGroup.id) : undefined;
+
   useEffect(() => {
-    if (subTab === "compare" && (!activeGroup || !wallRoutes(activeGroup))) setSubTab("realtime");
-  }, [subTab, activeGroup]);
+    if (subTab === "compare" && !activeReading?.routes) setSubTab("realtime");
+  }, [subTab, activeReading?.routes]);
 
   // Keyboard ↑ / ↓ quick signal switching in Workbench mode
   useEffect(() => {
@@ -256,50 +267,8 @@ export function MonitorPage({
     }
   }
 
-  async function executePowerChange(groupId: string, signalName: string, enable: boolean, force = false) {
-    setPowerBusyId(groupId);
-    try {
-      await api.setSignalGroupEnabled(groupId, enable, force);
-      setStopConfirm(null);
-      toast.success(enable ? `已启动「${signalName}」` : `已停止「${signalName}」`);
-      onRefresh();
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : "切换流开关失败";
-      if (!enable && !force && msg.includes("二次确认")) {
-        const g = overview.groups.find((item) => item.id === groupId);
-        setStopConfirm({
-          groupId,
-          signalName,
-          activeMbps: g ? Math.max(maxLiveFlowOf(g), 0.1) : 0.1,
-        });
-      } else {
-        toast.error(msg);
-      }
-    } finally {
-      setPowerBusyId(null);
-    }
-  }
-
   function handleTogglePower(g: SignalGroupLiveView, nextEnable: boolean) {
-    if (!nextEnable) {
-      const mbps = maxLiveFlowOf(g);
-      if (mbps >= 0.1) {
-        setStopConfirm({ groupId: g.id, signalName: g.name, activeMbps: mbps });
-        return;
-      }
-    }
-    void executePowerChange(g.id, g.name, nextEnable, false);
-  }
-
-  async function copyAddress(key: string, label: string, text: string) {
-    const ok = await copyToClipboard(text);
-    if (ok) {
-      setCopiedKey(key);
-      toast.success(`已复制${label}`);
-      window.setTimeout(() => setCopiedKey((c) => (c === key ? "" : c)), 1500);
-    } else {
-      toast.error("复制失败");
-    }
+    requestPowerToggle(g.id, g.name, nextEnable, maxLiveFlowOf(g));
   }
 
   function openInWorkbench(groupId: string) {
@@ -342,21 +311,21 @@ export function MonitorPage({
     activeGroup && activeGroup.legs.length > 0
       ? activeGroup.legs[legIdx < activeGroup.legs.length ? legIdx : 0]
       : undefined;
-  const activeReading = activeGroup && wallStatus.get(activeGroup.id);
   const activeStatus = activeGroup ? activeReading?.status ?? groupStatusMeta(activeGroup) : null;
-  const hostAddr = activeLeg ? resolveNodeHost(overview.nodes, activeLeg.node_id) : "";
-  const pushUrl = activeLeg ? `srt://${hostAddr}:${activeLeg.in_port}` : "";
-  const pullUrl = activeLeg ? `srt://${hostAddr}:${activeLeg.out_port}` : "";
+  const { pushUrl, pullUrl } = activeLeg
+    ? legSrtUrls(overview.nodes, activeLeg)
+    : { pushUrl: "", pullUrl: "" };
 
   const isTvWall = wallFullscreen && viewMode === "multiviewer";
   const wallGrid = computeWallGrid(filtered.length);
   const wallFitToViewport = filtered.length > 0 && filtered.length <= 16;
   const compactWallTile = wallGrid.rows >= 3 || wallGrid.cols >= 4;
+  const hasDualWallRoute = filtered.some((g) => Boolean(wallStatus.get(g.id)?.routes));
   const wallGridStyle = {
     "--wall-cols": String(wallGrid.cols),
     "--wall-rows": String(wallGrid.rows),
     "--wall-gap": isTvWall ? "8px" : "10px",
-    "--wall-umd": `${(compactWallTile ? 64 : 76) + (filtered.some(wallRoutes) ? 27 : 0)}px`,
+    "--wall-umd": `${(compactWallTile ? 64 : 76) + (hasDualWallRoute ? 27 : 0)}px`,
   } as CSSProperties;
 
   return (
@@ -678,9 +647,7 @@ export function MonitorPage({
                         </div>
                       </div>
 
-                      <StreamOverview group={activeGroup} leg={liveUnavailable ? {
-                        ...activeLeg, sample: { ...activeLeg.sample, stats_status: "stale", stats_stale: true },
-                      } : activeLeg} />
+                      <StreamOverview group={activeGroup} leg={withLiveAvailability(activeLeg, liveUnavailable)} />
 
                       {/* Copyable Push & Pull SRT Addresses */}
                       <div className="flex flex-wrap items-center gap-2">
@@ -710,7 +677,7 @@ export function MonitorPage({
                           { id: "realtime", label: "实时监看" },
                           { id: "diagnosis", label: "历史趋势" },
                           { id: "technical", label: "Diagnostics" },
-                          ...(wallRoutes(activeGroup) ? [{ id: "compare", label: "主备 Compare" } as const] : []),
+                          ...(activeReading?.routes ? [{ id: "compare", label: "主备 Compare" } as const] : []),
                           { id: "logs", label: "通信记录" },
                         ] as const
                       ).map((t) => (
@@ -748,7 +715,7 @@ export function MonitorPage({
                               )}
                             >
                               <TallyDot tone={activeReading?.readings.find(r => r.leg === leg)?.state.tone ?? legTone(leg)} className="h-1.5 w-1.5" />
-                              {leg.role === "primary" ? "主路" : leg.role === "backup" ? "备路" : "单路"}
+                              {roleLabel(leg.role)}
                               {leg.carrier ? ` · ${leg.carrier}` : ""}
                             </button>
                           ))}
@@ -847,21 +814,25 @@ export function MonitorPage({
                 style={wallFitToViewport ? wallGridStyle : undefined}
               >
                 {filtered.map((g) => {
-                  const routes = wallRoutes(g);
+                  const reading = wallStatus.get(g.id);
+                  const routes = reading?.routes;
                   const previewChoice = wallPreviews[g.id] ?? "auto";
                   const leg = routes ? wallPreviewLeg(routes, previewChoice) : displayLegOf(g);
-                  const reading = wallStatus.get(g.id);
                   const { primary, backup } = reading ?? {};
                   const st = reading?.status ?? groupStatusMeta(g);
                   const selected = activeGroup?.id === g.id;
-                  const observedLeg = !routes && !reading?.readings[0]?.unavailable && leg &&
+                  const singleReading = !routes ? reading?.readings[0] : undefined;
+                  const observedLeg = !routes && !singleReading?.unavailable && leg &&
                     directionAvailable(leg, true) ? leg : undefined;
-                  const mbps = observedLeg ? currentBitrate(observedLeg, true) : null;
-                  const rtt = observedLeg ? currentRTT(observedLeg, true) : null;
+                  const mbps = observedLeg ? (singleReading?.ingress ? singleReading.ingress.mbps : currentBitrate(observedLeg, true)) : null;
+                  const rtt = observedLeg ? (singleReading?.ingress ? singleReading.ingress.rtt : currentRTT(observedLeg, true)) : null;
                   const flowing = mbps != null && mbps >= 0.1;
                   const fps = formatVideoFps(observedLeg);
                   const audio = formatAudioSummary(observedLeg);
-                  const loss = channelLossSummary(!routes && !reading?.readings[0]?.unavailable ? leg : undefined);
+                  const loss = channelLossSummary(
+                    !routes && !singleReading?.unavailable ? leg : undefined,
+                    singleReading ? { ingress: singleReading.ingress?.loss, egress: singleReading.egress?.loss } : undefined,
+                  );
                   const borderTone =
                     st.tone === "crit"
                       ? "border-[#5E2326]"
@@ -900,7 +871,7 @@ export function MonitorPage({
                       >
                         {leg && (
                           <RouteThumbnail
-                            key={JSON.stringify([leg.node_id, leg.channel_id])}
+                            key={`${leg.node_id}\0${leg.channel_id}`}
                             leg={leg}
                             label={g.name}
                             variant="wall"
@@ -951,7 +922,7 @@ export function MonitorPage({
                             data-testid="wall-group-status"
                             title={primary && backup ? [st.label,
                               primary.state.issue && `Primary · ${primary.state.issue}`,
-                              backup.state.issue && `Backup · ${backup.state.issue}`].filter(Boolean).join(" · ") : reading?.readings[0]?.state.issue}
+                              backup.state.issue && `Backup · ${backup.state.issue}`].filter(Boolean).join(" · ") : singleReading?.state.issue}
                             className={cn(
                               "shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium leading-none",
                               st.tone === "ok"
@@ -1078,12 +1049,8 @@ export function MonitorPage({
         signalName={stopConfirm?.signalName ?? ""}
         activeMbps={stopConfirm?.activeMbps ?? 0}
         busy={!!stopConfirm && powerBusyId === stopConfirm.groupId}
-        onCancel={() => setStopConfirm(null)}
-        onConfirm={() => {
-          if (stopConfirm) {
-            void executePowerChange(stopConfirm.groupId, stopConfirm.signalName, false, true);
-          }
-        }}
+        onCancel={clearStopConfirm}
+        onConfirm={confirmStop}
       />
     </div>
   );

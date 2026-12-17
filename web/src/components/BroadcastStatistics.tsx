@@ -1,5 +1,6 @@
-import type { ReactNode } from "react";
+import { useMemo, type ReactNode } from "react";
 import { version as frontendVersion } from "../../package.json";
+import { roleLabel } from "@/api";
 import type { BondingGroupStatus, ChannelSample, FaultEvent, LegLiveView, SignalGroupLiveView } from "@/types";
 import { currentAvailable, currentBitrate, currentRTT, directionAvailable, directionalRange, fieldFindings, selectedRangeCoverage, streamState, transportRange, type Range, type Tone } from "@/lib/broadcastTelemetry";
 import { relayPercent, summarizeRelay } from "@/lib/relayDisposition";
@@ -7,6 +8,14 @@ import { relayPercent, summarizeRelay } from "@/lib/relayDisposition";
 const colors: Record<Tone, string> = { ok: "text-emerald-300", warn: "text-amber-300", bad: "text-red-400", unknown: "text-[#aab4c3]" };
 const severityLabels: Record<Tone, string> = { ok: "Normal", warn: "Attention", bad: "Error", unknown: "Unknown" };
 const numeric = new Intl.NumberFormat("en-US");
+const timeFormatter = new Intl.DateTimeFormat("en-GB", {
+  fractionalSecondDigits: 3,
+  hour: "2-digit",
+  minute: "2-digit",
+  second: "2-digit",
+  day: "2-digit",
+  month: "short",
+});
 const fixed = (n: number | null | undefined, decimals: number, unit: string) =>
   n == null || !Number.isFinite(n) ? "N/A" : `${n.toFixed(decimals)} ${unit}`;
 export const count = (n: number | null | undefined) => n == null || !Number.isFinite(n) ? "N/A" : numeric.format(n);
@@ -19,9 +28,20 @@ const bytes = (n: number | null | undefined) => {
   if (n >= 1e3) return fixed(n / 1e3, 2, "KB");
   return count(n) + " B";
 };
-const time = (stamp?: number) => stamp == null || stamp <= 0 ? "N/A" :
-  new Date(stamp).toLocaleString("en-GB", { fractionalSecondDigits: 3, hour: "2-digit", minute: "2-digit", second: "2-digit", day: "2-digit", month: "short" });
+const time = (stamp?: number) => stamp == null || stamp <= 0 ? "N/A" : timeFormatter.format(stamp);
 const positive = (n?: number) => n != null && n > 0 ? n : null;
+
+function describeTransportCoverage(
+  input: ReturnType<typeof transportRange>,
+  output: ReturnType<typeof transportRange>,
+  hasObservedMedia: boolean,
+) {
+  const tsPartial = hasObservedMedia && (input.partial || output.partial || input.observations === 0 || output.observations === 0);
+  const noErrorsInObservedTS =
+    (input.observations > 0 && input.partial && !input.errors) ||
+    (output.observations > 0 && output.partial && !output.errors);
+  return { tsPartial, noErrorsInObservedTS };
+}
 
 export function StreamOverview({ group, leg }: { group: SignalGroupLiveView; leg: LegLiveView }) {
   const input = streamState(group, leg, true);
@@ -34,7 +54,7 @@ export function StreamOverview({ group, leg }: { group: SignalGroupLiveView; leg
     <OverviewValue label="Input Bitrate">{rate(currentBitrate(leg, true))}</OverviewValue>
     <OverviewValue label="Output Bitrate">{rate(currentBitrate(leg, false))}</OverviewValue>
     <OverviewValue label="Video Frame Rate">{fixed(inputAvailable ? fps : null, 2, "fps")}{inputAvailable && fps != null && <span className="ml-1 text-[#aab4c3]">估算</span>}</OverviewValue>
-    <OverviewValue label="Route">{({ primary: "主路", backup: "备路" } as Record<string, string>)[leg.role] ?? "单路"} · {leg.node_name || leg.node_id}</OverviewValue>
+    <OverviewValue label="Route">{roleLabel(leg.role)} · {leg.node_name || leg.node_id}</OverviewValue>
     <OverviewValue label="Mode">{leg.sample.ingest_bonding?.enabled || leg.sample.egress_bonding?.enabled ? "SRT Bonding Relay" : "SRT Relay"}</OverviewValue>
   </div>;
 }
@@ -149,8 +169,7 @@ function RelayStats({ relay, relayBytes, leg, partial }: { relay: Accounting; re
 function TransportStats({ leg, input, output, technical, hasObservedMedia }: { leg: LegLiveView; input: ReturnType<typeof transportRange>; output: ReturnType<typeof transportRange>; technical: boolean; hasObservedMedia?: boolean }) {
   const a = currentAvailable(leg) && leg.sample.src_connected ? leg.sample.ingest_ts : undefined;
   const b = currentAvailable(leg) && leg.sample.dst_connected ? leg.sample.egress_ts : undefined;
-  const tsPartial = Boolean(technical && hasObservedMedia) && (input.partial || output.partial || input.observations === 0 || output.observations === 0);
-  const noErrorsInObservedTS = (input.observations > 0 && input.partial && !input.errors) || (output.observations > 0 && output.partial && !output.errors);
+  const { tsPartial, noErrorsInObservedTS } = describeTransportCoverage(input, output, Boolean(technical && hasObservedMedia));
   const tsErrors = input.errors + output.errors;
   const rows = [
     ["TS Packets", input.sum("ts_packets"), output.sum("ts_packets")],
@@ -235,22 +254,27 @@ export function HistoryStatus({ loadedRange, historyFailed }: Pick<Props, "loade
 }
 
 export function BroadcastStatistics({ group, leg, points, relayPoints, range, loadedRange, cadence, events, historical, technical, historyFailed, comparison }: Props) {
-  const input = directionalRange(points, true);
-  const output = directionalRange(points, false);
-  const a = transportRange(points, true);
-  const b = transportRange(points, false);
-  const relay = summarizeRelay(relayPoints);
-  const relayBytes = summarizeRelay(relayPoints, true);
+  const input = useMemo(() => directionalRange(points, true), [points]);
+  const output = useMemo(() => directionalRange(points, false), [points]);
+  const a = useMemo(() => transportRange(points, true), [points]);
+  const b = useMemo(() => transportRange(points, false), [points]);
+  const relay = useMemo(() => summarizeRelay(relayPoints), [relayPoints]);
+  const relayBytes = useMemo(() => summarizeRelay(relayPoints, true), [relayPoints]);
   const fresh = currentAvailable(leg);
   const evidenceRange = loadedRange ?? range;
-  const coverage = selectedRangeCoverage(evidenceRange, relay, input, output, cadence, historyFailed);
+  const coverage = useMemo(
+    () => selectedRangeCoverage(evidenceRange, relay, input, output, cadence, historyFailed),
+    [evidenceRange, relay, input, output, cadence, historyFailed],
+  );
+  const findings = useMemo(
+    () => technical ? fieldFindings(group, leg, points, input, output, a, b, relay, relayBytes, historical, events, evidenceRange) : [],
+    [technical, group, leg, points, input, output, a, b, relay, relayBytes, historical, events, evidenceRange],
+  );
   const s = leg.sample;
 
   if (technical) {
-    const findings = fieldFindings(group, leg, points, input, output, a, b, relay, relayBytes, historical, events, evidenceRange);
     const hasObservedMedia = a.observations > 0 || b.observations > 0 || (relay.received ?? 0) > 0 || (input.packets ?? 0) > 0 || (output.packets ?? 0) > 0;
-    const tsPartial = hasObservedMedia && (a.partial || b.partial || a.observations === 0 || b.observations === 0);
-    const noErrorsInObservedTS = (a.observations > 0 && a.partial && !a.errors) || (b.observations > 0 && b.partial && !b.errors);
+    const { tsPartial, noErrorsInObservedTS } = describeTransportCoverage(a, b, hasObservedMedia);
     const healthy = coverage.full && !tsPartial && hasObservedMedia && !findings.length;
     const idle = !historical && fresh && s.src_mbps === 0 && s.dst_mbps === 0;
     return <div className="grid min-w-0 gap-2 xl:grid-cols-2" data-testid="technical-diagnostics">

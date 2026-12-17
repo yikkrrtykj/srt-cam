@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   Check,
   Copy,
@@ -11,8 +11,9 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import type { EventSheet, LegConfig, NodeLiveStatus, SignalGroupConfig } from "@/types";
-import { api, resolveNodeHost } from "@/api";
-import { copyToClipboard } from "@/lib/clipboard";
+import { api, legSrtUrls } from "@/api";
+import { useCopyFeedback } from "@/lib/clipboard";
+import { useStreamPowerControl } from "@/lib/useStreamPowerControl";
 import { StopStreamDialog } from "@/components/StopStreamDialog";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -45,28 +46,10 @@ const RELAY_PRESETS = Array.from({ length: 10 }, (_, idx) => {
   };
 });
 
+const RELAY_PRESET_BY_ID = new Map(RELAY_PRESETS.map((p) => [p.channel_id, p]));
+
 function isGroupEnabled(grp: SignalGroupConfig): boolean {
   return grp.enabled !== false;
-}
-
-function findChannelOwner(
-  sheet: EventSheet,
-  nodeId: string,
-  channelId: string,
-  excludeGIdx: number,
-  excludeLIdx: number
-): string | null {
-  for (let gi = 0; gi < sheet.signal_groups.length; gi++) {
-    const grp = sheet.signal_groups[gi];
-    for (let li = 0; li < grp.legs.length; li++) {
-      if (gi === excludeGIdx && li === excludeLIdx) continue;
-      const leg = grp.legs[li];
-      if (leg.node_id === nodeId && leg.channel_id === channelId) {
-        return grp.name || `讯道 ${gi + 1}`;
-      }
-    }
-  }
-  return null;
 }
 
 function validateSheetConflicts(sheet: EventSheet): string | null {
@@ -122,10 +105,10 @@ function validateSheetConflicts(sheet: EventSheet): string | null {
   return null;
 }
 
-function liveFlowMbpsOfGroup(nodes: NodeLiveStatus[], grp: SignalGroupConfig): number {
+function liveFlowMbpsOfGroup(nodeById: Map<string, NodeLiveStatus>, grp: SignalGroupConfig): number {
   let maxMbps = 0;
   for (const leg of grp.legs) {
-    const node = nodes.find((n) => n.node_id === leg.node_id);
+    const node = nodeById.get(leg.node_id);
     const sample = node?.online ? node.channels[leg.channel_id] : undefined;
     if (sample && sample.src_mbps > maxMbps) {
       maxMbps = sample.src_mbps;
@@ -139,13 +122,69 @@ export function EventSheetPage({ nodes, onSaved }: Props) {
   const [savedGroupIds, setSavedGroupIds] = useState<Set<string>>(new Set());
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
-  const [powerBusyId, setPowerBusyId] = useState<string | null>(null);
-  const [copiedKey, setCopiedKey] = useState("");
-  const [stopConfirm, setStopConfirm] = useState<{
-    groupId: string;
-    signalName: string;
-    activeMbps: number;
-  } | null>(null);
+  const { copiedKey, copy: copyText } = useCopyFeedback();
+
+  const nodeById = useMemo(() => new Map(nodes.map((n) => [n.node_id, n])), [nodes]);
+  const channelOwners = useMemo(() => {
+    const map = new Map<string, Array<{ gIdx: number; lIdx: number; name: string }>>();
+    if (!sheet) return map;
+    for (let gi = 0; gi < sheet.signal_groups.length; gi++) {
+      const grp = sheet.signal_groups[gi];
+      const name = grp.name || `讯道 ${gi + 1}`;
+      for (let li = 0; li < grp.legs.length; li++) {
+        const leg = grp.legs[li];
+        const key = `${leg.node_id}\0${leg.channel_id}`;
+        const list = map.get(key);
+        if (list) list.push({ gIdx: gi, lIdx: li, name });
+        else map.set(key, [{ gIdx: gi, lIdx: li, name }]);
+      }
+    }
+    return map;
+  }, [sheet]);
+
+  const nodeOptions = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const n of nodes) {
+      map.set(n.node_id, n.display_name || n.node_id);
+    }
+    if (sheet) {
+      for (const g of sheet.signal_groups) {
+        for (const l of g.legs) {
+          if (!map.has(l.node_id)) map.set(l.node_id, l.node_id);
+        }
+      }
+    }
+    return Array.from(map.entries());
+  }, [nodes, sheet]);
+
+  const {
+    powerBusyId,
+    stopConfirm,
+    clearStopConfirm,
+    requestPowerToggle,
+    confirmStop,
+  } = useStreamPowerControl({
+    getActiveMbps: (groupId) => {
+      const grp = sheet?.signal_groups.find((g) => g.id === groupId);
+      return grp ? liveFlowMbpsOfGroup(nodeById, grp) : 0;
+    },
+    onChanged: (nextSheet) => {
+      setSheet(nextSheet);
+      setSavedGroupIds(new Set(nextSheet.signal_groups.map((g) => g.id)));
+      setDirty(false);
+      onSaved();
+    },
+  });
+
+  function getChannelOwner(nodeId: string, channelId: string, excludeGIdx: number, excludeLIdx: number): string | null {
+    const list = channelOwners.get(`${nodeId}\0${channelId}`);
+    if (!list) return null;
+    for (let i = 0; i < list.length; i++) {
+      const item = list[i];
+      if (item.gIdx !== excludeGIdx || item.lIdx !== excludeLIdx) return item.name;
+    }
+    return null;
+  }
 
   const defaultNodeId = nodes[0]?.node_id || "vps-1";
 
@@ -190,34 +229,6 @@ export function EventSheetPage({ nodes, onSaved }: Props) {
     }
   }
 
-  async function executePowerChange(groupId: string, signalName: string, enable: boolean, force = false) {
-    setPowerBusyId(groupId);
-    try {
-      const res = await api.setSignalGroupEnabled(groupId, enable, force);
-      setSheet(res.event_sheet);
-      setSavedGroupIds(new Set(res.event_sheet.signal_groups.map((g) => g.id)));
-      setDirty(false);
-      setStopConfirm(null);
-      if (enable) {
-        toast.success(`已启动「${signalName}」`);
-      } else {
-        toast.success(`已停止「${signalName}」`);
-      }
-      onSaved();
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : "切换流开关失败";
-      if (!enable && !force && msg.includes("二次确认")) {
-        const grp = sheet?.signal_groups.find((g) => g.id === groupId);
-        const mbps = grp ? Math.max(liveFlowMbpsOfGroup(nodes, grp), 0.1) : 0.1;
-        setStopConfirm({ groupId, signalName, activeMbps: mbps });
-      } else {
-        toast.error(msg);
-      }
-    } finally {
-      setPowerBusyId(null);
-    }
-  }
-
   async function handleToggleStreamPower(grp: SignalGroupConfig, nextEnable: boolean) {
     if (!sheet) return;
     // If there are unsaved changes (or a newly added signal), save first before switching power
@@ -226,16 +237,7 @@ export function EventSheetPage({ nodes, onSaved }: Props) {
       const saved = await persistSheet(sheet);
       if (!saved) return;
     }
-
-    if (!nextEnable) {
-      const activeMbps = liveFlowMbpsOfGroup(nodes, grp);
-      if (activeMbps >= 0.1) {
-        setStopConfirm({ groupId: grp.id, signalName: grp.name, activeMbps });
-        return;
-      }
-    }
-
-    await executePowerChange(grp.id, grp.name, nextEnable, false);
+    requestPowerToggle(grp.id, grp.name, nextEnable, liveFlowMbpsOfGroup(nodeById, grp));
   }
 
   function handleExportJSON() {
@@ -247,17 +249,6 @@ export function EventSheetPage({ nodes, onSaved }: Props) {
     a.download = `通道配置-${sheet.event_name || "srt-cam"}.json`;
     a.click();
     URL.revokeObjectURL(url);
-  }
-
-  async function copyText(key: string, label: string, text: string) {
-    const ok = await copyToClipboard(text);
-    if (ok) {
-      setCopiedKey(key);
-      toast.success(`已复制${label}`);
-      window.setTimeout(() => setCopiedKey((cur) => (cur === key ? "" : cur)), 1500);
-    } else {
-      toast.error("复制失败");
-    }
   }
 
   function mutateSheet(next: EventSheet) {
@@ -296,13 +287,13 @@ export function EventSheetPage({ nodes, onSaved }: Props) {
   function handleNodeChange(gIdx: number, lIdx: number, nextNodeId: string) {
     if (!sheet) return;
     const leg = sheet.signal_groups[gIdx].legs[lIdx];
-    const owner = findChannelOwner(sheet, nextNodeId, leg.channel_id, gIdx, lIdx);
+    const owner = getChannelOwner(nextNodeId, leg.channel_id, gIdx, lIdx);
     if (!owner) {
       updateLeg(gIdx, lIdx, { node_id: nextNodeId });
       return;
     }
     const freePreset = RELAY_PRESETS.find(
-      (p) => !findChannelOwner(sheet, nextNodeId, p.channel_id, gIdx, lIdx)
+      (p) => !getChannelOwner(nextNodeId, p.channel_id, gIdx, lIdx)
     );
     if (freePreset) {
       updateLeg(gIdx, lIdx, {
@@ -322,12 +313,12 @@ export function EventSheetPage({ nodes, onSaved }: Props) {
   function handlePresetChannel(gIdx: number, lIdx: number, channelId: string) {
     if (!sheet) return;
     const leg = sheet.signal_groups[gIdx].legs[lIdx];
-    const owner = findChannelOwner(sheet, leg.node_id, channelId, gIdx, lIdx);
+    const owner = getChannelOwner(leg.node_id, channelId, gIdx, lIdx);
     if (owner) {
       toast.error(`该通道已被信号「${owner}」占用，请选择其他空闲通道`);
       return;
     }
-    const preset = RELAY_PRESETS.find((p) => p.channel_id === channelId);
+    const preset = RELAY_PRESET_BY_ID.get(channelId);
     if (preset) {
       updateLeg(gIdx, lIdx, {
         channel_id: preset.channel_id,
@@ -343,12 +334,7 @@ export function EventSheetPage({ nodes, onSaved }: Props) {
 
   function addGroup() {
     if (!sheet) return;
-    const usedOnDefault = new Set(
-      sheet.signal_groups.flatMap((g) =>
-        g.legs.filter((l) => l.node_id === defaultNodeId).map((l) => l.channel_id)
-      )
-    );
-    const nextPreset = RELAY_PRESETS.find((p) => !usedOnDefault.has(p.channel_id));
+    const nextPreset = RELAY_PRESETS.find((p) => !channelOwners.has(`${defaultNodeId}\0${p.channel_id}`));
     if (!nextPreset) {
       toast.warning(`${defaultNodeId} 的 10 路 SRT 中转通道已全部占用，可先添加第二台服务器`);
     }
@@ -385,20 +371,15 @@ export function EventSheetPage({ nodes, onSaved }: Props) {
     const otherNode = nodes.find((n) => n.node_id !== first?.node_id)?.node_id;
     const backupNode = otherNode || first?.node_id || defaultNodeId;
 
-    const usedOnBackupNode = new Set(
-      sheet.signal_groups.flatMap((g) =>
-        g.legs.filter((l) => l.node_id === backupNode).map((l) => l.channel_id)
-      )
-    );
     const preferredSameId =
       backupNode !== first?.node_id &&
       first?.channel_id &&
-      !usedOnBackupNode.has(first.channel_id)
-        ? RELAY_PRESETS.find((p) => p.channel_id === first.channel_id)
+      !channelOwners.has(`${backupNode}\0${first.channel_id}`)
+        ? RELAY_PRESET_BY_ID.get(first.channel_id)
         : undefined;
     const freePreset =
       preferredSameId ??
-      RELAY_PRESETS.find((p) => !usedOnBackupNode.has(p.channel_id)) ??
+      RELAY_PRESETS.find((p) => !channelOwners.has(`${backupNode}\0${p.channel_id}`)) ??
       RELAY_PRESETS.find((p) => p.channel_id !== first?.channel_id) ??
       RELAY_PRESETS[0];
 
@@ -455,15 +436,6 @@ export function EventSheetPage({ nodes, onSaved }: Props) {
       </div>
     );
   }
-
-  const nodeOptions = Array.from(
-    new Map(
-      [
-        ...nodes.map((n) => [n.node_id, n.display_name || n.node_id] as const),
-        ...sheet.signal_groups.flatMap((g) => g.legs.map((l) => [l.node_id, l.node_id] as const)),
-      ]
-    ).entries()
-  );
 
   const siteA = sheet.sites.venue || "站点 A";
   const siteB = sheet.sites.hub || "站点 B";
@@ -701,9 +673,7 @@ export function EventSheetPage({ nodes, onSaved }: Props) {
                   </thead>
                   <tbody className="divide-y divide-[#1A1E26]">
                     {grp.legs.map((leg, lIdx) => {
-                      const isRelayPreset = RELAY_PRESETS.some(
-                        (p) => p.channel_id === leg.channel_id
-                      );
+                      const isRelayPreset = RELAY_PRESET_BY_ID.has(leg.channel_id);
                       return (
                         <tr key={lIdx}>
                           <td className="px-4 py-2">
@@ -767,8 +737,7 @@ export function EventSheetPage({ nodes, onSaved }: Props) {
                                 <SelectGroup>
                                   <SelectLabel>SRT 中转通道 (推流 + 拉流)</SelectLabel>
                                   {RELAY_PRESETS.map((p) => {
-                                    const owner = findChannelOwner(
-                                      sheet,
+                                    const owner = getChannelOwner(
                                       leg.node_id,
                                       p.channel_id,
                                       gIdx,
@@ -860,9 +829,7 @@ export function EventSheetPage({ nodes, onSaved }: Props) {
               <div className="flex flex-wrap items-center justify-between gap-x-5 gap-y-2 border-t border-[#1C2028] bg-[#0D0F12] px-4 py-2.5 text-[11.5px]">
                 <div className="flex flex-wrap items-center gap-x-5 gap-y-2">
                   {grp.legs.map((leg, lIdx) => {
-                    const host = resolveNodeHost(nodes, leg.node_id);
-                    const push = `srt://${host}:${leg.in_port}`;
-                    const pull = `srt://${host}:${leg.out_port}`;
+                    const { pushUrl: push, pullUrl: pull } = legSrtUrls(nodes, leg);
                     const roleTag =
                       grp.legs.length > 1 ? (leg.role === "backup" ? "[备] " : "[主] ") : "";
                     const kPush = `${gIdx}-${lIdx}-push`;
@@ -923,12 +890,8 @@ export function EventSheetPage({ nodes, onSaved }: Props) {
         signalName={stopConfirm?.signalName ?? ""}
         activeMbps={stopConfirm?.activeMbps ?? 0}
         busy={!!stopConfirm && powerBusyId === stopConfirm.groupId}
-        onCancel={() => setStopConfirm(null)}
-        onConfirm={() => {
-          if (stopConfirm) {
-            void executePowerChange(stopConfirm.groupId, stopConfirm.signalName, false, true);
-          }
-        }}
+        onCancel={clearStopConfirm}
+        onConfirm={confirmStop}
       />
     </div>
   );

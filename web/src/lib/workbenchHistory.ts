@@ -86,15 +86,32 @@ export function historicalFindings(points: ChannelSample[], events: FaultEvent[]
   const append = (finding: Finding, first: number, last?: number, source: Finding["timeSource"] = "sample") => {
     if (!Number.isFinite(first) || first <= 0 || (last != null && (!Number.isFinite(last) || last < first))) return;
     if (range && (first > range.to || (last ?? Number.POSITIVE_INFINITY) < range.from)) return;
-    const key = [source, finding.segment, finding.name, finding.incidentId].join("/");
+    const key = `${source}/${finding.segment}/${finding.name}/${finding.incidentId ?? ""}`;
     const prev = timed.get(key);
-    timed.set(key, { ...finding, timeSource: source, first: Math.min(prev?.first ?? first, first),
-      last: prev && (prev.last == null || last == null) ? undefined : Math.max(prev?.last ?? first, last ?? first) });
-    if (last == null) timed.set(key, { ...timed.get(key)!, last: undefined });
+    if (prev) {
+      prev.tone = finding.tone;
+      prev.evidence = finding.evidence;
+      prev.check = finding.check;
+      prev.first = Math.min(prev.first ?? first, first);
+      prev.last = prev.last == null || last == null ? undefined : Math.max(prev.last, last);
+    } else {
+      timed.set(key, {
+        ...finding,
+        timeSource: source,
+        first,
+        last: last == null ? undefined : last,
+      });
+    }
   };
-  for (const point of points) {
-    if (point.diagnostic_observations && Object.keys(point.diagnostic_observations).length) {
-      for (const [code, span] of Object.entries(point.diagnostic_observations) as [string, ObservationSpan][]) {
+  for (let i = 0; i < points.length; i++) {
+    const point = points[i];
+    const obs = point.diagnostic_observations;
+    let hasObs = false;
+    if (obs) {
+      for (const code in obs) {
+        hasObs = true;
+        const span = obs[code] as ObservationSpan | undefined;
+        if (!span) continue;
         const finding = observationFinding(code);
         if (finding) append(finding, span.first_ts, span.last_ts);
       }
@@ -102,16 +119,24 @@ export function historicalFindings(points: ChannelSample[], events: FaultEvent[]
     const ts = point.timeline_bucket ? point.timeline_bucket.fault_ts : point.ts;
     // A structured record describes its own samples; its prioritized legacy
     // fault may still describe a *different* raw row in an aggregate bucket.
-    if (!point.timeline_bucket && point.diagnostic_observations && Object.keys(point.diagnostic_observations).length) continue;
+    if (!point.timeline_bucket && hasObs) continue;
     const keys = legacyObservationKeys[point.fault_code];
-    if (keys?.some(code => {
-      const span = point.diagnostic_observations?.[code];
-      return span?.first_ts === ts || span?.last_ts === ts;
-    })) continue;
+    if (keys && obs) {
+      let covered = false;
+      for (let k = 0; k < keys.length; k++) {
+        const span = obs[keys[k]];
+        if (span?.first_ts === ts || span?.last_ts === ts) {
+          covered = true;
+          break;
+        }
+      }
+      if (covered) continue;
+    }
     const legacy = legacyFinding(point.fault_code);
     if (legacy) append(legacy, ts, ts, "legacy");
   }
-  for (const ev of events) {
+  for (let i = 0; i < events.length; i++) {
+    const ev = events[i];
     if (ev.node_id !== leg.node_id || ev.channel_id !== leg.channel_id) continue;
     const finding = legacyFinding(ev.fault_code);
     if (finding) append({ ...finding, incidentId: ev.id }, ev.start_ts, ev.end_ts || undefined, "incident");
