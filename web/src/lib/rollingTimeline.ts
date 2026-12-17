@@ -1,4 +1,11 @@
 import type { GroupTimelineResponse, SignalGroupLiveView } from "../types";
+import { isLiveSample } from "./broadcastTelemetry.ts";
+
+function hasRollingSample(leg: SignalGroupLiveView["legs"][number]) {
+  const sample = leg.sample;
+  return isLiveSample(leg) && (!sample.stats_status || sample.stats_status === "ok") &&
+    Math.abs(leg.clock_skew_ms ?? 0) < 2000 && sample.ts <= Math.floor(Date.now() / 1000) + 2;
+}
 
 export function retainFailedTimelineLegs(server: GroupTimelineResponse, prior: GroupTimelineResponse | null): GroupTimelineResponse {
   if (!prior || prior.group.id !== server.group.id) return server;
@@ -23,7 +30,7 @@ export function mergeLiveTimeline(
   if (server.group.id !== live.id) return server;
   const matchingPrior = prior?.group.id === server.group.id ? prior : null;
   const liveTo = live.legs.reduce((to, leg) =>
-    leg.node_online ? Math.max(to, leg.sample.ts) : to, server.to_ts);
+    hasRollingSample(leg) ? Math.max(to, leg.sample.ts) : to, server.to_ts);
   const to = Math.max(liveTo, matchingPrior?.to_ts ?? server.to_ts);
   const from = to > server.to_ts ? Math.max(server.from_ts, to - windowSeconds) : server.from_ts;
   let changed = from !== server.from_ts || to !== server.to_ts;
@@ -38,7 +45,7 @@ export function mergeLiveTimeline(
     const after = last?.timeline_bucket?.latest_ts ?? last?.ts ?? from - 1;
     const replay = previous?.error ? [] : previous?.samples.filter(p => !p.timeline_bucket && p.ts > after && p.ts >= from && p.ts <= to) ?? [];
     const newer = replay.at(-1)?.ts ?? after;
-    if (current?.node_online && current.sample.ts > newer && current.sample.ts >= from && current.sample.ts <= to) {
+    if (current && hasRollingSample(current) && current.sample.ts > newer && current.sample.ts >= from && current.sample.ts <= to) {
       replay.push(current.sample);
     }
     // Once the rolling range moves, drop entire boundary buckets that would

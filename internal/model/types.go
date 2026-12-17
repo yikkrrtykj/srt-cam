@@ -217,8 +217,11 @@ type TSIntervalCounters struct {
 // TimelineLegEvidence holds observed deltas and coverage for one direction.
 // Group drops stay independent of the ordinary SRT counters and the latest group snapshot.
 type TimelineLegEvidence struct {
-	SingleSamples     int    `json:"single_samples"`
-	ComparableSamples int    `json:"comparable_samples"`
+	SingleSamples     int `json:"single_samples"`
+	ComparableSamples int `json:"comparable_samples"`
+	// Only partial v1 single-socket intervals need proof of idle samples.
+	// Nil distinguishes older aggregates from an observed count of zero.
+	IdleSamples       *int   `json:"idle_samples,omitempty"`
 	GroupSamples      int    `json:"group_samples"`
 	GroupDropSamples  int    `json:"group_drop_samples"`
 	GroupDropPkts     *int64 `json:"group_drop_pkts,omitempty"`
@@ -447,30 +450,33 @@ type NodeLiveStatus struct {
 	Online      bool                     `json:"online"`
 	Error       string                   `json:"error,omitempty"`
 	UpdatedAt   int64                    `json:"updated_at"`
+	ClockSkewMs *int64                   `json:"clock_skew_ms,omitempty"`
 	Host        HostSample               `json:"host"`
 	Channels    map[string]ChannelSample `json:"channels"`
 }
 
 // LegLiveView combines static event-sheet metadata with live telemetry for one physical leg.
 type LegLiveView struct {
-	Role       string        `json:"role"` // primary, backup, single
-	NodeID     string        `json:"node_id"`
-	NodeName   string        `json:"node_name"`
-	ChannelID  string        `json:"channel_id"`
-	Mode       ChannelMode   `json:"mode"`
-	Carrier    string        `json:"carrier"`
-	SrcDevice  string        `json:"src_device"`
-	DstDevice  string        `json:"dst_device"`
-	InPort     int           `json:"in_port"`
-	OutPort    int           `json:"out_port"`
-	TargetAddr string        `json:"target_addr,omitempty"`
-	NodeOnline bool          `json:"node_online"` // Control-plane API reachability.
-	Sample     ChannelSample `json:"sample"`
-	Host       HostSample    `json:"host"`
+	Role        string        `json:"role"` // primary, backup, single
+	NodeID      string        `json:"node_id"`
+	NodeName    string        `json:"node_name"`
+	ChannelID   string        `json:"channel_id"`
+	Mode        ChannelMode   `json:"mode"`
+	Carrier     string        `json:"carrier"`
+	SrcDevice   string        `json:"src_device"`
+	DstDevice   string        `json:"dst_device"`
+	InPort      int           `json:"in_port"`
+	OutPort     int           `json:"out_port"`
+	TargetAddr  string        `json:"target_addr,omitempty"`
+	NodeOnline  bool          `json:"node_online"` // Control-plane API reachability.
+	ClockSkewMs *int64        `json:"clock_skew_ms,omitempty"`
+	Sample      ChannelSample `json:"sample"`
+	Host        HostSample    `json:"host"`
 }
 
 // SignalGroupLiveView is the top-level card shown in the bidirectional overview & timeline header.
 type SignalGroupLiveView struct {
+	PeerRevision     uint64         `json:"peer_revision,omitempty"`
 	ID               string         `json:"id"`
 	Name             string         `json:"name"`
 	Direction        Direction      `json:"direction"`

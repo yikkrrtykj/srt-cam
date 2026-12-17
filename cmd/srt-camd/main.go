@@ -120,7 +120,7 @@ func main() {
 		if *cfgPath != "" {
 			diskCfg, err := config.LoadNodeConfig(*cfgPath)
 			if err != nil {
-				diskCfg = cfg
+				return err
 			}
 			diskCfg.Feishu = feishu
 			diskCfg.Thresholds = th
@@ -136,7 +136,7 @@ func main() {
 		if *cfgPath != "" {
 			diskCfg, err := config.LoadNodeConfig(*cfgPath)
 			if err != nil {
-				diskCfg = cfg
+				return err
 			}
 			diskCfg.DisplayName = displayName
 			diskCfg.Region = region
@@ -247,8 +247,7 @@ func runCycle(
 	_ = store.InsertSamples(ctx, localStatus.Host, samples)
 
 	clusterMgr.PollPeers(ctx, sheet)
-	allNodes := clusterMgr.SnapshotAll(localStatus)
-	ov := srv.UpdateSnapshot(localStatus, allNodes, sheet)
+	ov := srv.UpdateSnapshot(localStatus, sheet)
 
 	primaryHealthy := clusterMgr.CheckPrimaryHealthy(ctx)
 	alertMgr.Evaluate(ctx, time.Now(), sheet.EventName, ov.Groups, primaryHealthy)

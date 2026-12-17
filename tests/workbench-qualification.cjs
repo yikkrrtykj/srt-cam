@@ -166,6 +166,17 @@ function historyPoint(sample, name) {
       group_drop_samples: 4, group_drop_pkts: 25, ts_observed_samples: 0 };
     history.ingest_evidence = { ...evidence };
     history.egress_evidence = { ...evidence };
+  } else if (name === "history-reconnect" || name === "history-invalid-counters") {
+    const idle = name === "history-reconnect";
+    Object.assign(sample, {
+      src_protocol_packets: idle ? 37509 : 1000, src_packets: idle ? 37509 : 1000,
+      src_bytes: idle ? 50920000 : 1316000, src_lost: idle ? 237 : 14, src_retrans: idle ? 307 : 2,
+      dst_protocol_packets: 36560, dst_packets: 36560, dst_bytes: 49720000, dst_lost: 0, dst_retrans: 0,
+    });
+    Object.assign(history.ingest_evidence, { single_samples: 3, comparable_samples: 3, idle_samples: idle ? 1 : 0,
+      single_lost: sample.src_lost, single_retrans: sample.src_retrans });
+    Object.assign(history.egress_evidence, { single_samples: 3, comparable_samples: 3, idle_samples: 1,
+      single_lost: 0, single_retrans: 0 });
   } else if (name === "history-mixed") {
     sample.protocol_counters_version = 0;
     Object.assign(history.ingest_evidence, {

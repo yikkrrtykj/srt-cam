@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"slices"
+	"sync"
 	"time"
 
 	"github.com/yikkrrtykj/srt-cam/internal/model"
@@ -58,8 +60,22 @@ type historyKey struct {
 
 type historyWorker struct {
 	requests chan map[historyKey]int64
+	demand   chan historyDemand
 	cancel   context.CancelFunc
 	done     chan struct{}
+
+	// In worker order, at most one running and one queued cold fill. Readers
+	// share completion, never the original request's range or snapshot.
+	mu    sync.Mutex
+	fills []historyDemand
+}
+
+type historyDemand struct {
+	key              historyKey
+	from, to, bucket int64
+	refresh          []int64
+	deadline         time.Time
+	done             chan struct{}
 }
 
 func historyLookback(bucket int64) int64 {
@@ -75,7 +91,11 @@ func historyLookback(bucket int64) int64 {
 
 func (s *Store) startHistoryWorker() {
 	ctx, cancel := context.WithCancel(context.Background())
-	h := &historyWorker{requests: make(chan map[historyKey]int64, 1), cancel: cancel, done: make(chan struct{})}
+	h := &historyWorker{
+		requests: make(chan map[historyKey]int64, 1),
+		demand:   make(chan historyDemand, 1),
+		cancel:   cancel, done: make(chan struct{}),
+	}
 	s.history = h
 	go func() {
 		defer close(h.done)
@@ -86,6 +106,8 @@ func (s *Store) startHistoryWorker() {
 			select {
 			case <-ctx.Done():
 				return
+			case job := <-h.demand:
+				s.fillRequestedHistory(ctx, job)
 			case batch := <-h.requests:
 				for key, latest := range batch {
 					if latest < last[key]+30 {
@@ -108,6 +130,46 @@ func (s *Store) startHistoryWorker() {
 			}
 		}
 	}()
+}
+
+// One worker, one queued request. A cold peer may time out before the first
+// fill completes. Keep the bounded fill useful for the next reader, but never
+// retain a request's snapshot or a reader connection while waiting.
+func (s *Store) fillRequestedHistory(ctx context.Context, job historyDemand) {
+	defer s.history.finishDemand(job)
+	ctx, cancel := context.WithDeadline(ctx, job.deadline)
+	defer cancel()
+	// A failed or interrupted fill is safe: the new read snapshot below uses
+	// raw observations for every missing bucket.
+	if len(job.refresh) > 0 {
+		// Only complete, already cached buckets can be upgraded. Recompute
+		// nearby obsolete records together, with the usual revision guard.
+		for len(job.refresh) > 0 {
+			first := job.refresh[0]
+			n := 1
+			for n < len(job.refresh) && job.refresh[n] < first+historyBatchSize*job.bucket {
+				n++
+			}
+			if err := s.warmHistoryBatch(ctx, job.key, first, job.refresh[n-1], job.bucket, true); err != nil {
+				return
+			}
+			job.refresh = job.refresh[n:]
+		}
+		return
+	}
+	_ = s.warmHistory(ctx, job.key, job.from, job.to, job.bucket, 0)
+}
+
+func (h *historyWorker) finishDemand(job historyDemand) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for i, active := range h.fills {
+		if active.done == job.done {
+			h.fills = slices.Delete(h.fills, i, i+1)
+			break
+		}
+	}
+	close(job.done)
 }
 
 func (s *Store) queueHistoryWarm(samples []model.ChannelSample) {
@@ -142,24 +204,105 @@ func fullHistoryBuckets(from, to, bucket int64) (int64, int64) {
 	return first, last
 }
 
+// Never enqueue arbitrary old or future windows. A newly started channel may
+// have hours of empty space before its first sample; that is not a cold cache.
+func (s *Store) requestHistoryFill(ctx context.Context, tx *sql.Tx, job historyDemand, covered int) *historyDemand {
+	lookback := historyLookback(job.bucket)
+	now := time.Now()
+	h := s.history
+	if h == nil || lookback == 0 || job.to-job.from > lookback || job.from < now.Unix()-2*lookback ||
+		job.to > now.Unix()+2 {
+		return nil
+	}
+	start := s.db.Stats().InUse == 0
+	if len(job.refresh) == 0 {
+		first, last := fullHistoryBuckets(job.from, job.to, job.bucket)
+		total := (last-first)/job.bucket + 1
+		if lookback != 86400 || total-int64(covered) < 64 {
+			return nil
+		}
+		start = start && int64(covered)*2 < total
+		if start {
+			var earliest int64
+			err := tx.QueryRowContext(ctx, `SELECT ts FROM channel_samples
+WHERE node_id=? AND channel_id=? AND ts BETWEEN ? AND ? ORDER BY ts LIMIT 1`,
+				job.key.node, job.key.channel, first, last+job.bucket-1).Scan(&earliest)
+			start = err == nil && (last-earliest+earliest%job.bucket)/job.bucket+1-int64(covered) >= 64
+		}
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if ctx.Err() != nil {
+		return nil
+	}
+	// Two viewers can open a day a few seconds apart. A matching fill can
+	// already be writing or more than half complete. Joining it needs no
+	// additional writer slot and must not extend its original deadline.
+	if len(job.refresh) == 0 {
+		near := func(a, b int64) bool { return a >= b-job.bucket && a <= b+job.bucket }
+		for _, active := range h.fills {
+			if active.key == job.key && active.bucket == job.bucket && time.Now().Before(active.deadline) &&
+				near(active.from, job.from) && near(active.to, job.to) {
+				return &active
+			}
+		}
+	}
+	if !start || s.db.Stats().InUse != 0 {
+		return nil
+	}
+	job.deadline = now.Add(12 * time.Second)
+	job.done = make(chan struct{})
+	select {
+	case h.demand <- job:
+		if len(job.refresh) == 0 {
+			h.fills = append(h.fills, job)
+		}
+		return &job
+	default:
+		return nil
+	}
+}
+
 func (s *Store) queryHistoryRollups(ctx context.Context, node, channel string, from, to, bucket int64) ([]model.ChannelSample, error) {
 	first, last := fullHistoryBuckets(from, to, bucket)
 	if first > last {
 		return queryChannelInterval(ctx, s.reader, node, channel, from, to, bucket, historyBucketsSQL)
 	}
+	key := historyKey{node, channel}
 	tx, err := s.reader.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
-	defer tx.Rollback()
-	covered, err := readHistoryRollups(ctx, tx, historyKey{node, channel}, first, last, bucket)
+	covered, refresh, err := readHistoryRollups(ctx, tx, key, first, last, bucket)
 	if err != nil {
+		tx.Rollback()
 		return nil, err
 	}
-	if len(covered)*2 < int((last-first)/bucket+1) {
-		// One indexed range scan is cheaper on an empty or sparse cache.
-		return queryChannelInterval(ctx, tx, node, channel, from, to, bucket, historyBucketsSQL)
+	if job := s.requestHistoryFill(ctx, tx, historyDemand{key: key, from: from, to: to, bucket: bucket, refresh: refresh}, len(covered)); job != nil {
+		if err := tx.Rollback(); err != nil {
+			return nil, err
+		}
+		covered = nil
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-s.history.done:
+			return nil, context.Canceled
+		case <-job.done:
+		case <-time.After(time.Until(job.deadline)):
+		}
+		// Re-open once. Raw gaps and valid rollups must share this snapshot.
+		tx, err = s.reader.BeginTx(ctx, nil)
+		if err != nil {
+			return nil, err
+		}
+		covered, _, err = readHistoryRollups(ctx, tx, key, first, last, bucket)
+		if err != nil {
+			tx.Rollback()
+			return nil, err
+		}
 	}
+	defer tx.Rollback()
 	missingRuns, expected := 0, first
 	for _, entry := range covered {
 		if entry.start != expected {
@@ -170,7 +313,7 @@ func (s *Store) queryHistoryRollups(ctx context.Context, node, channel string, f
 	if missingRuns > 8 {
 		return queryChannelInterval(ctx, tx, node, channel, from, to, bucket, historyBucketsSQL)
 	}
-	var result []model.ChannelSample
+	result := make([]model.ChannelSample, 0, len(covered)+2)
 	cursor := from
 	for _, entry := range covered {
 		if entry.start > cursor {
@@ -180,13 +323,8 @@ func (s *Store) queryHistoryRollups(ctx context.Context, node, channel string, f
 			}
 			result = append(result, missed...)
 		}
-		if entry.data != nil {
-			var sample model.ChannelSample
-			if err := json.Unmarshal(entry.data, &sample); err != nil || sample.Timestamp != entry.start {
-				// The raw history remains usable even if a derived record is damaged.
-				return queryChannelInterval(ctx, tx, node, channel, from, to, bucket, historyBucketsSQL)
-			}
-			result = append(result, sample)
+		if entry.point != nil {
+			result = append(result, *entry.point)
 		}
 		cursor = entry.start + bucket
 	}
@@ -200,30 +338,66 @@ func (s *Store) queryHistoryRollups(ctx context.Context, node, channel string, f
 	return result, nil
 }
 
+func needsIdleEvidence(sample *model.ChannelSample) bool {
+	b := sample.TimelineBucket
+	if sample.ProtocolCountersVersion != 1 || b == nil || b.NativeSamples != b.Samples {
+		return false
+	}
+	missing := func(e model.TimelineLegEvidence) bool {
+		return e.GroupSamples == 0 && e.ComparableSamples < b.Samples && e.IdleSamples == nil
+	}
+	return missing(b.IngestEvidence) || missing(b.EgressEvidence)
+}
+
 type historyRollup struct {
 	start int64
 	data  []byte
 }
 
-func readHistoryRollups(ctx context.Context, reader timelineReader, key historyKey, first, last, bucket int64) ([]historyRollup, error) {
+type historyPoint struct {
+	start int64
+	point *model.ChannelSample
+}
+
+func readHistoryRollups(ctx context.Context, reader timelineReader, key historyKey, first, last, bucket int64) ([]historyPoint, []int64, error) {
 	rows, err := reader.QueryContext(ctx, `
 SELECT bucket_ts, sample_json FROM history_rollup_v1
 WHERE node_id = ? AND channel_id = ? AND bucket_seconds = ? AND bucket_ts BETWEEN ? AND ?
 ORDER BY bucket_ts`, key.node, key.channel, bucket, first, last)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer rows.Close()
-	var out []historyRollup
+	var out []historyPoint
+	var refresh []int64
 	for rows.Next() {
-		var entry historyRollup
-		if err := rows.Scan(&entry.start, &entry.data); err != nil {
-			return nil, err
+		var entry historyPoint
+		var data sql.RawBytes
+		if err := rows.Scan(&entry.start, &data); err != nil {
+			return nil, nil, err
+		}
+		if entry.start%bucket != 0 {
+			continue
+		}
+		if data != nil {
+			p := new(model.ChannelSample)
+			// A damaged or older ambiguous aggregate is a gap. Classify all
+			// gaps before running SQL and only repair from the original samples.
+			if json.Unmarshal(data, p) != nil || p.Timestamp != entry.start || p.NodeID != key.node ||
+				p.ChannelID != key.channel || p.TimelineBucket == nil || p.TimelineBucket.Samples <= 0 ||
+				p.TimelineBucket.LatestTS < entry.start || p.TimelineBucket.LatestTS >= entry.start+bucket ||
+				needsIdleEvidence(p) {
+				refresh = append(refresh, entry.start)
+				continue
+			}
+			entry.point = p
 		}
 		out = append(out, entry)
 	}
-	return out, rows.Err()
+	return out, refresh, rows.Err()
 }
+
+const historyBatchSize = 32
 
 var errHistoryChanged = errors.New("history changed during rollup")
 
@@ -243,11 +417,18 @@ WHERE node_id = ? AND channel_id = ? AND ts BETWEEN ? AND ?`, key.node, key.chan
 	if err != nil {
 		return err
 	}
-	const perBatch = 32
 	fillMissing := func(from, to int64) error {
-		for cursor := from; cursor <= to; cursor += perBatch * bucket {
-			end := min(to, cursor+(perBatch-1)*bucket)
-			if err := s.warmHistoryBatch(ctx, key, cursor, end, bucket); err != nil {
+		for cursor := from; cursor <= to; cursor += historyBatchSize * bucket {
+			// Give a requested day priority between background batches.
+			if delay > 0 && s.history != nil {
+				select {
+				case job := <-s.history.demand:
+					s.fillRequestedHistory(ctx, job)
+				default:
+				}
+			}
+			end := min(to, cursor+(historyBatchSize-1)*bucket)
+			if err := s.warmHistoryBatch(ctx, key, cursor, end, bucket, false); err != nil {
 				return err
 			}
 			if delay > 0 {
@@ -272,13 +453,24 @@ WHERE node_id = ? AND channel_id = ? AND ts BETWEEN ? AND ?`, key.node, key.chan
 	}
 	// Cap each resolution independently, including small buckets, without
 	// changing raw retention or keeping a long transaction open.
+	ctx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
+	defer cancel()
 	_, err = s.db.ExecContext(ctx, `DELETE FROM history_rollup_v1
 WHERE node_id = ? AND channel_id = ? AND bucket_seconds = ? AND bucket_ts < ?`,
 		key.node, key.channel, bucket, max(0, to-2*historyLookback(bucket)))
 	return err
 }
 
-func (s *Store) warmHistoryBatch(ctx context.Context, key historyKey, first, last, bucket int64) error {
+func (s *Store) warmHistoryBatch(ctx context.Context, key historyKey, first, last, bucket int64, refresh bool) error {
+	err := s.writeHistoryBatch(ctx, key, first, last, bucket, refresh)
+	if err == errHistoryChanged {
+		// Retry once against a new snapshot after a live collector commit.
+		err = s.writeHistoryBatch(ctx, key, first, last, bucket, refresh)
+	}
+	return err
+}
+
+func (s *Store) writeHistoryBatch(ctx context.Context, key historyKey, first, last, bucket int64, refresh bool) error {
 	tx, err := s.reader.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -288,9 +480,20 @@ func (s *Store) warmHistoryBatch(ctx context.Context, key historyKey, first, las
 	if err := tx.QueryRowContext(ctx, historyRevisionSQL).Scan(&revision); err != nil {
 		return err
 	}
-	existing, err := readHistoryRollupStarts(ctx, tx, key, first, last, bucket)
-	if err != nil || len(existing) == int((last-first)/bucket+1) {
-		return err
+	var existing []int64
+	if refresh {
+		// A queued, overlapping range may already have been upgraded while
+		// this request waited. Only replace the part that still needs proof.
+		_, obsolete, err := readHistoryRollups(ctx, tx, key, first, last, bucket)
+		if err != nil || len(obsolete) == 0 {
+			return err
+		}
+		first, last = obsolete[0], obsolete[len(obsolete)-1]
+	} else {
+		existing, err = readHistoryRollupStarts(ctx, tx, key, first, last, bucket)
+		if err != nil || len(existing) == int((last-first)/bucket+1) {
+			return err
+		}
 	}
 	// Existing entries are valid in this read snapshot. Only build contiguous
 	// runs of missing buckets to keep incremental background work small.
@@ -330,6 +533,10 @@ func (s *Store) warmHistoryBatch(ctx context.Context, key historyKey, first, las
 	if err := tx.Rollback(); err != nil {
 		return err
 	}
+	// Rollups are disposable. Back off promptly if the collector owns the
+	// writer, even when it took the connection during the read phase.
+	ctx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
+	defer cancel()
 	w, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -342,7 +549,7 @@ func (s *Store) warmHistoryBatch(ctx context.Context, key historyKey, first, las
 	if current != revision {
 		return errHistoryChanged
 	}
-	stmt, err := w.PrepareContext(ctx, `INSERT OR IGNORE INTO history_rollup_v1
+	stmt, err := w.PrepareContext(ctx, `INSERT OR REPLACE INTO history_rollup_v1
 (node_id, channel_id, bucket_ts, bucket_seconds, sample_json) VALUES (?,?,?,?,?)`)
 	if err != nil {
 		return err

@@ -150,7 +150,7 @@ async function verifyFont(page) {
   const {nodeId} = await cdp.send("DOM.querySelector", {nodeId:root.nodeId,selector:'[data-testid="network-ingress"] header span'});
   assert.ok(nodeId, "SRT direction Chinese label is available for font audit");
   const {fonts} = await cdp.send("CSS.getPlatformFontsForNode", {nodeId});
-  assert.ok(fonts.some(f => /CJK|WenQuanYi|Microsoft YaHei|SimSun/i.test(f.familyName) && f.glyphCount >= 2), JSON.stringify(fonts));
+  assert.ok(fonts.some(f => /CJK|Noto Sans SC|WenQuanYi|Microsoft YaHei|SimSun/i.test(f.familyName) && f.glyphCount >= 2), JSON.stringify(fonts));
   await cdp.detach();
   return fonts;
 }
@@ -166,7 +166,7 @@ async function run() {
   const browser = await chromium.launch({channel:"chrome",headless:true});
   try {
     const sizes = [[1920,1080],[2560,1440],[1280,720],[390,860]];
-    let fonts, positions, diagBarHeight;
+    let fonts, positions;
     for (const [width,height] of sizes) {
       const page = await browser.newPage({viewport:{width,height}});
       await scenario(page,ov,group,leg,"normal");
@@ -177,6 +177,8 @@ async function run() {
       await textMatches(page.getByTestId("network-ingress"), "385");
       assert.equal(await page.getByTestId("mpeg-ts").count(), 0, "MPEG-TS must be hidden from main view");
       await page.getByTestId("transmission-charts").locator("canvas").first().waitFor();
+      assert.equal(await page.getByTestId("fault-diagnostics").count(), 0);
+      assert.equal(await page.getByText("Fault Diagnostics", { exact: true }).count(), 0);
       assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth <= window.innerWidth+1));
       if(width===1920) {
         fonts = await verifyFont(page);
@@ -186,9 +188,9 @@ async function run() {
           assert.ok(box && box.y >= 0 && box.y+box.height <= height, id+" extends past first screen: "+JSON.stringify(box));
           positions[id] = box;
         }
-        const diagBox = await page.getByTestId("fault-diagnostics").boundingBox();
-        assert.ok(diagBox && diagBox.height <= 44, "Collapsed Fault Diagnostics must be a compact single row: "+JSON.stringify(diagBox));
-        diagBarHeight = diagBox.height;
+        assert.equal(await page.getByTestId("fault-diagnostics-toggle").count(), 0);
+        assert.ok(Math.max(...Object.values(positions).map(box=>box.y)) -
+          Math.min(...Object.values(positions).map(box=>box.y)) <= 1, "live statistics must occupy one row");
 
         const charts = page.getByTestId("transmission-charts");
         const dirSwitch = charts.getByTestId("chart-direction-switch");
@@ -239,22 +241,16 @@ async function run() {
       await workbench(page,candidate);
       assert.equal(await page.getByTestId("mpeg-ts").count(), 0, mode+": MPEG-TS hidden from main view");
       const findings=page.getByTestId("fault-diagnostics");
-      const collapsedBox = await findings.boundingBox();
-      assert.ok(collapsedBox && Math.abs(collapsedBox.height - diagBarHeight) <= 1, mode+" collapsed Fault Diagnostics height drifted: "+collapsedBox?.height+" vs "+diagBarHeight);
       await textMatches(page.getByTestId("relay-received"), /[\d,]{4,}/);
-      const toggle = page.getByTestId("fault-diagnostics-toggle");
-      if(mode==="both-rtt") {
-        await toggle.click();
-        await textMatches(findings,"Input RTT Elevated");
-        await textMatches(findings,"Output RTT Elevated");
-      }
-      if(mode==="relay-output") {
-        await toggle.click();
-        await textMatches(findings,"Application I/O Error");
-        await textMatches(findings,"Output RTT Elevated");
-      }
+      assert.equal(await findings.count(), 0, mode);
+      if (mode==="partial") await textMatches(page.getByTestId("network-egress"), "观测不全");
+      const liveBounds = await page.getByTestId("selected-bounds").innerText();
+      await page.getByRole("tab",{name:"Diagnostics"}).click();
+      await page.getByTestId("technical-diagnostics").getByTestId("fault-diagnostics").waitFor();
+      assert.equal(await page.getByTestId("selected-bounds").innerText(), liveBounds);
+      if(mode==="both-rtt") {await textMatches(findings,"Input RTT Elevated");await textMatches(findings,"Output RTT Elevated");}
+      if(mode==="relay-output") {await textMatches(findings,"Application I/O Error");await textMatches(findings,"Output RTT Elevated");}
       if(mode==="history-recovered") {
-        await toggle.click();
         await textMatches(findings,"Input Transport Interruption");
         await textMatches(findings,"Output Transport Interruption");
         await textMatches(findings,"Relay Interruption");
@@ -276,29 +272,23 @@ async function run() {
       if(mode==="one-sided-ts") {
         await page.getByRole("tab",{name:"Diagnostics"}).click();
         await page.getByTestId("technical-diagnostics").waitFor();
+        await textMatches(page.getByTestId("egress-ts"), /^N\/A$/);
         await textMatches(page.getByTestId("ts-partial-data"),"Output MPEG-TS 暂无观测");
         await page.getByRole("tab",{name:"实时监看"}).click();
       }
       if(mode==="bonding") {
-        await toggle.click();
         await textMatches(findings,"Bonding Path Degradation");
         await textMatches(findings,"Input Group Drops");
       }
-      if(mode==="diagnostics") {
-        await page.getByRole("tab",{name:"Diagnostics"}).click();
-        await page.getByTestId("technical-diagnostics").waitFor();
-      }
       if(mode==="history-failure" || mode==="leg-failure") {
         const retained = await page.getByTestId("selected-bounds").innerText();
-        await toggle.click();
         await textMatches(findings,"Input RTT Elevated");
         await textMatches(findings,"Output Network Degradation");
+        await page.getByRole("tab",{name:"实时监看"}).click();
         await page.clock.fastForward(60_500);
-        await textMatches(page.getByTestId("history-failed"),"上次成功数据");
+        await textMatches(page.getByTestId("transmission-charts").getByTestId("history-failed"),"上次成功数据");
         assert.equal(await page.getByTestId("selected-bounds").innerText(),retained);
-        await textMatches(findings,"Input RTT Elevated");
-        await textMatches(findings,"Output Network Degradation");
-        assert.equal(await page.getByTestId("full-health").count(),0);
+        assert.equal(await findings.count(), 0);
       }
       await page.screenshot({path:join(out,mode+".png"),fullPage:true});
       if (mode==="history-failure" || mode==="leg-failure") {
@@ -306,6 +296,9 @@ async function run() {
         await page.getByRole("tab",{name:"Diagnostics"}).click();
         await textMatches(page.getByTestId("history-failed"),"上次成功数据");
         assert.equal(await page.getByTestId("selected-bounds").innerText(),retained);
+        await textMatches(findings,"Input RTT Elevated");
+        await textMatches(findings,"Output Network Degradation");
+        assert.equal(await page.getByTestId("full-health").count(),0);
         await textMatches(page.getByTestId("relay-coverage")," – ");
         await page.screenshot({path:join(out,mode+"-diagnostics.png"),fullPage:true});
       }

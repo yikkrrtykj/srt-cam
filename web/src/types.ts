@@ -126,6 +126,7 @@ export interface ConnectionCounts {
 export interface TimelineLegEvidence {
   single_samples: number;
   comparable_samples: number;
+  idle_samples?: number;
   group_samples: number;
   group_drop_samples: number;
   group_drop_pkts?: number | null;
@@ -349,11 +350,13 @@ export interface LegLiveView {
   out_port: number;
   target_addr?: string;
   node_online: boolean;
+  clock_skew_ms?: number;
   sample: ChannelSample;
   host: HostSample;
 }
 
 export interface SignalGroupLiveView {
+  peer_revision?: number;
   id: string;
   name: string;
   direction: Direction;
@@ -406,6 +409,7 @@ export interface LegTimeline {
   samples: ChannelSample[];
   host: HostSample[];
   error?: string;
+  retryable?: boolean;
 }
 
 export interface GroupTimelineResponse {
@@ -500,7 +504,6 @@ export interface LocalNodeView {
   display_name: string;
   region: string;
   public_ip: string;
-  cluster_token: string;
 }
 
 export interface PeerNodeView {

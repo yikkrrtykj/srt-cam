@@ -17,6 +17,16 @@ import type {
   SignalGroupLiveView,
 } from "./types";
 
+class RequestError extends Error {
+  readonly transient: boolean;
+
+  constructor(message: string, response: Response) {
+    super(message);
+    this.transient = !response.headers.has("Retry-After") &&
+      [408, 429, 500, 502, 503, 504].includes(response.status);
+  }
+}
+
 async function reqJSON<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     credentials: "same-origin",
@@ -29,37 +39,104 @@ async function reqJSON<T>(url: string, init?: RequestInit): Promise<T> {
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     const msg = (data as { error?: string }).error || `请求失败 (HTTP ${res.status})`;
-    throw new Error(msg);
+    throw new RequestError(msg, res);
   }
   return data as T;
 }
 
 const timelineCache = new Map<string, { data: GroupTimelineResponse; fetchedAt: number }>();
 
+export function timelineRoutes(legs: { node_id: string; channel_id: string; role: string }[], peerRevision = 0) {
+  return JSON.stringify([peerRevision, legs.map(l => [l.node_id, l.channel_id, l.role])]);
+}
+
+export function matchesTimelineGroup(data: GroupTimelineResponse, groupId: string, routes: string) {
+  return data.group?.id === groupId && Array.isArray(data.group.legs) &&
+    timelineRoutes(data.group.legs, data.live_group?.peer_revision) === routes;
+}
+
 export function getCachedTimeline(
   groupId: string,
   spanSec: number,
-  maxAgeMs = 15000
+  maxAgeMs = 15000,
+  routes?: string
 ): GroupTimelineResponse | null {
   const hit = timelineCache.get(`${groupId}:${spanSec}`);
   if (!hit) return null;
   if (Date.now() - hit.fetchedAt > maxAgeMs) return null;
+  if (routes && timelineRoutes(hit.data.legs.map(l => l.leg), hit.data.live_group?.peer_revision) !== routes) return null;
   return hit.data;
 }
 
 export function setCachedTimeline(
   groupId: string,
   spanSec: number,
-  data: GroupTimelineResponse
+  data: GroupTimelineResponse,
+  liveUpdate = false
 ): void {
   if (data.legs.some(leg => leg.error)) return;
   const key = groupId + ":" + spanSec;
+  // SSE can extend an existing series but cannot refresh its SQL age.
+  const fetchedAt = liveUpdate ? timelineCache.get(key)?.fetchedAt : Date.now();
+  if (fetchedAt === undefined) return;
   timelineCache.delete(key);
-  timelineCache.set(key, { data, fetchedAt: Date.now() });
+  timelineCache.set(key, { data, fetchedAt });
   if (timelineCache.size > 16) {
     const oldest = timelineCache.keys().next().value;
     if (oldest !== undefined) timelineCache.delete(oldest);
   }
+}
+
+function retryDelay(ms: number, signal: AbortSignal) {
+  return new Promise<void>((resolve, reject) => {
+    signal.throwIfAborted();
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", abort);
+      resolve();
+    }, ms);
+    function abort() {
+      clearTimeout(timer);
+      reject(signal.reason);
+    }
+    signal.addEventListener("abort", abort, { once: true });
+  });
+}
+
+// Keep the successful legs, events and exact original bounds. Only the server
+// can mark a remote failure transient. Old nodes and permanent errors opt out.
+async function recoverTimeline(url: string, initial: GroupTimelineResponse, signal: AbortSignal,
+  onPartial: (data: GroupTimelineResponse) => void) {
+  let data = initial;
+  for (const delay of [2000, 5000, 10000]) {
+    if (!data.legs.some(l => l.error && l.retryable)) break;
+    signal.throwIfAborted();
+    onPartial(data);
+    await retryDelay(delay, signal);
+    const legs = await Promise.all(data.legs.map(async entry => {
+      if (!entry.error || !entry.retryable) return entry;
+      const { node_id, channel_id, role } = entry.leg;
+      const q = new URLSearchParams({ retry_node: node_id, retry_channel: channel_id });
+      let next: GroupTimelineResponse;
+      try {
+        next = await reqJSON<GroupTimelineResponse>(url + "&" + q, { signal });
+      } catch (error) {
+        signal.throwIfAborted();
+        // Network interruption or a transient reverse-proxy failure uses
+        // the same remaining budget. Never restart the entire group query.
+        if (error instanceof TypeError || (error instanceof RequestError && error.transient)) return entry;
+        return { ...entry, retryable: false };
+      }
+      const route = next?.legs?.[0];
+      if (next?.group?.id === initial.group.id && next.from_ts === initial.from_ts && next.to_ts === initial.to_ts &&
+        next.live_group?.peer_revision === initial.live_group?.peer_revision && next.legs?.length === 1 &&
+        route?.leg?.node_id === node_id && route.leg.channel_id === channel_id && route.leg.role === role &&
+        Array.isArray(route.samples) && Array.isArray(route.host)) return route;
+      return { ...entry, retryable: false };
+    }));
+    signal.throwIfAborted();
+    data = { ...data, legs };
+  }
+  return data;
 }
 
 export const api = {
@@ -75,20 +152,31 @@ export const api = {
     groupId: string,
     fromTS: number,
     toTS: number,
-    opts?: { signal?: AbortSignal; bypassCache?: boolean; exactRange?: boolean }
+    opts?: {
+      signal?: AbortSignal;
+      bypassCache?: boolean;
+      exactRange?: boolean;
+      routes?: string;
+      onPartial?: (data: GroupTimelineResponse) => void;
+    }
   ) => {
     const spanSec = Math.max(0, toTS - fromTS);
     const nowSec = Math.floor(Date.now() / 1000);
     const isRelativeRecent = !opts?.exactRange && Math.abs(nowSec - toTS) <= 15;
     if (!opts?.bypassCache && isRelativeRecent) {
-      const cached = getCachedTimeline(groupId, spanSec, 4000);
+      const cached = getCachedTimeline(groupId, spanSec, 4000, opts?.routes);
       if (cached) return cached;
     }
-    const res = await reqJSON<GroupTimelineResponse>(
-      `/api/v1/timeline/${encodeURIComponent(groupId)}?from=${fromTS}&to=${toTS}`,
-      opts?.signal ? { signal: opts.signal } : undefined
-    );
-    if (isRelativeRecent) {
+    const url = `/api/v1/timeline/${encodeURIComponent(groupId)}?from=${fromTS}&to=${toTS}`;
+    let res = await reqJSON<GroupTimelineResponse>(url, { signal: opts?.signal });
+    if (opts?.routes && !matchesTimelineGroup(res, groupId, opts.routes)) {
+      throw new Error("线路配置已变化，请重新加载历史");
+    }
+    if (opts?.signal && opts.onPartial) {
+      res = await recoverTimeline(url, res, opts.signal, opts.onPartial);
+    }
+    opts?.signal?.throwIfAborted();
+    if (isRelativeRecent && Math.abs(Math.floor(Date.now() / 1000) - toTS) <= 15) {
       setCachedTimeline(groupId, spanSec, res);
     }
     return res;
@@ -127,9 +215,10 @@ export const api = {
         body: JSON.stringify({ confirm_channel_id: confirmChannelId }),
       }
     ),
-  channelLogs: (nodeId: string, channelId: string, tail: number, hideStats: boolean) =>
+  channelLogs: (nodeId: string, channelId: string, tail: number, hideStats: boolean, signal?: AbortSignal) =>
     reqJSON<ChannelLogsResponse>(
-      `/api/v1/channels/${encodeURIComponent(nodeId)}/${encodeURIComponent(channelId)}/logs?tail=${tail}&hide_stats=${hideStats ? "1" : "0"}`
+      `/api/v1/channels/${encodeURIComponent(nodeId)}/${encodeURIComponent(channelId)}/logs?tail=${tail}&hide_stats=${hideStats ? "1" : "0"}`,
+      { signal }
     ),
   auditLogs: () => reqJSON<{ entries: AuditEntry[] }>("/api/v1/audit"),
   getAlertConfig: () => reqJSON<AlertConfigView>("/api/v1/alerts/config"),
@@ -202,7 +291,7 @@ function formatAudioChannelsLabel(ch?: string): string {
   return ch!.trim();
 }
 
-function compactResolution(res?: string): string {
+export function compactResolution(res?: string): string {
   const v = (res || "").trim().toLowerCase();
   if (v === "3840x2160") return "4K";
   if (v === "1920x1080") return "1080p";
@@ -387,32 +476,43 @@ export function formatAudioSummary(leg?: LegLiveView): {
 export interface ChannelLossSummary {
   text: string;
   tone: BroadcastTone;
-  lost: number;
-  drops: number;
   detail: string;
 }
 
+export function directionLoss(leg: LegLiveView, input: boolean) {
+  const s = leg.sample;
+  const status = (input ? s.ingest_stats : s.egress_stats)?.status;
+  const available = leg.node_online && usableNative(s) &&
+    (!status || status === "ok" || status === "unsupported");
+  const m = available ? summarizeProtocol([s], input) : null;
+  const lost = m?.lost ?? null;
+  const drops = m?.singleDropped ?? m?.groupDropped ?? null;
+  // A missing packet counter must not turn a positive Lost count into a synthetic 100%.
+  const packets = input ? s.src_protocol_packets : s.dst_protocol_packets;
+  const denominator = (packets ?? 0) > 0 ? m?.denominator ?? null : null;
+  const percent = (value: number | null) =>
+    denominator != null && value != null ? relayPercent(value, denominator) : "N/A";
+  const direction = input ? "Input" : "Output";
+  const detail = `${direction} 检测丢失 ${lost ?? "N/A"} 包 (${percent(lost)}) · 最终弃包 ${drops ?? "N/A"} 包`;
+  const tone: BroadcastTone = drops ? "crit" : lost ? "warn" : denominator && lost === 0 ? "ok" : "idle";
+  return { direction, lost, drops, denominator, percent, detail, tone, group: m?.groupDropped != null };
+}
+
+// Single-route tiles retain the V4.0.4 priority. Never add counters from opposite directions.
 export function channelLossSummary(leg?: LegLiveView): ChannelLossSummary {
-  if (!leg?.node_online || !usableNative(leg.sample)) {
-    return { text: "N/A", tone: "idle", lost: 0, drops: 0, detail: "管理遥测不可达或媒体统计未经验证" };
-  }
-  const pair = [summarizeProtocol([leg.sample], true), summarizeProtocol([leg.sample], false)];
-  const pct = (n: number | null, denominator: number | null) =>
-    n != null && denominator != null ? relayPercent(n, denominator) : "N/A";
-  const directions = pair.map((m, i) => ({ ...m, direction: i === 0 ? "Input" : "Output" }));
-  const detail = directions.map(m => [m.direction, "Lost " + (m.lost ?? "N/A"), pct(m.lost, m.denominator),
-    "Dropped " + (m.singleDropped ?? "N/A"), pct(m.singleDropped, m.denominator),
-    ...(m.groupDropped != null ? ["Group Drops " + m.groupDropped] : [])].join(" ")).join(" · ");
-  const lost = pair.reduce((n, m) => n + (m.lost ?? 0), 0);
-  const drops = pair.reduce((n, m) => n + (m.singleDropped ?? 0) + (m.groupDropped ?? 0), 0);
-  const groupDrop = directions.find(m => (m.groupDropped ?? 0) > 0);
-  if (groupDrop) return { text: groupDrop.direction + " Group " + groupDrop.groupDropped, tone: "crit", lost, drops, detail };
-  const oneDrop = directions.find(m => (m.singleDropped ?? 0) > 0);
-  if (oneDrop) return { text: oneDrop.direction + " " + oneDrop.singleDropped + " (" + pct(oneDrop.singleDropped, oneDrop.denominator) + ")", tone: "crit", lost, drops, detail };
-  const worst = directions.reduce((a, b) => (b.lost ?? 0) / (b.denominator ?? 1) > (a.lost ?? 0) / (a.denominator ?? 1) ? b : a);
-  if (lost > 0) return { text: worst.direction + " " + worst.lost + " (" + pct(worst.lost, worst.denominator) + ")", tone: "warn", lost, drops, detail };
-  const known = pair.every(m => m.denominator != null && m.lost === 0);
-  return { text: known ? "0 (0.00%)" : "N/A", tone: known ? "ok" : "idle", lost, drops, detail };
+  if (!leg) return { text: "N/A", tone: "idle", detail: "最近采样 · SRT 统计不可用" };
+  const pair = [directionLoss(leg, true), directionLoss(leg, false)];
+  const detail = "最近采样 · " + pair.map(m => m.detail).join(" · ");
+  const drop = pair.find(m => m.group && m.drops) ?? pair.find(m => m.drops);
+  if (drop) return {
+    text: drop.group ? `${drop.direction} Group ${drop.drops}` : `${drop.direction} ${drop.drops} (${drop.percent(drop.drops)})`,
+    tone: "crit", detail,
+  };
+  const ratio = (m: typeof pair[number]) => m.denominator ? (m.lost ?? 0) / m.denominator : -1;
+  const worst = pair.filter(m => (m.lost ?? 0) > 0).sort((a, b) => ratio(b) - ratio(a))[0];
+  if (worst) return { text: `${worst.direction} ${worst.lost} (${worst.percent(worst.lost)})`, tone: "warn", detail };
+  const known = pair.every(m => m.tone === "ok");
+  return { text: known ? "0 (0.00%)" : "N/A", tone: known ? "ok" : "idle", detail };
 }
 
 export function resolveNodeHost(nodes: { node_id: string; public_ip: string }[], nodeId: string): string {

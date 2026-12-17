@@ -55,7 +55,7 @@ func TestAPIAuthOverviewRestartAndEventSheet(t *testing.T) {
 			"srt-cam1": {NodeID: cfg.NodeID, ChannelID: "srt-cam1", Mode: model.ModeSRTRelay, ProcessState: "running", FaultCode: model.FaultHealthy},
 		},
 	}
-	srv.UpdateSnapshot(local, map[string]model.NodeLiveStatus{cfg.NodeID: local}, evStore.Get())
+	srv.UpdateSnapshot(local, evStore.Get())
 	handler := srv.Handler()
 
 	// Unauthenticated overview must return 401
@@ -275,7 +275,7 @@ func TestAPIAuthOverviewRestartAndEventSheet(t *testing.T) {
 		t.Fatalf("PUT nodes/local = %d %s", recLocal.Code, recLocal.Body.String())
 	}
 
-	reqAddPeer := httptest.NewRequest(http.MethodPost, "/api/v1/nodes/peers", bytes.NewBufferString(`{"node_id":"vps-2","display_name":"香港备节点","region":"HongKong","public_ip":"198.51.100.12","api_url":"http://198.51.100.12:18080/"}`))
+	reqAddPeer := httptest.NewRequest(http.MethodPost, "/api/v1/nodes/peers", bytes.NewBufferString(`{"node_id":"vps-2","display_name":"香港备节点","region":"HongKong","public_ip":"198.51.100.12","api_url":"https://vps2.example.org/","api_token":"peer-secret"}`))
 	reqAddPeer.AddCookie(cookie)
 	recAddPeer := httptest.NewRecorder()
 	handler.ServeHTTP(recAddPeer, reqAddPeer)
@@ -319,7 +319,7 @@ func TestAPIAuthOverviewRestartAndEventSheet(t *testing.T) {
 			"srt-cam1": {NodeID: cfg.NodeID, ChannelID: "srt-cam1", Mode: model.ModeSRTRelay, ProcessState: "running", SrcConnected: true, SrcMbps: 12.5, FaultCode: model.FaultHealthy},
 		},
 	}
-	srv.UpdateSnapshot(localFlowing, map[string]model.NodeLiveStatus{cfg.NodeID: localFlowing}, evStore.Get())
+	srv.UpdateSnapshot(localFlowing, evStore.Get())
 
 	reqStopNoForce := httptest.NewRequest(http.MethodPatch, "/api/v1/signal-groups/cam1/enabled", bytes.NewBufferString(`{"enabled":false,"force":false}`))
 	reqStopNoForce.AddCookie(cookie)
@@ -375,6 +375,7 @@ func TestAPIAuthOverviewRestartAndEventSheet(t *testing.T) {
 	// Peer channel-power endpoint accepts Bearer cluster token
 	reqPeerPow := httptest.NewRequest(http.MethodPost, "/api/peer/channel-power", bytes.NewBufferString(`{"channel_id":"srt-cam1","action":"start","operator":"admin"}`))
 	reqPeerPow.Header.Set("Authorization", "Bearer peer-secret")
+	reqPeerPow.Header.Set(cluster.PeerNodeHeader, cfg.NodeID)
 	recPeerPow := httptest.NewRecorder()
 	handler.ServeHTTP(recPeerPow, reqPeerPow)
 	if recPeerPow.Code != http.StatusOK {
@@ -476,7 +477,7 @@ func TestGzipAndStaticCaching(t *testing.T) {
 	local := model.NodeLiveStatus{NodeID: cfg.NodeID, DisplayName: cfg.DisplayName, Online: true}
 	cfg.Thresholds.HighRTTMs = 380
 	srvWithRTT := NewServer(cfg, evStore, st, authMgr, clusterMgr, nil, nil, assets)
-	srvWithRTT.UpdateSnapshot(local, map[string]model.NodeLiveStatus{cfg.NodeID: local}, evStore.Get())
+	srvWithRTT.UpdateSnapshot(local, evStore.Get())
 	reqRoot := httptest.NewRequest(http.MethodGet, "/", nil)
 	reqRoot.Header.Set("Accept-Encoding", "gzip")
 	recRoot := httptest.NewRecorder()
@@ -509,7 +510,7 @@ func TestGzipAndStaticCaching(t *testing.T) {
 	cfgAuth.Auth.PasswordHash = hash
 	cfgAuth.Auth.SessionSecret = "0123456789abcdef0123456789abcdef"
 	srvAuth := NewServer(cfgAuth, evStore, st, auth.NewManager(cfgAuth.Auth, ""), clusterMgr, nil, nil, assets)
-	srvAuth.UpdateSnapshot(local, map[string]model.NodeLiveStatus{cfgAuth.NodeID: local}, evStore.Get())
+	srvAuth.UpdateSnapshot(local, evStore.Get())
 	recUnauth := httptest.NewRecorder()
 	srvAuth.Handler().ServeHTTP(recUnauth, httptest.NewRequest(http.MethodGet, "/", nil))
 	if recUnauth.Code != http.StatusOK {

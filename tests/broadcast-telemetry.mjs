@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { currentBitrate, directionalRange, fieldFindings, observedBitrate, observedRTT, relayCoverage, selectedRangeCoverage, streamState, transportRange } from "../web/src/lib/broadcastTelemetry.ts";
+import { currentBitrate, currentObservations, directionalRange, fieldFindings, observedBitrate, observedRTT, relayCoverage, selectedRangeCoverage, streamState, transportRange } from "../web/src/lib/broadcastTelemetry.ts";
 import { historicalFindings } from "../web/src/lib/workbenchHistory.ts";
-import { api, getCachedTimeline, setCachedTimeline } from "../web/src/api.ts";
+import { api, getCachedTimeline, setCachedTimeline, timelineRoutes } from "../web/src/api.ts";
 import { mergeLiveTimeline, retainFailedTimelineLegs } from "../web/src/lib/rollingTimeline.ts";
 import { summarizeRelay } from "../web/src/lib/relayDisposition.ts";
 
@@ -31,6 +31,32 @@ test("connection, streaming, listening, expected standby and unavailable are dis
   assert.equal(streamState({...group, expected_active: false}, leg(sample({fault_code: "IDLE_EXPECTED_OFF"})), true).label, "Standby");
   assert.equal(streamState({...group, enabled: false}, leg(sample()), false).label, "Stopped");
   assert.equal(streamState(group, leg(sample(), false), false).label, "Unavailable");
+});
+
+test("only observations on the current route and raw sample become current findings", () => {
+  const span = { first_ts: 10, last_ts: 10 };
+  const stats = sample({ node_id: "vps-2", channel_id: "cam", process_state: "running",
+    diagnostic_observations: { relay_io: span, output_quality: span, input_quality: { first_ts: 8, last_ts: 10 } } });
+  const route = { ...leg(stats), node_id: "vps-2", channel_id: "cam", clock_skew_ms: 3500 };
+  assert.deepEqual([...currentObservations(route).keys()], ["relay_io", "output_quality"]);
+  for (const changes of [{ node_id: "vps-1" }, { channel_id: "other" }, { timeline_bucket: { samples: 1 } },
+    { stats_stale: true }, { stats_status: "invalid" }, { has_native_stats: false }, { ts: 11 }, { fault_code: "STATS_STALE" }]) {
+    assert.equal(currentObservations({ ...route, sample: { ...stats, ...changes } }), undefined, JSON.stringify(changes));
+  }
+  assert.equal(currentObservations({ ...route, node_online: false }), undefined);
+  const partial = { ...stats, fault_code: "NO_NATIVE_STATS", egress_stats: { status: "invalid" },
+    diagnostic_observations: { input_quality: span, output_quality: span, output_unavailable: span, relay_udp: span } };
+  assert.deepEqual([...currentObservations({ ...route, sample: partial }).keys()], ["input_quality", "output_unavailable", "relay_udp"]);
+});
+
+test("range-only observations stay visible in Diagnostics without becoming current faults", () => {
+  const a = sample({ diagnostic_observations: { output_quality: { first_ts: 4, last_ts: 10 } } });
+  const result = findings(a);
+  assert.ok(result.some(f => f.name === "Output Network Degradation" && f.first === 4 && f.last === 10));
+  assert.ok(!result.some(f => f.scope === "Current"));
+  const live = sample({ diagnostic_observations: { output_quality: { first_ts: 10, last_ts: 10 } } });
+  assert.ok(findings(live, []).some(f => f.name === "Output Network Degradation" && f.scope === "Current"));
+  assert.ok(!findings(live, [a], true).some(f => f.scope === "Current"));
 });
 
 test("historical direction graphs leave gaps and retain observed zero bitrate", () => {
@@ -125,6 +151,17 @@ test("rolling replay keeps live samples that arrived before a slower history res
   assert.equal(mergeLiveTimeline(next, null, event(404), 300), next);
 });
 
+test("a newer cross-route sample cannot advance the history window or leak into the other route", () => {
+  const backup = { node_id: "vps-2", channel_id: "cam" };
+  const server = { group: { id: "g" }, from_ts: 1, to_ts: 10, legs: [{ leg: backup, samples: [sample(backup)] }] };
+  for (const change of [{ node_id: "vps-1" }, { channel_id: "other" }, { timeline_bucket: { samples: 5 } },
+    { fault_code: "STATS_STALE" }, { stats_stale: true }]) {
+    const stats = sample({ ...backup, ts: 12, diagnostic_observations: { output_quality: { first_ts: 12, last_ts: 12 } }, ...change });
+    const live = { id: "g", legs: [{ ...backup, ...leg(stats) }] };
+    assert.equal(mergeLiveTimeline(server, null, live, 10), server, JSON.stringify(change));
+  }
+});
+
 test("simultaneous disconnects and a connected but idle receiver do not share a verdict", () => {
   const counts = {source_success: 1, destination_success: 2};
   const both = sample({src_connected: false, dst_connected: false, src_mbps: 0, dst_mbps: 0,
@@ -156,6 +193,151 @@ test("explicit recent ranges neither consume nor overwrite the rolling window ca
   } finally {
     globalThis.fetch = fetchBefore;
   }
+});
+
+const retryPrimary = {leg:{node_id:"one",channel_id:"same",role:"primary"},samples:[{ts:5}],host:[]};
+const retryBackup = {leg:{node_id:"two",channel_id:"same",role:"backup"},samples:[],host:[]};
+const retryFixture = {
+  group:{id:"pair"}, from_ts:1, to_ts:86401, events:[{node_id:"one"}],
+  legs:[retryPrimary, {...retryBackup, error:"timeout", retryable:true}],
+};
+const nextTurn = () => new Promise(resolve => setImmediate(resolve));
+
+function historyRecovery(t, respond, initial = retryFixture) {
+  t.mock.timers.enable({apis:["setTimeout"]});
+  const requests = [], partials = [];
+  const ctrl = new AbortController();
+  t.mock.method(globalThis, "fetch", async url => {
+    const params = new URL(url,"http://localhost").searchParams;
+    requests.push(Object.fromEntries(params));
+    const reply = requests.length === 1 ? initial : respond(requests.length - 1, params);
+    return reply instanceof Response ? reply : Response.json(reply);
+  });
+  const result = api.timeline("pair", 1, 86401, {
+    exactRange:true, signal:ctrl.signal, onPartial: response => partials.push(response),
+  });
+  return {requests, partials, ctrl, result};
+}
+
+test("history retries keep original bounds and never re-query a successful route", async t => {
+  const {requests, partials, result} = historyRecovery(t, attempt => ({
+    ...retryFixture, events:[], legs:[attempt === 1 ? retryFixture.legs[1] : {...retryBackup, samples:[{ts:42}]}],
+  }));
+  await nextTurn();
+  assert.deepEqual(partials,[retryFixture]);
+  for (const [i,delay] of [2000,5000].entries()) {
+    t.mock.timers.tick(delay-1);
+    await nextTurn();
+    assert.equal(requests.length, i+1);
+    t.mock.timers.tick(1);
+    await nextTurn();
+    assert.deepEqual(requests.at(-1), {from:"1",to:"86401",retry_node:"two",retry_channel:"same"});
+  }
+  const data = await result;
+  assert.deepEqual(data.legs[0], retryPrimary);
+  assert.deepEqual(data.events,retryFixture.events);
+  assert.equal(data.legs[1].error,undefined);
+  assert.equal(data.legs[1].samples[0].ts,42);
+  t.mock.timers.tick(120000);
+  assert.equal(requests.length,3);
+});
+
+test("persistent peer failure stops after three retries and keeps the other route", async t => {
+  const {requests, result} = historyRecovery(t, () => ({...retryFixture,legs:[retryFixture.legs[1]]}));
+  for (const delay of [2000,5000,10000]) {
+    await nextTurn();
+    t.mock.timers.tick(delay);
+  }
+  assert.deepEqual(await result,retryFixture);
+  t.mock.timers.tick(120000);
+  await nextTurn();
+  assert.equal(requests.length,4);
+});
+
+test("changing history scope cancels the pending backoff", async t => {
+  const {requests, ctrl, result} = historyRecovery(t, () => retryFixture);
+  await nextTurn();
+  ctrl.abort();
+  await assert.rejects(result, {name:"AbortError"});
+  t.mock.timers.tick(120000);
+  assert.equal(requests.length,1);
+});
+
+test("failed, healthy and mismatched legs cannot substitute for each other", async t => {
+  const bad = {...retryBackup, samples:[{ts:999}], leg:{...retryBackup.leg,node_id:"one"}};
+  const {requests, result} = historyRecovery(t, () => ({...retryFixture, legs:[bad]}));
+  await nextTurn();
+  t.mock.timers.tick(2000);
+  const data = await result;
+  assert.equal(requests.length,2);
+  assert.deepEqual(data.legs[0],retryPrimary);
+  assert.equal(data.legs[1].error,"timeout");
+  assert.deepEqual(data.legs[1].samples,[]);
+  const routes = [retryPrimary.leg,retryBackup.leg];
+  const good = {...retryFixture,legs:[retryPrimary,retryBackup]};
+  setCachedTimeline("pair",86400,good);
+  assert.equal(getCachedTimeline("pair",86400,15000,timelineRoutes(routes)),good);
+  assert.equal(getCachedTimeline("pair",86400,15000,timelineRoutes(routes.reverse())),null);
+});
+
+test("a scoped proxy 503 and network loss consume the remaining retry budget", async t => {
+  const {requests, result} = historyRecovery(t, attempt => {
+    if (attempt === 1) return Response.json({}, {status:503});
+    if (attempt === 2) throw new TypeError("failed to fetch");
+    return {...retryFixture,legs:[retryBackup]};
+  });
+  for (const delay of [2000,5000,10000]) {
+    await nextTurn();
+    t.mock.timers.tick(delay);
+  }
+  const data = await result;
+  assert.deepEqual(data.legs,[retryPrimary,retryBackup]);
+  assert.equal(requests.length,4);
+  assert.ok(requests.slice(1).every(q => q.retry_node === "two" && q.retry_channel === "same"));
+});
+
+for (const response of [{status:401}, {status:503, headers:{"Retry-After":"60"}}]) {
+  test("scoped HTTP " + response.status + " with auth or Retry-After stops backoff", async t => {
+    const {requests, result} = historyRecovery(t, () => Response.json({}, response));
+    await nextTurn();
+    t.mock.timers.tick(2000);
+    const data = await result;
+    assert.deepEqual(data.legs[0], retryPrimary);
+    assert.equal(data.legs[1].retryable, false);
+    assert.equal(requests.length,2);
+  });
+}
+
+test("a peer reload invalidates cache and prevents mixing a retry from the new endpoint", async t => {
+  const routes = [retryPrimary.leg,retryBackup.leg];
+  const old = {...retryFixture, live_group:{peer_revision:10}};
+  const current = {...old, live_group:{peer_revision:11}, legs:[retryBackup]};
+  setCachedTimeline("peer-edit",300,{...old,legs:[retryPrimary,retryBackup]});
+  assert.ok(getCachedTimeline("peer-edit",300,15000,timelineRoutes(routes,10)));
+  assert.equal(getCachedTimeline("peer-edit",300,15000,timelineRoutes(routes,11)),null);
+  const {result} = historyRecovery(t, () => current,old);
+  await nextTurn();
+  t.mock.timers.tick(2000);
+  assert.equal((await result).legs[1].error,"timeout");
+});
+
+test("SSE updates do not extend the SQL cache lifetime", t => {
+  t.mock.timers.enable({apis:["Date"],now:20000});
+  const data = {...retryFixture,legs:[retryPrimary,retryBackup]};
+  setCachedTimeline("age",300,data);
+  t.mock.timers.tick(14000);
+  setCachedTimeline("age",300,{...data,to_ts:86415},true);
+  assert.equal(getCachedTimeline("age",300).to_ts,86415);
+  t.mock.timers.tick(1100);
+  assert.equal(getCachedTimeline("age",300),null);
+});
+
+test("permanent or legacy errors never enable retries", async t => {
+  const initial = {...retryFixture,legs:[retryPrimary,{...retryBackup,error:"identity mismatch"}]};
+  const {requests,result} = historyRecovery(t, () => retryFixture,initial);
+  assert.deepEqual(await result,initial);
+  t.mock.timers.tick(120000);
+  assert.equal(requests.length,1);
 });
 
 test("Bonding member fallback bitrate does not prove a logical stream", () => {
@@ -343,6 +525,35 @@ uxHardeningTest("single-socket v1 stream keeps valid percentage denominator acro
 
   const contradictory = { ...idleOrReconnect, src_protocol_packets: 50, src_lost: 3 };
   uxAssert.equal(summarizeProtocol([contradictory, streamingIn], true).denominator, null);
+  for (const extra of [{ src_connected: true }, { src_bytes: 1 }, { src_belated: 1 }, { src_packets: 1 },
+    { src_mbps: 1 }, { ingest_stats: { status: "invalid" } }, { ingest_stats: undefined }]) {
+    const raw = [{ ...idleOrReconnect, ...extra }, streamingIn];
+    uxAssert.equal(directionalRange(raw, true).denominator, null, JSON.stringify(extra));
+    uxAssert.equal(directionalRange(raw, false).denominator, 36560);
+  }
+  uxAssert.equal(directionalRange([{ ...idleOrReconnect, dst_nak_count: 1 }, streamingIn], false).denominator, null);
+});
+
+test("mixed buckets require directional proof that all noncomparable samples were idle", () => {
+  const valid = { single_samples: 2, comparable_samples: 2, group_samples: 0, group_drop_samples: 0,
+    single_lost: 4, single_retrans: 2, single_dropped: 0 };
+  const partial = { ...valid, single_samples: 1, comparable_samples: 1, single_lost: 14 };
+  for (const input of [true, false]) {
+    for (const idle of [undefined, 0]) {
+      const unknown = { ...partial, idle_samples: idle };
+      const bucket = sample({ src_protocol_packets: 1000, dst_protocol_packets: 1000,
+        src_bytes: 1316000, dst_bytes: 1316000,
+        timeline_bucket: { samples: 2, native_samples: 2,
+          ingest_evidence: input ? unknown : valid, egress_evidence: input ? valid : unknown } });
+      const range = directionalRange([bucket], input);
+      assert.equal(range.denominator, null);
+      assert.equal(range.packets, null);
+      assert.equal(range.bytes, null);
+      assert.equal(range.lost, 14);
+      assert.equal(range.partial, true);
+      assert.equal(directionalRange([bucket], !input).denominator, input ? 1000 : 1004);
+    }
+  }
 });
 
 uxHardeningTest("pure single-socket v1 bucket with brief reconnect preserves packets, bytes, and denominator", () => {
@@ -366,6 +577,7 @@ uxHardeningTest("pure single-socket v1 bucket with brief reconnect preserves pac
       ingest_evidence: {
         single_samples: 28,
         comparable_samples: 28,
+        idle_samples: 2,
         group_samples: 0,
         group_drop_samples: 0,
         single_lost: 237,
@@ -376,6 +588,7 @@ uxHardeningTest("pure single-socket v1 bucket with brief reconnect preserves pac
       egress_evidence: {
         single_samples: 28,
         comparable_samples: 28,
+        idle_samples: 2,
         group_samples: 0,
         group_drop_samples: 0,
         single_lost: 0,

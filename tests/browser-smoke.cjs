@@ -39,7 +39,8 @@ async function run() {
     const template = ov.groups.find((group) => group.legs.length > 0);
     assert.ok(template, "demo must include at least one channel fixture");
     const primary = { ...template.legs[0], role: "primary", node_online: true };
-    const backup = { ...primary, role: "backup", node_id: "fixture-backup" };
+    const backup = { ...primary, role: "backup", node_id: "fixture-backup",
+      sample: { ...primary.sample, node_id: "fixture-backup" } };
     const dual = { ...template, enabled: true, redundancy_type: "dual_hardware" };
     const unknown = {
       ...dual,

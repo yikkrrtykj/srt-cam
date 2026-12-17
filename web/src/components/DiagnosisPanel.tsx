@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Camera, Download, RefreshCw } from "lucide-react";
 import type { GroupTimelineResponse, LegLiveView, SignalGroupLiveView } from "@/types";
-import { api, faultLayerLabel, formatDateTime, getCachedTimeline, redundancyText, severityMeta } from "@/api";
+import { api, faultLayerLabel, formatDateTime, getCachedTimeline, matchesTimelineGroup, redundancyText, severityMeta, timelineRoutes } from "@/api";
 import { SyncedTimeline, type SyncedTimelineHandle } from "@/components/SyncedTimeline";
 import { SignalHealthPanel, type LegWindowStats } from "@/components/SignalHealthPanel";
 import { Button } from "@/components/ui/button";
@@ -12,6 +12,7 @@ import { cn } from "@/lib/utils";
 
 interface Props {
   group: SignalGroupLiveView;
+  liveUnavailable: boolean;
   highRttMs?: number;
   cleanView: boolean;
   onToggleCleanView: (on: boolean) => void;
@@ -28,21 +29,24 @@ const PRESETS = [
   { label: "7天", sec: 7 * 86400 },
 ];
 
-export function DiagnosisPanel({ group, highRttMs, cleanView, onToggleCleanView, onRestartLeg }: Props) {
+export function DiagnosisPanel({ group, liveUnavailable, highRttMs, cleanView, onToggleCleanView, onRestartLeg }: Props) {
   const [rangeSec, setRangeSec] = useState(5 * 60);
   const [customFrom, setCustomFrom] = useState("");
   const [customTo, setCustomTo] = useState("");
+  const [appliedRange, setAppliedRange] = useState<{from:number; to:number} | null>(null);
   const [showBackupOverlay, setShowBackupOverlay] = useState(true);
-  const [data, setData] = useState<GroupTimelineResponse | null>(() =>
-    getCachedTimeline(group.id, 5 * 60)
+  const routes = timelineRoutes(group.legs, group.peer_revision);
+  const [history, setData] = useState<GroupTimelineResponse | null>(() =>
+    getCachedTimeline(group.id, 5 * 60, undefined, routes)
   );
+  const data = history && matchesTimelineGroup(history, group.id, routes) ? history : null;
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
 
   const chartRef = useRef<SyncedTimelineHandle>(null);
   const abortRef = useRef<AbortController | null>(null);
 
-  async function loadTimeline(fromOverride?: number, toOverride?: number, bypassCache = false) {
+  async function loadTimeline(bypassCache = false) {
     abortRef.current?.abort();
     const ctrl = new AbortController();
     abortRef.current = ctrl;
@@ -50,13 +54,20 @@ export function DiagnosisPanel({ group, highRttMs, cleanView, onToggleCleanView,
     setLoading(true);
     setError("");
     const now = Math.floor(Date.now() / 1000);
-    const toTS = toOverride ?? now;
-    const fromTS = fromOverride ?? toTS - rangeSec;
+    const toTS = appliedRange?.to ?? now;
+    const fromTS = appliedRange?.from ?? toTS - rangeSec;
     try {
       const res = await api.timeline(group.id, fromTS, toTS, {
         signal: ctrl.signal,
         bypassCache,
-        exactRange: fromOverride !== undefined || toOverride !== undefined,
+        routes,
+        onPartial: (partial) => {
+          if (!ctrl.signal.aborted) {
+            setData(partial);
+            setLoading(false);
+          }
+        },
+        exactRange: appliedRange !== null,
       });
       if (!ctrl.signal.aborted) {
         setData(res);
@@ -72,14 +83,14 @@ export function DiagnosisPanel({ group, highRttMs, cleanView, onToggleCleanView,
   }
 
   useEffect(() => {
-    const cached = getCachedTimeline(group.id, rangeSec);
-    setData((prev) => cached ?? (prev?.group.id === group.id ? prev : null));
-    void loadTimeline(undefined, undefined, false);
+    const cached = appliedRange ? null : getCachedTimeline(group.id, rangeSec, undefined, routes);
+    setData(cached);
+    void loadTimeline();
     return () => {
       abortRef.current?.abort();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [group.id, rangeSec]);
+  }, [group.id, rangeSec, routes, appliedRange]);
 
   function applyCustomWindow() {
     if (!customFrom || !customTo) return;
@@ -89,7 +100,7 @@ export function DiagnosisPanel({ group, highRttMs, cleanView, onToggleCleanView,
       setError("结束时间需晚于开始时间");
       return;
     }
-    void loadTimeline(f, t, true);
+    setAppliedRange({from:f,to:t});
   }
 
   function handleExportPNG() {
@@ -97,7 +108,7 @@ export function DiagnosisPanel({ group, highRttMs, cleanView, onToggleCleanView,
     const headerLines = [
       `${data.group.name} · ${data.direction_label} · ${redundancyText(data.group.redundancy_type)}`,
       `${data.event_name}  |  ${formatDateTime(data.from_ts)} ~ ${formatDateTime(data.to_ts)}`,
-      `状态：${data.live_group.summary}`,
+      liveUnavailable ? "导出时状态未知，实时遥测中断" : `导出时状态 ${group.summary}`,
     ];
     chartRef.current.exportReportPNG(headerLines);
   }
@@ -106,6 +117,7 @@ export function DiagnosisPanel({ group, highRttMs, cleanView, onToggleCleanView,
     if (!data) return {};
     const out: Record<string, LegWindowStats> = {};
     for (const lt of data.legs) {
+      if (lt.error) continue;
       const key = `${lt.leg.node_id}/${lt.leg.channel_id}`;
       const maxRestarts = lt.samples.reduce((m, s) => Math.max(m, s.restart_count), 0);
       const udpDrops = lt.host.reduce((sum, h) => sum + h.udp_rcvbuf_errors, 0);
@@ -125,10 +137,10 @@ export function DiagnosisPanel({ group, highRttMs, cleanView, onToggleCleanView,
                 <button
                   key={p.label}
                   type="button"
-                  onClick={() => setRangeSec(p.sec)}
+                  onClick={() => { setAppliedRange(null); setRangeSec(p.sec); }}
                   className={cn(
                     "rounded-[4px] px-2.5 py-1 text-[11.5px] font-medium transition-colors cursor-pointer",
-                    rangeSec === p.sec
+                    !appliedRange && rangeSec === p.sec
                       ? "bg-[#222630] text-[#F1F3F6]"
                       : "text-[#7C8596] hover:text-[#D1D7E2]"
                   )}
@@ -168,7 +180,8 @@ export function DiagnosisPanel({ group, highRttMs, cleanView, onToggleCleanView,
             <Button
               variant="outline"
               size="xs"
-              onClick={() => void loadTimeline(undefined, undefined, true)}
+              aria-label="刷新历史"
+              onClick={() => void loadTimeline(true)}
               disabled={loading}
             >
               <RefreshCw className={cn("h-3 w-3", loading && "animate-spin")} />
@@ -213,12 +226,16 @@ export function DiagnosisPanel({ group, highRttMs, cleanView, onToggleCleanView,
       )}
 
       {/* 3-Stage Path Fault Isolation */}
-      <SignalHealthPanel
-        group={data?.live_group ?? group}
+      {liveUnavailable ? (
+        <p role="status" data-testid="history-live-unavailable" className="text-xs text-amber-300">
+          实时遥测中断，当前线路状态未知。下方仅显示所选时段的历史数据。
+        </p>
+      ) : <SignalHealthPanel
+        group={group}
         legStats={legWindowStats}
-        highRttMs={data?.high_rtt_ms ?? highRttMs}
+        highRttMs={highRttMs ?? data?.high_rtt_ms}
         onRestartLeg={cleanView ? undefined : onRestartLeg}
-      />
+      />}
 
       {/* 4-Layer Synchronized Timeline */}
       {!data && loading && (
@@ -228,6 +245,15 @@ export function DiagnosisPanel({ group, highRttMs, cleanView, onToggleCleanView,
       )}
       {data && (
         <>
+          {data.legs.map(({ leg, error: legError }) => {
+            const live = group.legs.find(l => l.node_id === leg.node_id && l.channel_id === leg.channel_id);
+            const skew = live?.clock_skew_ms ?? 0;
+            if (!legError && Math.abs(skew) < 2000) return null;
+            return <p key={`${leg.node_id}/${leg.channel_id}`} className="text-xs text-amber-300">
+              {leg.role} · {leg.node_id}/{leg.channel_id} · {legError ? `历史不可用 · ${legError}`
+                : `节点时钟偏差约 ${(skew / 1000).toFixed(1)} s，已从同步曲线排除`}
+            </p>;
+          })}
           <SyncedTimeline
             ref={chartRef}
             data={data}
