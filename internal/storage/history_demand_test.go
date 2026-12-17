@@ -12,6 +12,16 @@ import (
 )
 
 func TestHistoryColdDayFillsOnlyCompleteRequestedBuckets(t *testing.T) {
+	// Each resolution starts from a cold database, with its own bounded
+	// lifetime. The peer case should not inherit time spent running the
+	// browser case's raw reference scans under the race detector.
+	to := time.Now().Unix()/96*96 - 7
+	t.Run("browser_96s", func(t *testing.T) { checkColdDay(t, to-86400, to, 96) })
+	t.Run("peer_95s", func(t *testing.T) { checkColdDay(t, to-86399, to, 95) })
+}
+
+func checkColdDay(t *testing.T, lo, to, width int64) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	s, err := openStore(filepath.Join(t.TempDir(), "cold.db"), false)
@@ -19,8 +29,10 @@ func TestHistoryColdDayFillsOnlyCompleteRequestedBuckets(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	to := time.Now().Unix()/96*96 - 7
 	from := to - 86400
+	if got := timelineBucketWidth(lo, to, 900); got != width {
+		t.Fatalf("bucket width = %d, want %d", got, width)
+	}
 	key := historyKey{"node", "bench"}
 	var rows []model.ChannelSample
 	for ts := from - 100; ts <= to+100; ts += 41 {
@@ -32,15 +44,15 @@ func TestHistoryColdDayFillsOnlyCompleteRequestedBuckets(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.startHistoryWorker() // Simulate a restart with raw data but no collector ticks.
-	check := func(lo, hi int64) {
+	check := func() {
 		t.Helper()
-		got, err := s.QueryChannelTimeline(ctx, key.node, key.channel, lo, hi, 900)
+		got, err := s.QueryChannelTimeline(ctx, key.node, key.channel, lo, to, 900)
 		if err != nil {
-			t.Fatal(err)
+			t.Fatalf("rollup query: %v", err)
 		}
-		raw, err := s.queryChannelTimeline(ctx, key.node, key.channel, lo, hi, 900, historyBucketsSQL)
+		raw, err := s.queryChannelTimeline(ctx, key.node, key.channel, lo, to, 900, historyBucketsSQL)
 		if err != nil {
-			t.Fatal(err)
+			t.Fatalf("raw reference: %v", err)
 		}
 		a, err := json.Marshal(got)
 		if err != nil {
@@ -51,28 +63,29 @@ func TestHistoryColdDayFillsOnlyCompleteRequestedBuckets(t *testing.T) {
 			t.Fatal(err)
 		}
 		if !bytes.Equal(a, b) {
-			t.Errorf("warm and raw differ at [%d,%d]", lo, hi)
+			t.Errorf("warm and raw differ at [%d,%d]", lo, to)
+		}
+		var unrelated int
+		if err := s.db.QueryRowContext(ctx, "SELECT count(*) FROM history_rollup_v1 WHERE bucket_seconds<>? OR bucket_ts<? OR bucket_ts+bucket_seconds>?", width, lo, to+1).Scan(&unrelated); err != nil || unrelated != 0 {
+			t.Errorf("cached partial or unrelated buckets: %d %v", unrelated, err)
 		}
 	}
-	for _, lo := range []int64{from, from + 1} {
-		check(lo, to)
-		width := timelineBucketWidth(lo, to, 900)
-		first, last := fullHistoryBuckets(lo, to, width)
-		var n int64
-		if err := s.db.QueryRowContext(ctx, "SELECT count(*) FROM history_rollup_v1 WHERE bucket_seconds=?", width).Scan(&n); err != nil || n != (last-first)/width+1 {
-			t.Errorf("%ds full buckets after cold query = %d, want %d: %v", width, n, (last-first)/width+1, err)
-		}
-		// Simulate a late write by an older controller. Reuse must honor the
-		// SQLite trigger even if only a single bucket has changed.
-		if _, err := s.db.ExecContext(ctx, "UPDATE channel_samples SET src_packets=999 WHERE ts BETWEEN ? AND ?", first, first+width-1); err != nil {
-			t.Fatal(err)
-		}
-		check(lo, to)
+	check()
+	first, last := fullHistoryBuckets(lo, to, width)
+	var n int64
+	if err := s.db.QueryRowContext(ctx, "SELECT count(*) FROM history_rollup_v1 WHERE bucket_seconds=?", width).Scan(&n); err != nil || n != (last-first)/width+1 {
+		t.Errorf("%ds full buckets after cold query = %d, want %d: %v", width, n, (last-first)/width+1, err)
 	}
-	var n int
-	if err := s.db.QueryRowContext(ctx, "SELECT count(*) FROM history_rollup_v1 WHERE bucket_ts<? OR bucket_ts+bucket_seconds>?", from, to+1).Scan(&n); err != nil || n != 0 {
-		t.Errorf("cached partial or unrelated buckets: %d %v", n, err)
+	// Simulate a late write by an older controller. Reuse must honor the
+	// SQLite trigger even if only a single bucket has changed.
+	result, err := s.db.ExecContext(ctx, "UPDATE channel_samples SET src_packets=999 WHERE ts BETWEEN ? AND ?", first, first+width-1)
+	if err != nil {
+		t.Fatal(err)
 	}
+	if rows, err := result.RowsAffected(); err != nil || rows == 0 {
+		t.Fatalf("late write changed %d samples: %v", rows, err)
+	}
+	check()
 }
 
 func TestHistoryNearbyDayJoinsQueuedAndRunningFill(t *testing.T) {
