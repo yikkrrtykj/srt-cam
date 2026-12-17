@@ -201,14 +201,35 @@ func (c *Collector) CollectOnce(ctx context.Context, sheet config.EventSheet) (m
 	}
 
 	udpPeers := InspectLocalUDPPeers(portsToCheck)
+
+	// Inspect container state sequentially over the single keep-alive Unix socket so
+	// healthy ticks finish in a few ms without thundering-herd contention, while a
+	// stalled runtime daemon surfaces as collector staleness rather than fresh empty ticks.
+	type inspectResult struct {
+		info ContainerInfo
+		err  error
+	}
+	inspected := make([]inspectResult, len(entries))
+	for i, entry := range entries {
+		info, err := c.docker.Inspect(ctx, entry.cid)
+		inspected[i] = inspectResult{info: info, err: err}
+	}
+
+	// Poll native srt-engine HTTP endpoints concurrently across running containers so one
+	// slow or wedged engine does not block telemetry collection for the remaining channels.
 	collected := make([]model.ChannelSample, len(entries))
 	var wg sync.WaitGroup
 	for i, entry := range entries {
-		wg.Add(1)
-		go func(idx int, e localLeg) {
-			defer wg.Done()
-			collected[idx] = c.collectRelay(ctx, now, e.cid, e.leg, udpPeers)
-		}(i, entry)
+		res := inspected[i]
+		if res.err == nil && res.info.Running && config.EngineAPIPort(entry.leg.InPort) > 0 {
+			wg.Add(1)
+			go func(idx int, e localLeg, info ContainerInfo) {
+				defer wg.Done()
+				collected[idx] = c.collectRelay(ctx, now, e.cid, e.leg, info, nil, udpPeers)
+			}(i, entry, res.info)
+			continue
+		}
+		collected[i] = c.collectRelay(ctx, now, entry.cid, entry.leg, res.info, res.err, udpPeers)
 	}
 	wg.Wait()
 
@@ -281,6 +302,8 @@ func (c *Collector) collectRelay(
 	now time.Time,
 	cid string,
 	leg config.LegConfig,
+	info ContainerInfo,
+	inspectErr error,
 	udpPeers map[int]PortPeerInfo,
 ) model.ChannelSample {
 	sample := model.ChannelSample{
@@ -291,8 +314,7 @@ func (c *Collector) collectRelay(
 		PathMedium: "-",
 	}
 
-	info, err := c.docker.Inspect(ctx, cid)
-	if err != nil {
+	if inspectErr != nil {
 		sample.ProcessState = info.Status
 		sample.StatsStatus = "unavailable"
 		return sample
