@@ -14,6 +14,7 @@ const PTS_REORDER_MARGIN: usize = 6; // covers up to 5-frame B-frame reorder dep
 const PTS_BURST_MARGIN_NS: i64 = 120_000_000;
 const PTS_MIN_SPAN_NS: i64 = 400_000_000;
 const PTS_MAX_SPAN_NS: i64 = 12_000_000_000;
+const FPS_RECALC_INTERVAL_NS: i64 = 200_000_000;
 
 #[derive(Clone, Copy, Default)]
 struct FrameMark {
@@ -31,6 +32,7 @@ pub struct TsFpsMeter {
     video_pid: u16,
     has_last_pts: bool,
     last_pts: u64,
+    last_calc_ns: i64,
 
     ring: [FrameMark; FPS_RING_SIZE],
     ring_head: usize,
@@ -74,6 +76,7 @@ impl TsFpsMeter {
                 video_pid: 0,
                 has_last_pts: false,
                 last_pts: 0,
+                last_calc_ns: 0,
                 ring: [FrameMark::default(); FPS_RING_SIZE],
                 ring_head: 0,
                 ring_count: 0,
@@ -88,6 +91,7 @@ impl TsFpsMeter {
         self.video_pid = 0;
         self.has_last_pts = false;
         self.last_pts = 0;
+        self.last_calc_ns = 0;
         self.ring_head = 0;
         self.ring_count = 0;
         self.shared.fps_bits.store(0, Ordering::Relaxed);
@@ -256,6 +260,16 @@ impl TsFpsMeter {
             return;
         }
 
+        if self.ring_count >= 32
+            && self.last_calc_ns > 0
+            && now_ns.saturating_sub(self.last_calc_ns) < FPS_RECALC_INTERVAL_NS
+        {
+            if self.shared.last_frame_ns.load(Ordering::Relaxed) != 0 {
+                self.shared.last_frame_ns.store(now_ns, Ordering::Relaxed);
+            }
+            return;
+        }
+
         let mut best_steps = 0usize;
         let mut best_dt = 0i64;
         let mut best_pts_span_ns = 0i64;
@@ -300,6 +314,7 @@ impl TsFpsMeter {
             return;
         }
 
+        self.last_calc_ns = now_ns;
         if let Some(fps) = self.measure_pts_window_fps(best_steps + 1, best_dt) {
             self.publish_fps(fps, now_ns);
             return;

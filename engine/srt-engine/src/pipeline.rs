@@ -272,7 +272,7 @@ fn ingest_loop(
     active_ingest: Arc<RwLock<Option<SrtSocket>>>,
     shutdown: Arc<AtomicBool>,
 ) {
-    let mut recv_buf = vec![0u8; 2048];
+    let mut recv_buf = ring.take_buf();
 
     while !shutdown.load(Ordering::Relaxed) {
         let accepted = match listener.accept() {
@@ -332,6 +332,7 @@ fn ingest_loop(
         }
         fps_meter.reset();
         ingest_ts.reset_session();
+        let mut last_activity_ns: i64 = 0;
 
         while !shutdown.load(Ordering::Relaxed) {
             match recv_msg_raw(raw_fd, &mut recv_buf) {
@@ -341,13 +342,16 @@ fn ingest_loop(
                     let payload = &recv_buf[..n];
                     fps_meter.observe(payload, rx_ns);
                     ingest_ts.observe(payload);
-                    telemetry.mark_ingest_activity(unix_now_sec());
+                    if last_activity_ns == 0 || rx_ns.saturating_sub(last_activity_ns) >= 250_000_000 {
+                        telemetry.mark_ingest_activity(unix_now_sec());
+                        last_activity_ns = rx_ns;
+                    }
 
-                    let pkt: Arc<[u8]> = Arc::from(payload);
-                    preview_hub.broadcast(&pkt);
+                    preview_hub.broadcast_slice(payload);
                     // Single-mutex conservation enqueue; slow/disconnected egress NEVER stalls ingest.
                     let enqueued_ns = monotonic_now_ns();
-                    ring.enqueue_rx(pkt, rx_ns, enqueued_ns);
+                    let (_, next_buf) = ring.enqueue_rx_buf(recv_buf, n, rx_ns, enqueued_ns);
+                    recv_buf = next_buf;
                 }
                 Err(err) if err.is_timeout_or_wouldblock() => {
                     let st = state_raw(raw_fd);
@@ -521,43 +525,46 @@ fn run_egress_session(
     }
     ring.set_receiver_state(ReceiverState::Connected);
 
-    while !shutdown.load(Ordering::Relaxed) {
-        let st = state_raw(raw_fd);
-        if st >= SRTS_BROKEN {
-            break;
-        }
-        let Some(inflight) = ring.pop_for_send(Duration::from_millis(150)) else {
-            continue;
-        };
-        let send_start_ns = monotonic_now_ns();
-        let queue_wait_ns = send_start_ns.saturating_sub(inflight.enqueued_ns());
-        let rx_ns = inflight.rx_ns();
-
-        // Strict send error checking — NEVER ignore srt_sendmsg2 return value!
-        match send_msg_raw(raw_fd, inflight.payload()) {
-            Ok(_) => {
-                let send_done_ns = monotonic_now_ns();
-                // Inspect MPEG-TS continuity only on messages successfully submitted to egress libsrt.
-                egress_ts.observe(inflight.payload());
-                inflight.complete_tx_ok();
-                latency.record_tx_ok(
-                    queue_wait_ns,
-                    send_done_ns.saturating_sub(send_start_ns),
-                    send_done_ns.saturating_sub(rx_ns),
-                );
-            }
-            Err(err) => {
-                let send_done_ns = monotonic_now_ns();
-                let fatal = err.is_fatal_disconnect() || state_raw(raw_fd) >= SRTS_BROKEN;
-                let err_str = err.to_string();
-                inflight.complete_tx_failed(err_str.clone());
-                latency.record_tx_attempt_only(
-                    queue_wait_ns,
-                    send_done_ns.saturating_sub(send_start_ns),
-                );
-                if fatal {
-                    eprintln!("[srt-engine] egress session ended: {err_str}");
+    if state_raw(raw_fd) < SRTS_BROKEN {
+        while !shutdown.load(Ordering::Relaxed) {
+            let Some(inflight) = ring.pop_for_send(Duration::from_millis(150)) else {
+                if state_raw(raw_fd) >= SRTS_BROKEN {
                     break;
+                }
+                continue;
+            };
+            let send_start_ns = monotonic_now_ns();
+            let queue_wait_ns = send_start_ns.saturating_sub(inflight.enqueued_ns());
+            let rx_ns = inflight.rx_ns();
+
+            // Strict send error checking — NEVER ignore srt_sendmsg2 return value!
+            match send_msg_raw(raw_fd, inflight.payload()) {
+                Ok(_) => {
+                    let send_done_ns = monotonic_now_ns();
+                    // Inspect MPEG-TS continuity only on messages successfully submitted to egress libsrt.
+                    egress_ts.observe(inflight.payload());
+                    inflight.complete_tx_ok();
+                    latency.record_tx_ok_at(
+                        send_done_ns,
+                        queue_wait_ns,
+                        send_done_ns.saturating_sub(send_start_ns),
+                        send_done_ns.saturating_sub(rx_ns),
+                    );
+                }
+                Err(err) => {
+                    let send_done_ns = monotonic_now_ns();
+                    let fatal = err.is_fatal_disconnect() || state_raw(raw_fd) >= SRTS_BROKEN;
+                    let err_str = err.to_string();
+                    inflight.complete_tx_failed(err_str.clone());
+                    latency.record_tx_attempt_at(
+                        send_done_ns,
+                        queue_wait_ns,
+                        send_done_ns.saturating_sub(send_start_ns),
+                    );
+                    if fatal {
+                        eprintln!("[srt-engine] egress session ended: {err_str}");
+                        break;
+                    }
                 }
             }
         }
