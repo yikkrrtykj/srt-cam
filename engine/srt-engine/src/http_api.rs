@@ -1,9 +1,11 @@
-use std::io::{BufRead, BufReader, Write};
+use std::io::{IoSlice, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+
+use serde::Serialize;
 
 use crate::fps::FpsReader;
 use crate::latency::LatencyTracker;
@@ -11,6 +13,9 @@ use crate::preview::PreviewHub;
 use crate::ring::RingQueue;
 use crate::telemetry::{monotonic_now_ns, EngineTelemetry};
 use crate::ts_cc::TsCcMeter;
+
+const API_WORKERS: usize = 4;
+const API_QUEUE_CAP: usize = 32;
 
 pub struct HttpApiDeps {
     pub telemetry: Arc<EngineTelemetry>,
@@ -76,6 +81,29 @@ impl Drop for HttpApiServer {
 }
 
 fn accept_loop(listener: TcpListener, deps: Arc<HttpApiDeps>) {
+    let (tx, rx) = mpsc::sync_channel::<TcpStream>(API_QUEUE_CAP);
+    let rx = Arc::new(Mutex::new(rx));
+    let mut pool = Vec::with_capacity(API_WORKERS);
+    for idx in 0..API_WORKERS {
+        let rx = Arc::clone(&rx);
+        let d = Arc::clone(&deps);
+        if let Ok(h) = thread::Builder::new()
+            .name(format!("srt-api-w{idx}"))
+            .spawn(move || loop {
+                let stream = {
+                    let guard = rx.lock().unwrap();
+                    guard.recv()
+                };
+                match stream {
+                    Ok(stream) => handle_client(stream, Arc::clone(&d)),
+                    Err(_) => break,
+                }
+            })
+        {
+            pool.push(h);
+        }
+    }
+
     for conn in listener.incoming() {
         if deps.shutdown.load(Ordering::Relaxed) {
             break;
@@ -83,32 +111,55 @@ fn accept_loop(listener: TcpListener, deps: Arc<HttpApiDeps>) {
         let Ok(stream) = conn else {
             continue;
         };
-        let d = Arc::clone(&deps);
-        let _ = thread::Builder::new()
-            .name("srt-api-req".to_string())
-            .spawn(move || handle_client(stream, d));
+        if let Err(mpsc::TrySendError::Full(stream) | mpsc::TrySendError::Disconnected(stream)) =
+            tx.try_send(stream)
+        {
+            let d = Arc::clone(&deps);
+            let _ = thread::Builder::new()
+                .name("srt-api-req".to_string())
+                .spawn(move || handle_client(stream, d));
+        }
+    }
+    drop(tx);
+    for h in pool {
+        let _ = h.join();
     }
 }
 
+fn read_request_line<'a>(stream: &mut TcpStream, buf: &'a mut [u8; 2048]) -> Option<&'a str> {
+    let mut used = 0usize;
+    while used < buf.len() {
+        let n = match stream.read(&mut buf[used..]) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(_) => break,
+        };
+        used += n;
+        if buf[..used].windows(4).any(|w| w == b"\r\n\r\n")
+            || buf[..used].windows(2).any(|w| w == b"\n\n")
+        {
+            break;
+        }
+    }
+    if used == 0 {
+        return None;
+    }
+    let line_end = buf[..used]
+        .iter()
+        .position(|&b| b == b'\n')
+        .unwrap_or(used);
+    let line = std::str::from_utf8(&buf[..line_end]).ok()?;
+    Some(line.trim_end_matches('\r'))
+}
+
 fn handle_client(mut stream: TcpStream, deps: Arc<HttpApiDeps>) {
+    let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
 
-    let request_line = {
-        let mut reader = BufReader::new(&stream);
-        let mut line = String::new();
-        if reader.read_line(&mut line).unwrap_or(0) == 0 {
-            return;
-        }
-        let mut hdr = String::new();
-        for _ in 0..64 {
-            hdr.clear();
-            let n = reader.read_line(&mut hdr).unwrap_or(0);
-            if n == 0 || hdr == "\r\n" || hdr == "\n" {
-                break;
-            }
-        }
-        line
+    let mut req_buf = [0u8; 2048];
+    let Some(request_line) = read_request_line(&mut stream, &mut req_buf) else {
+        return;
     };
 
     let mut parts = request_line.split_whitespace();
@@ -141,36 +192,24 @@ fn handle_client(mut stream: TcpStream, deps: Arc<HttpApiDeps>) {
                 deps.egress_ts.snapshot(),
                 lat,
             );
-            match serde_json::to_vec(&snap) {
-                Ok(body) => {
-                    let _ = write_simple(&mut stream, 200, "OK", "application/json", &body);
-                }
-                Err(_) => {
-                    let _ = write_simple(
-                        &mut stream,
-                        500,
-                        "Internal Server Error",
-                        "text/plain",
-                        b"json encode error\n",
-                    );
-                }
-            }
+            write_json(&mut stream, &snap);
         }
         "/v1/healthz" | "/healthz" => {
             let fps = deps.fps.fps(monotonic_now_ns());
-            let app = deps.ring.accounting_snapshot();
+            let (rx_ok_pkts, rx_ok_bytes) = deps.ring.rx_totals();
             let snap = deps.telemetry.health_snapshot(
                 fps,
                 deps.preview.viewer_count(),
-                app.rx_ok_pkts,
-                app.rx_ok_bytes,
+                rx_ok_pkts,
+                rx_ok_bytes,
             );
-            if let Ok(body) = serde_json::to_vec(&snap) {
-                let _ = write_simple(&mut stream, 200, "OK", "application/json", &body);
-            }
+            write_json(&mut stream, &snap);
         }
         "/v1/ts" | "/ts" => {
-            handle_ts_stream(&mut stream, &deps);
+            // Offload long-lived TS streaming off the short-request worker pool.
+            let _ = thread::Builder::new()
+                .name("srt-api-ts".to_string())
+                .spawn(move || handle_ts_stream(&mut stream, &deps));
         }
         _ => {
             let _ = write_simple(&mut stream, 404, "Not Found", "text/plain", b"not found\n");
@@ -208,7 +247,6 @@ fn handle_ts_stream(stream: &mut TcpStream, deps: &HttpApiDeps) {
     if stream.write_all(header.as_bytes()).is_err() {
         return;
     }
-    let _ = stream.flush();
 
     let deadline = Instant::now() + deps.preview_timeout;
     while !deps.shutdown.load(Ordering::Relaxed) && Instant::now() < deadline {
@@ -224,6 +262,48 @@ fn handle_ts_stream(stream: &mut TcpStream, deps: &HttpApiDeps) {
     }
 }
 
+fn write_json<T: Serialize>(stream: &mut TcpStream, value: &T) {
+    match serde_json::to_vec(value) {
+        Ok(body) => {
+            let _ = write_simple(stream, 200, "OK", "application/json", &body);
+        }
+        Err(_) => {
+            let _ = write_simple(
+                stream,
+                500,
+                "Internal Server Error",
+                "text/plain",
+                b"json encode error\n",
+            );
+        }
+    }
+}
+
+fn write_all_two(stream: &mut TcpStream, mut a: &[u8], mut b: &[u8]) -> std::io::Result<()> {
+    while !a.is_empty() || !b.is_empty() {
+        let n = if a.is_empty() {
+            stream.write(b)?
+        } else if b.is_empty() {
+            stream.write(a)?
+        } else {
+            stream.write_vectored(&[IoSlice::new(a), IoSlice::new(b)])?
+        };
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "failed to write whole response",
+            ));
+        }
+        if n >= a.len() {
+            b = &b[n - a.len()..];
+            a = &[];
+        } else {
+            a = &a[n..];
+        }
+    }
+    Ok(())
+}
+
 fn write_simple(
     stream: &mut TcpStream,
     code: u16,
@@ -231,15 +311,17 @@ fn write_simple(
     content_type: &str,
     body: &[u8],
 ) -> std::io::Result<()> {
-    let header = format!(
+    let mut header = [0u8; 256];
+    let mut cursor = std::io::Cursor::new(&mut header[..]);
+    write!(
+        cursor,
         "HTTP/1.1 {code} {reason}\r\n\
          Content-Type: {content_type}\r\n\
          Content-Length: {}\r\n\
          Cache-Control: no-store\r\n\
          Connection: close\r\n\r\n",
         body.len()
-    );
-    stream.write_all(header.as_bytes())?;
-    stream.write_all(body)?;
-    stream.flush()
+    )?;
+    let hdr_len = cursor.position() as usize;
+    write_all_two(stream, &header[..hdr_len], body)
 }
