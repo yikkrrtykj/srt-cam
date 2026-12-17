@@ -222,6 +222,7 @@ func FetchEngineStats(ctx context.Context, client *http.Client, baseURL string) 
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return EngineStats{}, fmt.Errorf("srt-engine %s: HTTP %d", endpoint, resp.StatusCode)
 	}
 	const limit = 512 * 1024
@@ -362,12 +363,33 @@ func (t *EngineDeltaTracker) Apply(channelID string, cur EngineStats, sample *mo
 
 	// The older engine projected incompatible native counters into a single field.
 	// Suppress deltas at an observed single/group boundary on that contract.
-	legacyBoundary := func(leg, prevLeg EngineLegStats) bool {
-		return cur.ProtocolCountersVersion == 0 && !restarted &&
-			leg.Connected && prevLeg.IsBonding != leg.IsBonding
+	type legDelta struct {
+		packets, bytes, lost, retrans, dropped int64
+		belated, nak, protoPkts, reconnects    int64
+	}
+	computeLeg := func(curLeg, prevLeg EngineLegStats) legDelta {
+		d := legDelta{
+			packets:    delta(curLeg.PktTotal, prevLeg.PktTotal),
+			bytes:      delta(curLeg.ByteTotal, prevLeg.ByteTotal),
+			lost:       delta(curLeg.PktLostTotal, prevLeg.PktLostTotal),
+			retrans:    delta(curLeg.PktRetransTotal, prevLeg.PktRetransTotal),
+			dropped:    delta(curLeg.PktDroppedTotal, prevLeg.PktDroppedTotal),
+			belated:    delta(curLeg.PktBelatedTotal, prevLeg.PktBelatedTotal),
+			nak:        delta(curLeg.PktNAKTotal, prevLeg.PktNAKTotal),
+			reconnects: delta(curLeg.ReconnectsTotal, prevLeg.ReconnectsTotal),
+		}
+		if cur.ProtocolCountersVersion == 0 && !restarted && curLeg.Connected && prevLeg.IsBonding != curLeg.IsBonding {
+			d.packets, d.bytes = 0, 0
+			d.lost, d.retrans, d.dropped, d.belated, d.nak = 0, 0, 0, 0, 0
+		}
+		if cur.ProtocolCountersVersion == 1 {
+			d.protoPkts = delta(curLeg.SinglePktTotal, prevLeg.SinglePktTotal)
+		}
+		return d
 	}
 
 	// Ingest metrics (logical deduplicated bitrate & group-level drops under Bonding)
+	inD := computeLeg(cur.Ingest, prev.Ingest)
 	sample.SrcConnected = cur.Ingest.Connected
 	sample.SrcPeerIP = cur.Ingest.PeerIP
 	sample.SrcMbps = cur.Ingest.Mbps
@@ -378,22 +400,17 @@ func (t *EngineDeltaTracker) Apply(channelID string, cur EngineStats, sample *mo
 	sample.SrcTSBPDMs = cur.Ingest.TSBPDMs
 	sample.SrcLinkBWMbps = cur.Ingest.LinkBWMbps
 	sample.SrcMaxBWMbps = cur.Ingest.MaxBWMbps
-	sample.SrcPackets = delta(cur.Ingest.PktTotal, prev.Ingest.PktTotal)
-	sample.SrcBytes = delta(cur.Ingest.ByteTotal, prev.Ingest.ByteTotal)
-	sample.SrcLost = delta(cur.Ingest.PktLostTotal, prev.Ingest.PktLostTotal)
-	sample.SrcRetrans = delta(cur.Ingest.PktRetransTotal, prev.Ingest.PktRetransTotal)
-	sample.SrcDropped = delta(cur.Ingest.PktDroppedTotal, prev.Ingest.PktDroppedTotal)
-	sample.SrcBelated = delta(cur.Ingest.PktBelatedTotal, prev.Ingest.PktBelatedTotal)
-	if legacyBoundary(cur.Ingest, prev.Ingest) {
-		sample.SrcPackets, sample.SrcBytes = 0, 0
-		sample.SrcLost, sample.SrcRetrans, sample.SrcDropped, sample.SrcBelated = 0, 0, 0, 0
-	}
-	if cur.ProtocolCountersVersion == 1 {
-		sample.SrcProtocolPackets = delta(cur.Ingest.SinglePktTotal, prev.Ingest.SinglePktTotal)
-	}
-	sample.SrcReconnects = delta(cur.Ingest.ReconnectsTotal, prev.Ingest.ReconnectsTotal)
+	sample.SrcPackets = inD.packets
+	sample.SrcBytes = inD.bytes
+	sample.SrcLost = inD.lost
+	sample.SrcRetrans = inD.retrans
+	sample.SrcDropped = inD.dropped
+	sample.SrcBelated = inD.belated
+	sample.SrcProtocolPackets = inD.protoPkts
+	sample.SrcReconnects = inD.reconnects
 
 	// Egress metrics (strictly independent; remote decoder receipt is explicitly unsupported)
+	outD := computeLeg(cur.Egress, prev.Egress)
 	sample.DstConnected = cur.Egress.Connected
 	sample.DstPeerIP = cur.Egress.PeerIP
 	sample.DstMbps = cur.Egress.Mbps
@@ -408,20 +425,14 @@ func (t *EngineDeltaTracker) Apply(channelID string, cur EngineStats, sample *mo
 	sample.DstTSBPDMs = cur.Egress.TSBPDMs
 	sample.DstLinkBWMbps = cur.Egress.LinkBWMbps
 	sample.DstMaxBWMbps = cur.Egress.MaxBWMbps
-	sample.DstPackets = delta(cur.Egress.PktTotal, prev.Egress.PktTotal)
-	sample.DstBytes = delta(cur.Egress.ByteTotal, prev.Egress.ByteTotal)
-	sample.DstLost = delta(cur.Egress.PktLostTotal, prev.Egress.PktLostTotal)
-	sample.DstRetrans = delta(cur.Egress.PktRetransTotal, prev.Egress.PktRetransTotal)
-	sample.DstDropped = delta(cur.Egress.PktDroppedTotal, prev.Egress.PktDroppedTotal)
-	sample.DstNAKCount = delta(cur.Egress.PktNAKTotal, prev.Egress.PktNAKTotal)
-	if legacyBoundary(cur.Egress, prev.Egress) {
-		sample.DstPackets, sample.DstBytes = 0, 0
-		sample.DstLost, sample.DstRetrans, sample.DstDropped, sample.DstNAKCount = 0, 0, 0, 0
-	}
-	if cur.ProtocolCountersVersion == 1 {
-		sample.DstProtocolPackets = delta(cur.Egress.SinglePktTotal, prev.Egress.SinglePktTotal)
-	}
-	sample.DstReconnects = delta(cur.Egress.ReconnectsTotal, prev.Egress.ReconnectsTotal)
+	sample.DstPackets = outD.packets
+	sample.DstBytes = outD.bytes
+	sample.DstLost = outD.lost
+	sample.DstRetrans = outD.retrans
+	sample.DstDropped = outD.dropped
+	sample.DstNAKCount = outD.nak
+	sample.DstProtocolPackets = outD.protoPkts
+	sample.DstReconnects = outD.reconnects
 
 	// V4.0.1 Complete application-layer packet & byte conservation accounting
 	sample.AppRxOKPkts = delta(cur.App.RxOKPkts, prev.App.RxOKPkts)
@@ -543,6 +554,7 @@ func (t *EngineDeltaTracker) Apply(channelID string, cur EngineStats, sample *mo
 			PathTotalLost:    delta(curB.PathTotalLost, prevB.PathTotalLost),
 			PathTotalRetrans: delta(curB.PathTotalRetrans, prevB.PathTotalRetrans),
 			PathTotalDropped: delta(curB.PathTotalDropped, prevB.PathTotalDropped),
+			Members:          make([]model.BondingMemberStatus, 0, len(curB.Members)),
 		}
 		native := &out.NativeGroup
 		nativeValid := cur.ProtocolCountersVersion == 1 && native.Supported &&
@@ -596,13 +608,7 @@ func (t *EngineDeltaTracker) Apply(channelID string, cur EngineStats, sample *mo
 	sample.EgressBonding = mapBonding(cur.EgressBonding, prev.EgressBonding)
 
 	// Maintain legacy summary fields for older consumers without hiding either side
-	if sample.IngestBonding != nil {
-		sample.BondingMode = sample.IngestBonding.Mode
-		sample.BondingMembers = sample.IngestBonding.Members
-	} else if sample.EgressBonding != nil {
-		sample.BondingMode = sample.EgressBonding.Mode
-		sample.BondingMembers = sample.EgressBonding.Members
-	}
+	sample.SyncLegacyBonding()
 
 	// MPEG-TS Continuity Counter analysis deltas (unit: 188-byte TS packets)
 	mapTS := func(curT, prevT EngineTsCcStats) *model.TSContinuitySample {

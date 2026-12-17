@@ -134,29 +134,29 @@ func readMemPercent() float64 {
 	defer f.Close()
 
 	var total, avail uint64
+	var hasTotal, hasAvail bool
 	sc := bufio.NewScanner(f)
 	for sc.Scan() {
 		line := sc.Text()
-		if strings.HasPrefix(line, "MemTotal:") {
-			fields := strings.Fields(line)
-			if len(fields) >= 2 {
+		if !hasTotal && strings.HasPrefix(line, "MemTotal:") {
+			if fields := strings.Fields(line); len(fields) >= 2 {
 				total, _ = strconv.ParseUint(fields[1], 10, 64)
+				hasTotal = true
 			}
-		} else if strings.HasPrefix(line, "MemAvailable:") {
-			fields := strings.Fields(line)
-			if len(fields) >= 2 {
+		} else if !hasAvail && strings.HasPrefix(line, "MemAvailable:") {
+			if fields := strings.Fields(line); len(fields) >= 2 {
 				avail, _ = strconv.ParseUint(fields[1], 10, 64)
+				hasAvail = true
 			}
 		}
+		if hasTotal && hasAvail {
+			break
+		}
 	}
-	if total == 0 {
+	if total == 0 || avail >= total {
 		return 0
 	}
-	used := float64(total-avail) / float64(total) * 100.0
-	if used < 0 {
-		return 0
-	}
-	return used
+	return float64(total-avail) / float64(total) * 100.0
 }
 
 func readLoad1() float64 {
@@ -204,9 +204,8 @@ func readNetDevBytes() (rxTotal, txTotal uint64) {
 
 // ParseUDPSNMP parses the two "Udp:" lines from /proc/net/snmp text.
 func ParseUDPSNMP(content string) (inErrors, rcvbufErrors, sndbufErrors int64) {
-	lines := strings.Split(content, "\n")
 	var headers []string
-	for _, line := range lines {
+	for line := range strings.SplitSeq(content, "\n") {
 		if !strings.HasPrefix(line, "Udp:") {
 			continue
 		}

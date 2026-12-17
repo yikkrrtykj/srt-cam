@@ -1,12 +1,15 @@
 package web
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io/fs"
 	"net/http"
+	"net/url"
 	"path"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -194,6 +197,7 @@ type Server struct {
 	mu            sync.RWMutex
 	local         model.NodeLiveStatus
 	overview      OverviewResponse
+	overviewJSON  []byte
 
 	sseMu   sync.Mutex
 	sseSubs map[chan []byte]struct{}
@@ -291,8 +295,9 @@ func (s *Server) UpdateSnapshot(local model.NodeLiveStatus, sheet config.EventSh
 		return nodes[i].NodeID < nodes[j].NodeID
 	})
 
-	s.mu.Lock()
+	s.mu.RLock()
 	highRTT := s.cfg.Thresholds.HighRTTMs
+	s.mu.RUnlock()
 	if highRTT <= 0 {
 		highRTT = 250
 	}
@@ -306,11 +311,19 @@ func (s *Server) UpdateSnapshot(local model.NodeLiveStatus, sheet config.EventSh
 		Nodes:     nodes,
 		Groups:    groups,
 	}
+	payload, err := json.Marshal(ov)
+
+	s.mu.Lock()
 	s.local = local
 	s.overview = ov
+	if err == nil {
+		s.overviewJSON = payload
+	} else {
+		s.overviewJSON = nil
+	}
 	s.mu.Unlock()
 
-	if payload, err := json.Marshal(ov); err == nil {
+	if err == nil {
 		s.broadcastSSE(payload)
 	}
 	return ov
@@ -469,7 +482,7 @@ func (s *Server) withAuth(next func(http.ResponseWriter, *http.Request, string))
 	return func(w http.ResponseWriter, r *http.Request) {
 		user, ok := s.authMgr.AuthenticatedUser(r)
 		if !ok {
-			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "请先登录"})
+			writeError(w, http.StatusUnauthorized, "请先登录")
 			return
 		}
 		next(w, r, user)
@@ -479,11 +492,11 @@ func (s *Server) withAuth(next func(http.ResponseWriter, *http.Request, string))
 func (s *Server) withClusterAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if !s.authMgr.VerifyClusterToken(r) {
-			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid cluster token"})
+			writeError(w, http.StatusUnauthorized, "invalid cluster token")
 			return
 		}
 		if target := r.Header.Get(cluster.PeerNodeHeader); target != "" && target != s.cfg.NodeID {
-			writeJSON(w, http.StatusConflict, map[string]string{"error": "peer target node ID mismatch"})
+			writeError(w, http.StatusConflict, "peer target node ID mismatch")
 			return
 		}
 		w.Header().Set(cluster.PeerNodeHeader, s.cfg.NodeID)
@@ -524,13 +537,13 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		Username string `json:"username"`
 		Password string `json:"password"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&body); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+	if err := decodeJSONBody(w, r, 4096, &body); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid json")
 		return
 	}
 	code, err := s.authMgr.Login(w, r, body.Username, body.Password)
 	if err != nil {
-		writeJSON(w, code, map[string]string{"error": err.Error()})
+		writeError(w, code, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "username": body.Username})
@@ -541,19 +554,31 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
-func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request, _ string) {
-	start := time.Now()
+func (s *Server) overviewSnapshotJSON() ([]byte, int64) {
 	s.mu.RLock()
+	raw := s.overviewJSON
+	updatedAt := s.overview.UpdatedAt
+	if raw != nil {
+		s.mu.RUnlock()
+		return raw, updatedAt
+	}
 	ov := s.overview
 	s.mu.RUnlock()
+	raw, _ = json.Marshal(ov)
+	return raw, updatedAt
+}
+
+func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request, _ string) {
+	start := time.Now()
+	raw, _ := s.overviewSnapshotJSON()
 	setServerTiming(w, start)
-	writeJSON(w, http.StatusOK, ov)
+	writeRawJSON(w, http.StatusOK, raw)
 }
 
 func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request, _ string) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "streaming unsupported"})
+		writeError(w, http.StatusInternalServerError, "streaming unsupported")
 		return
 	}
 	w.Header().Set("Content-Type", "text/event-stream")
@@ -572,9 +597,7 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request, _ string) {
 	}()
 
 	// Send current snapshot immediately
-	s.mu.RLock()
-	initPayload, _ := json.Marshal(s.overview)
-	s.mu.RUnlock()
+	initPayload, _ := s.overviewSnapshotJSON()
 	_, _ = fmt.Fprintf(w, "event: overview\ndata: %s\n\n", initPayload)
 	flusher.Flush()
 
@@ -609,55 +632,24 @@ func (s *Server) broadcastSSE(payload []byte) {
 func (s *Server) handleTimeline(w http.ResponseWriter, r *http.Request, _ string) {
 	start := time.Now()
 	groupID := r.PathValue("groupID")
+	q := r.URL.Query()
 	now := time.Now().Unix()
-	toTS := parseInt64Query(r, "to", now)
-	fromTS := parseInt64Query(r, "from", toTS-300) // default last 5 min
+	toTS := parseInt64Param(q, "to", now)
+	fromTS := parseInt64Param(q, "from", toTS-300) // default last 5 min
 	if fromTS >= toTS {
 		fromTS = toTS - 300
 	}
 
 	sheet := s.events.Get()
-	var target *config.SignalGroupConfig
-	for i := range sheet.SignalGroups {
-		if sheet.SignalGroups[i].ID == groupID {
-			target = &sheet.SignalGroups[i]
-			break
-		}
-	}
+	target := findSignalGroup(&sheet, groupID)
 	if target == nil {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": "signal group not found"})
+		writeError(w, http.StatusNotFound, "signal group not found")
 		return
 	}
-
-	// Find current live group summary
-	var liveGrp model.SignalGroupLiveView
-	s.mu.RLock()
-	for _, g := range s.overview.Groups {
-		if g.ID == groupID {
-			liveGrp = g
-			break
-		}
-	}
-	localDisplayName := s.cfg.DisplayName
-	highRTT := s.cfg.Thresholds.HighRTTMs
-	if highRTT <= 0 {
-		highRTT = 250
-	}
-	peersCopy := make([]config.PeerNodeConfig, len(s.cfg.Peers))
-	copy(peersCopy, s.cfg.Peers)
-	s.mu.RUnlock()
 
 	// A retry may narrow the resolved group to one remote physical route.
 	// Never accept arbitrary node/channel pairs from the query string.
 	legs := target.Legs
-	// The peer list may have changed since the last SSE tick.
-	for _, leg := range legs {
-		if leg.NodeID != s.cfg.NodeID {
-			liveGrp.PeerRevision = s.clusterMgr.PeerRevision()
-			break
-		}
-	}
-	q := r.URL.Query()
 	retry := q.Has("retry_node") || q.Has("retry_channel")
 	if retry {
 		node, channel := q.Get("retry_node"), q.Get("retry_channel")
@@ -670,27 +662,59 @@ func (s *Server) handleTimeline(w http.ResponseWriter, r *http.Request, _ string
 			}
 		}
 		if len(legs) != 1 {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid history retry route"})
+			writeError(w, http.StatusBadRequest, "invalid history retry route")
 			return
 		}
 	}
 
+	// Find current live group summary and resolve display names without copying peers.
+	var liveGrp model.SignalGroupLiveView
+	legNames := make([]string, len(legs))
+	s.mu.RLock()
+	for _, g := range s.overview.Groups {
+		if g.ID == groupID {
+			liveGrp = g
+			break
+		}
+	}
+	highRTT := s.cfg.Thresholds.HighRTTMs
+	if highRTT <= 0 {
+		highRTT = 250
+	}
+	for i, l := range legs {
+		if l.NodeID == s.cfg.NodeID {
+			legNames[i] = s.cfg.DisplayName
+			continue
+		}
+		legNames[i] = l.NodeID
+		for _, p := range s.cfg.Peers {
+			if p.NodeID == l.NodeID && p.DisplayName != "" {
+				legNames[i] = p.DisplayName
+				break
+			}
+		}
+	}
+	s.mu.RUnlock()
+
+	// The peer list may have changed since the last SSE tick.
+	for _, leg := range legs {
+		if leg.NodeID != s.cfg.NodeID {
+			liveGrp.PeerRevision = s.clusterMgr.PeerRevision()
+			break
+		}
+	}
+
 	legsOut := make([]LegTimeline, len(legs))
+	var evs []model.FaultEvent
+	var evErr error
 	var wg sync.WaitGroup
 	for idx, leg := range legs {
 		wg.Add(1)
-		go func(i int, l config.LegConfig) {
+		go func(i int, l config.LegConfig, nodeName string) {
 			defer wg.Done()
-			lt := LegTimeline{Leg: l, Node: l.NodeID}
+			lt := LegTimeline{Leg: l, Node: nodeName}
 			if l.NodeID == s.cfg.NodeID {
-				lt.Node = localDisplayName
 				lt.SampleIntervalSec = s.cfg.SampleIntervalSec
-			} else {
-				for _, p := range peersCopy {
-					if p.NodeID == l.NodeID && p.DisplayName != "" {
-						lt.Node = p.DisplayName
-					}
-				}
 			}
 			data, err := s.readTimeline(r.Context(), timelineKey{l.NodeID, l.ChannelID, fromTS, toTS, liveGrp.PeerRevision})
 			if err != nil {
@@ -705,21 +729,23 @@ func (s *Server) handleTimeline(w http.ResponseWriter, r *http.Request, _ string
 				lt.Host = []model.HostSample{}
 			}
 			legsOut[i] = lt
-		}(idx, leg)
+		}(idx, leg, legNames[idx])
+	}
+	if !retry {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			window := eventWindow{groupID, fromTS, toTS}
+			evs, evErr = s.historyEvents.read(r.Context(), window, func(ctx context.Context) ([]model.FaultEvent, error) {
+				return s.store.QueryFaultEvents(ctx, groupID, fromTS, toTS, 100)
+			})
+		}()
 	}
 	wg.Wait()
 
-	var evs []model.FaultEvent
-	if !retry {
-		window := eventWindow{groupID, fromTS, toTS}
-		var err error
-		evs, err = s.historyEvents.read(r.Context(), window, func(ctx context.Context) ([]model.FaultEvent, error) {
-			return s.store.QueryFaultEvents(ctx, groupID, fromTS, toTS, 100)
-		})
-		if err == errTimelineBusy {
-			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": err.Error()})
-			return
-		}
+	if evErr == errTimelineBusy {
+		writeError(w, http.StatusServiceUnavailable, evErr.Error())
+		return
 	}
 	if evs == nil {
 		evs = []model.FaultEvent{}
@@ -740,13 +766,14 @@ func (s *Server) handleTimeline(w http.ResponseWriter, r *http.Request, _ string
 }
 
 func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request, _ string) {
+	q := r.URL.Query()
 	now := time.Now().Unix()
-	toTS := parseInt64Query(r, "to", now)
-	fromTS := parseInt64Query(r, "from", toTS-86400*7)
-	groupID := r.URL.Query().Get("group_id")
+	toTS := parseInt64Param(q, "to", now)
+	fromTS := parseInt64Param(q, "from", toTS-86400*7)
+	groupID := q.Get("group_id")
 	evs, err := s.store.QueryFaultEvents(r.Context(), groupID, fromTS, toTS, 200)
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	if evs == nil {
@@ -761,30 +788,25 @@ func (s *Server) handleGetEventSheet(w http.ResponseWriter, r *http.Request, _ s
 
 func (s *Server) handlePutEventSheet(w http.ResponseWriter, r *http.Request, user string) {
 	var next config.EventSheet
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&next); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "无效 JSON 格式：" + err.Error()})
+	if err := decodeJSONBody(w, r, 1<<20, &next); err != nil {
+		writeError(w, http.StatusBadRequest, "无效 JSON 格式："+err.Error())
 		return
 	}
 	if err := config.ValidateEventSheet(next); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	cur := s.events.Get()
 	if err := config.ValidateEditLock(cur, next); err != nil {
-		writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+		writeError(w, http.StatusConflict, err.Error())
 		return
 	}
 	if err := s.events.Save(next); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	_ = s.store.InsertAudit(r.Context(), model.AuditEntry{
-		Username: user,
-		NodeID:   s.cfg.NodeID,
-		Action:   "update_event_sheet",
-		Target:   next.EventName,
-		Detail:   fmt.Sprintf("更新场次信号表（共 %d 组逻辑信号）", len(next.SignalGroups)),
-	})
+	s.recordAudit(r.Context(), user, s.cfg.NodeID, "update_event_sheet", next.EventName,
+		fmt.Sprintf("更新场次信号表（共 %d 组逻辑信号）", len(next.SignalGroups)))
 	s.triggerRefresh()
 	writeJSON(w, http.StatusOK, next)
 }
@@ -794,22 +816,17 @@ func (s *Server) handleToggleExpectedActive(w http.ResponseWriter, r *http.Reque
 	var body struct {
 		ExpectedActive bool `json:"expected_active"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024)).Decode(&body); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+	if err := decodeJSONBody(w, r, 1024, &body); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid json")
 		return
 	}
 	sheet, err := s.events.SetExpectedActive(groupID, body.ExpectedActive)
 	if err != nil {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+		writeError(w, http.StatusNotFound, err.Error())
 		return
 	}
-	_ = s.store.InsertAudit(r.Context(), model.AuditEntry{
-		Username: user,
-		NodeID:   s.cfg.NodeID,
-		Action:   "toggle_expected_active",
-		Target:   groupID,
-		Detail:   fmt.Sprintf("expected_active=%v", body.ExpectedActive),
-	})
+	s.recordAudit(r.Context(), user, s.cfg.NodeID, "toggle_expected_active", groupID,
+		fmt.Sprintf("expected_active=%v", body.ExpectedActive))
 	s.triggerRefresh()
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "event_sheet": sheet})
 }
@@ -820,21 +837,15 @@ func (s *Server) handleSetGroupEnabled(w http.ResponseWriter, r *http.Request, u
 		Enabled bool `json:"enabled"`
 		Force   bool `json:"force"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024)).Decode(&body); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+	if err := decodeJSONBody(w, r, 1024, &body); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid json")
 		return
 	}
 
 	cur := s.events.Get()
-	var target *config.SignalGroupConfig
-	for i := range cur.SignalGroups {
-		if cur.SignalGroups[i].ID == groupID {
-			target = &cur.SignalGroups[i]
-			break
-		}
-	}
+	target := findSignalGroup(&cur, groupID)
 	if target == nil {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": "未找到该信号通道"})
+		writeError(w, http.StatusNotFound, "未找到该信号通道")
 		return
 	}
 
@@ -877,16 +888,14 @@ func (s *Server) handleSetGroupEnabled(w http.ResponseWriter, r *http.Request, u
 			if body.Enabled {
 				opText = "启动"
 			}
-			writeJSON(w, http.StatusBadGateway, map[string]string{
-				"error": fmt.Sprintf("%s通道 %s/%s 失败：%v", opText, leg.NodeID, leg.ChannelID, err),
-			})
+			writeError(w, http.StatusBadGateway, fmt.Sprintf("%s通道 %s/%s 失败：%v", opText, leg.NodeID, leg.ChannelID, err))
 			return
 		}
 	}
 
 	sheet, err := s.events.SetEnabled(groupID, body.Enabled)
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 
@@ -896,13 +905,7 @@ func (s *Server) handleSetGroupEnabled(w http.ResponseWriter, r *http.Request, u
 		action = "start_signal_stream"
 		detail = fmt.Sprintf("启动信号流「%s」（容器已运行，传输参数已锁定）", target.Name)
 	}
-	_ = s.store.InsertAudit(r.Context(), model.AuditEntry{
-		Username: user,
-		NodeID:   s.cfg.NodeID,
-		Action:   action,
-		Target:   target.Name,
-		Detail:   detail,
-	})
+	s.recordAudit(r.Context(), user, s.cfg.NodeID, action, target.Name, detail)
 	s.triggerRefresh()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":          true,
@@ -917,19 +920,19 @@ func (s *Server) handleRestartChannel(w http.ResponseWriter, r *http.Request, us
 	var body struct {
 		ConfirmChannelID string `json:"confirm_channel_id"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024)).Decode(&body); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+	if err := decodeJSONBody(w, r, 1024, &body); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid json")
 		return
 	}
 	if strings.TrimSpace(body.ConfirmChannelID) != channelID {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "二次确认通道名不匹配，已拒绝重启"})
+		writeError(w, http.StatusBadRequest, "二次确认通道名不匹配，已拒绝重启")
 		return
 	}
 
 	var err error
 	if nodeID == s.cfg.NodeID {
 		if s.restartFn == nil {
-			writeJSON(w, http.StatusNotImplemented, map[string]string{"error": "restart not wired"})
+			writeError(w, http.StatusNotImplemented, "restart not wired")
 			return
 		}
 		err = s.restartFn(r.Context(), channelID)
@@ -937,24 +940,19 @@ func (s *Server) handleRestartChannel(w http.ResponseWriter, r *http.Request, us
 		err = s.clusterMgr.RestartPeerChannel(r.Context(), nodeID, channelID, user)
 	}
 	if err != nil {
-		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "单路重启失败：" + err.Error()})
+		writeError(w, http.StatusBadGateway, "单路重启失败："+err.Error())
 		return
 	}
 
-	_ = s.store.InsertAudit(r.Context(), model.AuditEntry{
-		Username: user,
-		NodeID:   nodeID,
-		Action:   "safe_single_restart",
-		Target:   channelID,
-		Detail:   fmt.Sprintf("已安全重启单路 %s/%s（不影响同节点其他通道）", nodeID, channelID),
-	})
+	s.recordAudit(r.Context(), user, nodeID, "safe_single_restart", channelID,
+		fmt.Sprintf("已安全重启单路 %s/%s（不影响同节点其他通道）", nodeID, channelID))
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "node_id": nodeID, "channel_id": channelID})
 }
 
 func (s *Server) handleAudit(w http.ResponseWriter, r *http.Request, _ string) {
 	entries, err := s.store.QueryAudit(r.Context(), 100)
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	if entries == nil {
@@ -1010,8 +1008,8 @@ func (s *Server) handleGetAlertConfig(w http.ResponseWriter, r *http.Request, _ 
 
 func (s *Server) handlePutAlertConfig(w http.ResponseWriter, r *http.Request, user string) {
 	var body AlertConfigUpdate
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&body); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "无效 JSON 格式：" + err.Error()})
+	if err := decodeJSONBody(w, r, 64<<10, &body); err != nil {
+		writeError(w, http.StatusBadRequest, "无效 JSON 格式："+err.Error())
 		return
 	}
 
@@ -1028,7 +1026,7 @@ func (s *Server) handlePutAlertConfig(w http.ResponseWriter, r *http.Request, us
 		nextFeishu.WebhookURL = ""
 	} else if u := strings.TrimSpace(body.Feishu.WebhookURL); u != "" {
 		if !strings.HasPrefix(u, "https://") && !strings.HasPrefix(u, "http://") {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "飞书 Webhook 地址必须以 https:// 或 http:// 开头"})
+			writeError(w, http.StatusBadRequest, "飞书 Webhook 地址必须以 https:// 或 http:// 开头")
 			return
 		}
 		nextFeishu.WebhookURL = u
@@ -1040,21 +1038,21 @@ func (s *Server) handlePutAlertConfig(w http.ResponseWriter, r *http.Request, us
 	}
 	if body.Feishu.DebounceSec > 0 {
 		if body.Feishu.DebounceSec > 600 {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "持续防抖时长需在 1 ~ 600 秒之间"})
+			writeError(w, http.StatusBadRequest, "持续防抖时长需在 1 ~ 600 秒之间")
 			return
 		}
 		nextFeishu.DebounceSec = body.Feishu.DebounceSec
 	}
 	if body.Feishu.CooldownSec > 0 {
 		if body.Feishu.CooldownSec < 10 || body.Feishu.CooldownSec > 86400 {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "重复提醒间隔需在 10 ~ 86400 秒之间"})
+			writeError(w, http.StatusBadRequest, "重复提醒间隔需在 10 ~ 86400 秒之间")
 			return
 		}
 		nextFeishu.CooldownSec = body.Feishu.CooldownSec
 	}
 	if body.Feishu.WatchdogSec > 0 {
 		if body.Feishu.WatchdogSec < 5 || body.Feishu.WatchdogSec > 600 {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "备用告警节点启用延时需在 5 ~ 600 秒之间"})
+			writeError(w, http.StatusBadRequest, "备用告警节点启用延时需在 5 ~ 600 秒之间")
 			return
 		}
 		nextFeishu.WatchdogSec = body.Feishu.WatchdogSec
@@ -1062,7 +1060,7 @@ func (s *Server) handlePutAlertConfig(w http.ResponseWriter, r *http.Request, us
 	nextFeishu.DashboardBaseURL = strings.TrimRight(strings.TrimSpace(body.Feishu.DashboardBaseURL), "/")
 
 	if nextFeishu.Enabled && strings.TrimSpace(nextFeishu.WebhookURL) == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "启用飞书告警前请先填写 Webhook 地址"})
+		writeError(w, http.StatusBadRequest, "启用飞书告警前请先填写 Webhook 地址")
 		return
 	}
 
@@ -1087,7 +1085,7 @@ func (s *Server) handlePutAlertConfig(w http.ResponseWriter, r *http.Request, us
 
 	if onUpdate != nil {
 		if err := onUpdate(nextFeishu, nextTh); err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "保存告警配置失败：" + err.Error()})
+			writeError(w, http.StatusInternalServerError, "保存告警配置失败："+err.Error())
 			return
 		}
 	}
@@ -1097,19 +1095,15 @@ func (s *Server) handlePutAlertConfig(w http.ResponseWriter, r *http.Request, us
 	s.cfg.Thresholds = nextTh
 	if nextTh.HighRTTMs > 0 {
 		s.overview.HighRTTMs = nextTh.HighRTTMs
+		s.overviewJSON = nil
 	}
 	s.testFeishu = NewFeishuTestFunc(s.cfg)
 	view := s.buildAlertConfigViewLocked()
 	s.mu.Unlock()
 	s.triggerRefresh()
 
-	_ = s.store.InsertAudit(r.Context(), model.AuditEntry{
-		Username: user,
-		NodeID:   s.cfg.NodeID,
-		Action:   "update_alert_config",
-		Target:   "feishu",
-		Detail:   fmt.Sprintf("更新告警配置（飞书=%v，防抖=%ds，冷却=%ds，高时延=%.0fms）", nextFeishu.Enabled, nextFeishu.DebounceSec, nextFeishu.CooldownSec, nextTh.HighRTTMs),
-	})
+	s.recordAudit(r.Context(), user, s.cfg.NodeID, "update_alert_config", "feishu",
+		fmt.Sprintf("更新告警配置（飞书=%v，防抖=%ds，冷却=%ds，高时延=%.0fms）", nextFeishu.Enabled, nextFeishu.DebounceSec, nextFeishu.CooldownSec, nextTh.HighRTTMs))
 	writeJSON(w, http.StatusOK, view)
 }
 
@@ -1118,20 +1112,14 @@ func (s *Server) handleTestAlert(w http.ResponseWriter, r *http.Request, user st
 	testFn := s.testFeishu
 	s.mu.RUnlock()
 	if testFn == nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "飞书通知未开启或未配置 Webhook 地址，请先开启并保存配置"})
+		writeError(w, http.StatusBadRequest, "飞书通知未开启或未配置 Webhook 地址，请先开启并保存配置")
 		return
 	}
 	if err := testFn(r.Context()); err != nil {
-		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "飞书推送失败：" + err.Error()})
+		writeError(w, http.StatusBadGateway, "飞书推送失败："+err.Error())
 		return
 	}
-	_ = s.store.InsertAudit(r.Context(), model.AuditEntry{
-		Username: user,
-		NodeID:   s.cfg.NodeID,
-		Action:   "test_feishu_alert",
-		Target:   "feishu",
-		Detail:   "发送测试飞书告警卡片成功",
-	})
+	s.recordAudit(r.Context(), user, s.cfg.NodeID, "test_feishu_alert", "feishu", "发送测试飞书告警卡片成功")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -1167,8 +1155,8 @@ func (s *Server) handleGetNodesConfig(w http.ResponseWriter, r *http.Request, _ 
 
 func (s *Server) handlePutLocalNode(w http.ResponseWriter, r *http.Request, user string) {
 	var body LocalNodeUpdate
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&body); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "无效 JSON 格式：" + err.Error()})
+	if err := decodeJSONBody(w, r, 16<<10, &body); err != nil {
+		writeError(w, http.StatusBadRequest, "无效 JSON 格式："+err.Error())
 		return
 	}
 	displayName := strings.TrimSpace(body.DisplayName)
@@ -1181,14 +1169,13 @@ func (s *Server) handlePutLocalNode(w http.ResponseWriter, r *http.Request, user
 	s.configMu.Lock()
 	defer s.configMu.Unlock()
 	s.mu.RLock()
-	peers := make([]config.PeerNodeConfig, len(s.cfg.Peers))
-	copy(peers, s.cfg.Peers)
+	peers := slices.Clone(s.cfg.Peers)
 	onUpdate := s.onNodesConfigFn
 	s.mu.RUnlock()
 
 	if onUpdate != nil {
 		if err := onUpdate(displayName, region, publicIP, peers); err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "保存本机信息失败：" + err.Error()})
+			writeError(w, http.StatusInternalServerError, "保存本机信息失败："+err.Error())
 			return
 		}
 	}
@@ -1200,44 +1187,44 @@ func (s *Server) handlePutLocalNode(w http.ResponseWriter, r *http.Request, user
 	s.local.DisplayName = displayName
 	s.local.Region = region
 	s.local.PublicIP = publicIP
-	for i := range s.overview.Nodes {
-		if s.overview.Nodes[i].NodeID == s.cfg.NodeID {
-			s.overview.Nodes[i].DisplayName = displayName
-			s.overview.Nodes[i].Region = region
-			s.overview.Nodes[i].PublicIP = publicIP
+	if len(s.overview.Nodes) > 0 {
+		nodes := slices.Clone(s.overview.Nodes)
+		for i := range nodes {
+			if nodes[i].NodeID == s.cfg.NodeID {
+				nodes[i].DisplayName = displayName
+				nodes[i].Region = region
+				nodes[i].PublicIP = publicIP
+			}
 		}
+		s.overview.Nodes = nodes
 	}
+	s.overviewJSON = nil
 	view := s.buildNodesConfigViewLocked()
 	s.mu.Unlock()
 
-	_ = s.store.InsertAudit(r.Context(), model.AuditEntry{
-		Username: user,
-		NodeID:   s.cfg.NodeID,
-		Action:   "update_local_node",
-		Target:   s.cfg.NodeID,
-		Detail:   fmt.Sprintf("更新本机信息（名称=%s，机房=%s，IP=%s）", displayName, region, publicIP),
-	})
+	s.recordAudit(r.Context(), user, s.cfg.NodeID, "update_local_node", s.cfg.NodeID,
+		fmt.Sprintf("更新本机信息（名称=%s，机房=%s，IP=%s）", displayName, region, publicIP))
 	writeJSON(w, http.StatusOK, view)
 }
 
 func (s *Server) handleUpsertPeer(w http.ResponseWriter, r *http.Request, user string) {
 	var body PeerNodeUpsert
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&body); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "无效 JSON 格式：" + err.Error()})
+	if err := decodeJSONBody(w, r, 16<<10, &body); err != nil {
+		writeError(w, http.StatusBadRequest, "无效 JSON 格式："+err.Error())
 		return
 	}
 	nodeID := strings.TrimSpace(body.NodeID)
 	apiURL := strings.TrimRight(strings.TrimSpace(body.APIURL), "/")
 	if nodeID == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "服务器标识（如 vps-2）不能为空"})
+		writeError(w, http.StatusBadRequest, "服务器标识（如 vps-2）不能为空")
 		return
 	}
 	if nodeID == s.cfg.NodeID {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "服务器标识不能与本机相同"})
+		writeError(w, http.StatusBadRequest, "服务器标识不能与本机相同")
 		return
 	}
 	if err := config.ValidatePeerURL(apiURL); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
@@ -1247,8 +1234,7 @@ func (s *Server) handleUpsertPeer(w http.ResponseWriter, r *http.Request, user s
 	displayName := s.cfg.DisplayName
 	region := s.cfg.Region
 	publicIP := s.cfg.PublicIP
-	peers := make([]config.PeerNodeConfig, len(s.cfg.Peers))
-	copy(peers, s.cfg.Peers)
+	peers := slices.Clone(s.cfg.Peers)
 	onUpdate := s.onNodesConfigFn
 	s.mu.RUnlock()
 
@@ -1269,7 +1255,7 @@ func (s *Server) handleUpsertPeer(w http.ResponseWriter, r *http.Request, user s
 		if foundIdx >= 0 && peers[foundIdx].APIToken != "" {
 			token = peers[foundIdx].APIToken
 		} else {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请提供远端服务器的 Cluster Token"})
+			writeError(w, http.StatusBadRequest, "请提供远端服务器的 Cluster Token")
 			return
 		}
 	}
@@ -1290,7 +1276,7 @@ func (s *Server) handleUpsertPeer(w http.ResponseWriter, r *http.Request, user s
 
 	if onUpdate != nil {
 		if err := onUpdate(displayName, region, publicIP, peers); err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "保存服务器列表失败：" + err.Error()})
+			writeError(w, http.StatusInternalServerError, "保存服务器列表失败："+err.Error())
 			return
 		}
 	}
@@ -1300,20 +1286,15 @@ func (s *Server) handleUpsertPeer(w http.ResponseWriter, r *http.Request, user s
 	view := s.buildNodesConfigViewLocked()
 	s.mu.Unlock()
 
-	_ = s.store.InsertAudit(r.Context(), model.AuditEntry{
-		Username: user,
-		NodeID:   s.cfg.NodeID,
-		Action:   "upsert_peer_node",
-		Target:   nodeID,
-		Detail:   fmt.Sprintf("保存远端服务器 %s (%s)", nodeID, apiURL),
-	})
+	s.recordAudit(r.Context(), user, s.cfg.NodeID, "upsert_peer_node", nodeID,
+		fmt.Sprintf("保存远端服务器 %s (%s)", nodeID, apiURL))
 	writeJSON(w, http.StatusOK, view)
 }
 
 func (s *Server) handleDeletePeer(w http.ResponseWriter, r *http.Request, user string) {
 	nodeID := strings.TrimSpace(r.PathValue("nodeID"))
 	if nodeID == "" || nodeID == s.cfg.NodeID {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "不能移除本机服务器"})
+		writeError(w, http.StatusBadRequest, "不能移除本机服务器")
 		return
 	}
 
@@ -1323,7 +1304,7 @@ func (s *Server) handleDeletePeer(w http.ResponseWriter, r *http.Request, user s
 	displayName := s.cfg.DisplayName
 	region := s.cfg.Region
 	publicIP := s.cfg.PublicIP
-	var nextPeers []config.PeerNodeConfig
+	nextPeers := make([]config.PeerNodeConfig, 0, len(s.cfg.Peers))
 	removed := false
 	for _, p := range s.cfg.Peers {
 		if p.NodeID == nodeID {
@@ -1336,16 +1317,13 @@ func (s *Server) handleDeletePeer(w http.ResponseWriter, r *http.Request, user s
 	s.mu.RUnlock()
 
 	if !removed {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": "未找到该远端服务器"})
+		writeError(w, http.StatusNotFound, "未找到该远端服务器")
 		return
-	}
-	if nextPeers == nil {
-		nextPeers = []config.PeerNodeConfig{}
 	}
 
 	if onUpdate != nil {
 		if err := onUpdate(displayName, region, publicIP, nextPeers); err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "移除服务器失败：" + err.Error()})
+			writeError(w, http.StatusInternalServerError, "移除服务器失败："+err.Error())
 			return
 		}
 	}
@@ -1355,13 +1333,8 @@ func (s *Server) handleDeletePeer(w http.ResponseWriter, r *http.Request, user s
 	view := s.buildNodesConfigViewLocked()
 	s.mu.Unlock()
 
-	_ = s.store.InsertAudit(r.Context(), model.AuditEntry{
-		Username: user,
-		NodeID:   s.cfg.NodeID,
-		Action:   "delete_peer_node",
-		Target:   nodeID,
-		Detail:   fmt.Sprintf("移除远端服务器 %s", nodeID),
-	})
+	s.recordAudit(r.Context(), user, s.cfg.NodeID, "delete_peer_node", nodeID,
+		fmt.Sprintf("移除远端服务器 %s", nodeID))
 	writeJSON(w, http.StatusOK, view)
 }
 
@@ -1374,10 +1347,11 @@ func (s *Server) handlePeerLive(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePeerTimeline(w http.ResponseWriter, r *http.Request) {
-	channelID := r.URL.Query().Get("channel_id")
+	q := r.URL.Query()
+	channelID := q.Get("channel_id")
 	now := time.Now().Unix()
-	toTS := parseInt64Query(r, "to", now)
-	fromTS := parseInt64Query(r, "from", toTS-300)
+	toTS := parseInt64Param(q, "to", now)
+	fromTS := parseInt64Param(q, "from", toTS-300)
 
 	data, err := s.readTimeline(r.Context(), timelineKey{s.cfg.NodeID, channelID, fromTS, toTS, 0})
 	if err != nil {
@@ -1385,7 +1359,7 @@ func (s *Server) handlePeerTimeline(w http.ResponseWriter, r *http.Request) {
 		if err == errTimelineBusy {
 			status = http.StatusServiceUnavailable
 		}
-		writeJSON(w, status, map[string]string{"error": err.Error()})
+		writeError(w, status, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, data)
@@ -1396,28 +1370,23 @@ func (s *Server) handlePeerRestart(w http.ResponseWriter, r *http.Request) {
 		ChannelID string `json:"channel_id"`
 		Operator  string `json:"operator"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024)).Decode(&body); err != nil || body.ChannelID == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request"})
+	if err := decodeJSONBody(w, r, 1024, &body); err != nil || body.ChannelID == "" {
+		writeError(w, http.StatusBadRequest, "invalid request")
 		return
 	}
 	if !s.allowPeerMediaControl(w, r, body.ChannelID) {
 		return
 	}
 	if s.restartFn == nil {
-		writeJSON(w, http.StatusNotImplemented, map[string]string{"error": "restart not configured"})
+		writeError(w, http.StatusNotImplemented, "restart not configured")
 		return
 	}
 	if err := s.restartFn(r.Context(), body.ChannelID); err != nil {
-		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		writeError(w, http.StatusBadGateway, err.Error())
 		return
 	}
-	_ = s.store.InsertAudit(r.Context(), model.AuditEntry{
-		Username: "peer:" + body.Operator,
-		NodeID:   s.cfg.NodeID,
-		Action:   "safe_single_restart",
-		Target:   body.ChannelID,
-		Detail:   "由集群控制台发起的单路安全重启",
-	})
+	s.recordAudit(r.Context(), "peer:"+body.Operator, s.cfg.NodeID, "safe_single_restart", body.ChannelID,
+		"由集群控制台发起的单路安全重启")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -1427,24 +1396,24 @@ func (s *Server) handlePeerChannelPower(w http.ResponseWriter, r *http.Request) 
 		Action    string `json:"action"` // start | stop
 		Operator  string `json:"operator"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024)).Decode(&body); err != nil || body.ChannelID == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request"})
+	if err := decodeJSONBody(w, r, 1024, &body); err != nil || body.ChannelID == "" {
+		writeError(w, http.StatusBadRequest, "invalid request")
 		return
 	}
 	if body.Action != "start" && body.Action != "stop" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "action must be start or stop"})
+		writeError(w, http.StatusBadRequest, "action must be start or stop")
 		return
 	}
 	if !s.allowPeerMediaControl(w, r, body.ChannelID) {
 		return
 	}
 	if s.powerFn == nil {
-		writeJSON(w, http.StatusNotImplemented, map[string]string{"error": "power control not configured"})
+		writeError(w, http.StatusNotImplemented, "power control not configured")
 		return
 	}
 	start := body.Action == "start"
 	if err := s.powerFn(r.Context(), body.ChannelID, start); err != nil {
-		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		writeError(w, http.StatusBadGateway, err.Error())
 		return
 	}
 	actionName := "stop_signal_stream"
@@ -1453,20 +1422,14 @@ func (s *Server) handlePeerChannelPower(w http.ResponseWriter, r *http.Request) 
 		actionName = "start_signal_stream"
 		detail = "由集群控制台启动单路容器"
 	}
-	_ = s.store.InsertAudit(r.Context(), model.AuditEntry{
-		Username: "peer:" + body.Operator,
-		NodeID:   s.cfg.NodeID,
-		Action:   actionName,
-		Target:   body.ChannelID,
-		Detail:   detail,
-	})
+	s.recordAudit(r.Context(), "peer:"+body.Operator, s.cfg.NodeID, actionName, body.ChannelID, detail)
 	s.triggerRefresh()
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 func (s *Server) allowPeerMediaControl(w http.ResponseWriter, r *http.Request, channelID string) bool {
 	if r.Header.Get(cluster.PeerNodeHeader) != s.cfg.NodeID {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "peer target node ID required"})
+		writeError(w, http.StatusBadRequest, "peer target node ID required")
 		return false
 	}
 	for _, group := range s.events.Get().SignalGroups {
@@ -1476,28 +1439,30 @@ func (s *Server) allowPeerMediaControl(w http.ResponseWriter, r *http.Request, c
 			}
 		}
 	}
-	writeJSON(w, http.StatusNotFound, map[string]string{"error": "media channel not configured on this node"})
+	writeError(w, http.StatusNotFound, "media channel not configured on this node")
 	return false
 }
 
 func (s *Server) handleChannelLogs(w http.ResponseWriter, r *http.Request, _ string) {
 	nodeID := r.PathValue("nodeID")
 	channelID := r.PathValue("channelID")
-	sinceSec := int(parseInt64Query(r, "since", 1800))
-	tail := int(parseInt64Query(r, "tail", 300))
+	q := r.URL.Query()
+	sinceSec := int(parseInt64Param(q, "since", 1800))
+	tail := int(parseInt64Param(q, "tail", 300))
 	if tail < 20 {
 		tail = 20
 	}
 	if tail > 1000 {
 		tail = 1000
 	}
-	hideStats := r.URL.Query().Get("hide_stats") == "1" || r.URL.Query().Get("hide_stats") == "true"
+	hideRaw := q.Get("hide_stats")
+	hideStats := hideRaw == "1" || hideRaw == "true"
 
 	var raw string
 	var err error
 	if nodeID == s.cfg.NodeID {
 		if s.logsFn == nil {
-			writeJSON(w, http.StatusNotImplemented, map[string]string{"error": "logs fetcher not configured"})
+			writeError(w, http.StatusNotImplemented, "logs fetcher not configured")
 			return
 		}
 		raw, err = s.logsFn(r.Context(), channelID, sinceSec, tail)
@@ -1505,42 +1470,47 @@ func (s *Server) handleChannelLogs(w http.ResponseWriter, r *http.Request, _ str
 		raw, err = s.clusterMgr.QueryPeerLogs(r.Context(), nodeID, channelID, sinceSec, tail)
 	}
 	if err != nil {
-		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "日志读取失败：" + err.Error()})
+		writeError(w, http.StatusBadGateway, "日志读取失败："+err.Error())
 		return
 	}
 
 	all := parseLogLines(raw)
-	filtered := make([]LogLine, 0, len(all))
-	for _, l := range all {
-		if hideStats && l.IsStats {
-			continue
+	lines := all
+	if hideStats {
+		lines = make([]LogLine, 0, len(all))
+		for _, l := range all {
+			if !l.IsStats {
+				lines = append(lines, l)
+			}
 		}
-		filtered = append(filtered, l)
+	} else if lines == nil {
+		lines = []LogLine{}
 	}
 	writeJSON(w, http.StatusOK, ChannelLogsResponse{
 		NodeID:     nodeID,
 		ChannelID:  channelID,
 		FetchedAt:  time.Now().Unix(),
 		TotalLines: len(all),
-		Lines:      filtered,
+		Lines:      lines,
 	})
 }
 
 func (s *Server) handlePeerLogs(w http.ResponseWriter, r *http.Request) {
-	channelID := r.URL.Query().Get("channel_id")
+	q := r.URL.Query()
+	channelID := q.Get("channel_id")
 	if channelID == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "channel_id required"})
+		writeError(w, http.StatusBadRequest, "channel_id required")
 		return
 	}
 	if s.logsFn == nil {
-		writeJSON(w, http.StatusNotImplemented, map[string]string{"error": "logs fetcher not configured"})
+		writeError(w, http.StatusNotImplemented, "logs fetcher not configured")
 		return
 	}
-	sinceSec := int(parseInt64Query(r, "since", 1800))
-	tail := int(parseInt64Query(r, "tail", 300))
+	sinceSec := int(parseInt64Param(q, "since", 1800))
+	tail := int(parseInt64Param(q, "tail", 300))
 	raw, err := s.logsFn(r.Context(), channelID, sinceSec, tail)
 	if err != nil {
-		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		writeError(w, http.StatusBadGateway, err.Error())
 		return
 	}
 	w.Header().Set(cluster.PeerChannelHeader, channelID)
@@ -1555,20 +1525,14 @@ func (s *Server) handleChannelThumbnail(w http.ResponseWriter, r *http.Request, 
 	if nodeID == s.cfg.NodeID {
 		if s.thumbnailFn != nil {
 			if data, ct, ok := s.thumbnailFn(channelID); ok && len(data) > 0 {
-				w.Header().Set("Content-Type", ct)
-				w.Header().Set("Cache-Control", "no-store")
-				w.WriteHeader(http.StatusOK)
-				_, _ = w.Write(data)
+				writeThumbnail(w, ct, data)
 				return
 			}
 		}
 	} else if !s.cfg.DemoMode {
 		data, ct, err := s.clusterMgr.QueryPeerThumbnail(r.Context(), nodeID, channelID)
 		if err == nil && len(data) > 0 {
-			w.Header().Set("Content-Type", ct)
-			w.Header().Set("Cache-Control", "no-store")
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write(data)
+			writeThumbnail(w, ct, data)
 			return
 		}
 	}
@@ -1579,10 +1543,7 @@ func (s *Server) handleChannelThumbnail(w http.ResponseWriter, r *http.Request, 
 			label = foundLabel
 		}
 		svg := preview.RenderDemoMonitorSVG(label, sample, time.Now())
-		w.Header().Set("Content-Type", "image/svg+xml; charset=utf-8")
-		w.Header().Set("Cache-Control", "no-store")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(svg)
+		writeThumbnail(w, "image/svg+xml; charset=utf-8", svg)
 		return
 	}
 
@@ -1602,10 +1563,7 @@ func (s *Server) handlePeerThumbnail(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
-	w.Header().Set("Content-Type", ct)
-	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(data)
+	writeThumbnail(w, ct, data)
 }
 
 func (s *Server) lookupLiveSample(nodeID, channelID string) (model.ChannelSample, string) {
@@ -1631,7 +1589,7 @@ func (s *Server) lookupLiveSample(nodeID, channelID string) (model.ChannelSample
 
 func parseLogLines(raw string) []LogLine {
 	var out []LogLine
-	for _, line := range strings.Split(raw, "\n") {
+	for line := range strings.SplitSeq(raw, "\n") {
 		trimmed := strings.TrimSpace(line)
 		if trimmed == "" {
 			continue
@@ -1646,16 +1604,18 @@ func parseLogLines(raw string) []LogLine {
 		}
 		isStats := strings.HasPrefix(text, "{") && strings.Contains(text, `"link"`)
 		level := "info"
-		lower := strings.ToLower(text)
-		switch {
-		case isStats:
+		if isStats {
 			level = "stats"
-		case strings.Contains(lower, "dropped") || strings.Contains(lower, "error") || strings.Contains(lower, "disconnected") || strings.Contains(lower, "failed"):
-			level = "error"
-		case strings.Contains(lower, "warn") || strings.Contains(lower, "silent") || strings.Contains(lower, "lost"):
-			level = "warn"
-		case strings.Contains(lower, "accepted") || strings.Contains(lower, "connected") || strings.Contains(lower, "handshake"):
-			level = "connect"
+		} else {
+			lower := strings.ToLower(text)
+			switch {
+			case strings.Contains(lower, "dropped") || strings.Contains(lower, "error") || strings.Contains(lower, "disconnected") || strings.Contains(lower, "failed"):
+				level = "error"
+			case strings.Contains(lower, "warn") || strings.Contains(lower, "silent") || strings.Contains(lower, "lost"):
+				level = "warn"
+			case strings.Contains(lower, "accepted") || strings.Contains(lower, "connected") || strings.Contains(lower, "handshake"):
+				level = "connect"
+			}
 		}
 		out = append(out, LogLine{
 			TS:      tsStr,
@@ -1668,41 +1628,47 @@ func parseLogLines(raw string) []LogLine {
 }
 
 type indexBootstrap struct {
-	Auth     map[string]any    `json:"auth"`
-	Overview *OverviewResponse `json:"overview,omitempty"`
+	Auth     map[string]any  `json:"auth"`
+	Overview json.RawMessage `json:"overview,omitempty"`
 }
 
-func (s *Server) serveBootstrapIndex(w http.ResponseWriter, r *http.Request, indexTemplate string) {
+func (s *Server) serveBootstrapIndex(w http.ResponseWriter, r *http.Request, indexPrefix, indexSuffix []byte, hasHeadClose bool) {
 	start := time.Now()
 	authMap, authed := s.authStatusPayload(r)
 	boot := indexBootstrap{Auth: authMap}
 	if authed {
-		s.mu.RLock()
-		ov := s.overview
-		s.mu.RUnlock()
-		if ov.UpdatedAt > 0 {
-			boot.Overview = &ov
+		if raw, updatedAt := s.overviewSnapshotJSON(); updatedAt > 0 && len(raw) > 0 {
+			boot.Overview = json.RawMessage(raw)
 		}
 	}
 
-	out := indexTemplate
-	if raw, err := json.Marshal(boot); err == nil {
-		// Go's json.Marshal escapes '<', '>', '&' as \u003c/\u003e/\u0026, safe inside <script>.
-		tag := `<script id="__srt_cam_boot__" type="application/json">` + string(raw) + `</script>`
-		if idx := strings.Index(out, "</head>"); idx >= 0 {
-			out = out[:idx] + tag + "\n" + out[idx:]
-		} else {
-			out += tag
-		}
-	}
-
+	raw, err := json.Marshal(boot)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "private, no-store")
 	setServerTiming(w, start)
 	w.WriteHeader(http.StatusOK)
-	if r.Method != http.MethodHead {
-		_, _ = w.Write([]byte(out))
+	if r.Method == http.MethodHead {
+		return
 	}
+	if err != nil {
+		_, _ = w.Write(indexPrefix)
+		_, _ = w.Write(indexSuffix)
+		return
+	}
+	// Go's json.Marshal escapes '<', '>', '&' as \u003c/\u003e/\u0026, safe inside <script>.
+	const openTag = `<script id="__srt_cam_boot__" type="application/json">`
+	const closeTag = `</script>`
+	var buf bytes.Buffer
+	buf.Grow(len(indexPrefix) + len(indexSuffix) + len(openTag) + len(closeTag) + len(raw) + 1)
+	buf.Write(indexPrefix)
+	buf.WriteString(openTag)
+	buf.Write(raw)
+	buf.WriteString(closeTag)
+	if hasHeadClose {
+		buf.WriteByte('\n')
+		buf.Write(indexSuffix)
+	}
+	_, _ = w.Write(buf.Bytes())
 }
 
 func (s *Server) spaHandler(assets fs.FS) http.Handler {
@@ -1712,7 +1678,17 @@ func (s *Server) spaHandler(assets fs.FS) http.Handler {
 	}
 	fileServer := http.FileServer(http.FS(sub))
 	indexBytes, indexErr := fs.ReadFile(sub, "index.html")
-	indexTemplate := string(indexBytes)
+	var indexPrefix, indexSuffix []byte
+	hasHeadClose := false
+	if indexErr == nil {
+		if idx := bytes.Index(indexBytes, []byte("</head>")); idx >= 0 {
+			indexPrefix = indexBytes[:idx]
+			indexSuffix = indexBytes[idx:]
+			hasHeadClose = true
+		} else {
+			indexPrefix = indexBytes
+		}
+	}
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		clean := strings.TrimPrefix(path.Clean(r.URL.Path), "/")
@@ -1726,7 +1702,7 @@ func (s *Server) spaHandler(assets fs.FS) http.Handler {
 				http.NotFound(w, r)
 				return
 			}
-			s.serveBootstrapIndex(w, r, indexTemplate)
+			s.serveBootstrapIndex(w, r, indexPrefix, indexSuffix, hasHeadClose)
 			return
 		}
 		if _, err := fs.Stat(sub, clean); err == nil {
@@ -1741,12 +1717,35 @@ func (s *Server) spaHandler(assets fs.FS) http.Handler {
 			http.NotFound(w, r)
 			return
 		}
-		s.serveBootstrapIndex(w, r, indexTemplate)
+		s.serveBootstrapIndex(w, r, indexPrefix, indexSuffix, hasHeadClose)
 	})
 }
 
-func parseInt64Query(r *http.Request, key string, fallback int64) int64 {
-	raw := r.URL.Query().Get(key)
+func findSignalGroup(sheet *config.EventSheet, groupID string) *config.SignalGroupConfig {
+	for i := range sheet.SignalGroups {
+		if sheet.SignalGroups[i].ID == groupID {
+			return &sheet.SignalGroups[i]
+		}
+	}
+	return nil
+}
+
+func (s *Server) recordAudit(ctx context.Context, username, nodeID, action, target, detail string) {
+	_ = s.store.InsertAudit(ctx, model.AuditEntry{
+		Username: username,
+		NodeID:   nodeID,
+		Action:   action,
+		Target:   target,
+		Detail:   detail,
+	})
+}
+
+func decodeJSONBody(w http.ResponseWriter, r *http.Request, maxBytes int64, dst any) error {
+	return json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBytes)).Decode(dst)
+}
+
+func parseInt64Param(q url.Values, key string, fallback int64) int64 {
+	raw := q.Get(key)
 	if raw == "" {
 		return fallback
 	}
@@ -1755,6 +1754,23 @@ func parseInt64Query(r *http.Request, key string, fallback int64) int64 {
 		return fallback
 	}
 	return v
+}
+
+func writeThumbnail(w http.ResponseWriter, contentType string, data []byte) {
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
+}
+
+func writeError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]string{"error": msg})
+}
+
+func writeRawJSON(w http.ResponseWriter, status int, raw []byte) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_, _ = w.Write(raw)
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

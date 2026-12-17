@@ -251,6 +251,43 @@ func ValidatePeerURL(address string) error {
 	return errors.New("公网管理地址必须使用 HTTPS；明文 HTTP 仅用于回环或私网 IP")
 }
 
+// EngineAPIPort returns the local srt-engine loopback HTTP API port for a channel's ingest port,
+// or 0 if the ingest port is outside the standard engine port ranges.
+func EngineAPIPort(inPort int) int {
+	if (inPort >= 20001 && inPort <= 20100) || (inPort >= 21111 && inPort <= 21200) {
+		return inPort + 8000
+	}
+	return 0
+}
+
+func writeFileAtomic(path string, raw []byte, perm os.FileMode) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	chmodErr := tmp.Chmod(perm)
+	_, writeErr := tmp.Write(raw)
+	closeErr := tmp.Close()
+	if err := errors.Join(chmodErr, writeErr, closeErr); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
 // SaveNodeConfig atomically writes NodeConfig to disk with 0600 permissions.
 func SaveNodeConfig(path string, cfg NodeConfig) error {
 	if path == "" {
@@ -261,20 +298,7 @@ func SaveNodeConfig(path string, cfg NodeConfig) error {
 		return err
 	}
 	raw = append(raw, '\n')
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".tmp-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(tmp.Name())
-	_, writeErr := tmp.Write(raw)
-	closeErr := tmp.Close()
-	if err := errors.Join(writeErr, closeErr); err != nil {
-		return err
-	}
-	return os.Rename(tmp.Name(), path)
+	return writeFileAtomic(path, raw, 0o600)
 }
 
 // DefaultEventSheet returns a clean 10-channel default sheet matching existing srt-cam1..10.
@@ -323,9 +347,23 @@ func ValidateEventSheet(sheet EventSheet) error {
 	}
 	usedChannels := make(map[string]string) // "node/channel" -> signal group name
 	usedPorts := make(map[string]string)    // "node:port" -> owner description
+	checkPort := func(nodeID, groupName, portLabel string, port int) error {
+		if port == 0 {
+			return nil
+		}
+		if port < 1 || port > 65535 {
+			return fmt.Errorf("信号「%s」的%s %d 超出有效范围 (1-65535)", groupName, portLabel, port)
+		}
+		portKey := fmt.Sprintf("%s:%d", nodeID, port)
+		if owner, exists := usedPorts[portKey]; exists {
+			return fmt.Errorf("端口冲突：信号「%s」与%s不能在同一服务器 (%s) 上共用端口 %d", groupName, owner, nodeID, port)
+		}
+		usedPorts[portKey] = fmt.Sprintf("信号「%s」", groupName)
+		return nil
+	}
 
 	for _, g := range sheet.SignalGroups {
-		seenInGroup := make(map[string]bool)
+		seenInGroup := make(map[string]bool, len(g.Legs))
 		for _, leg := range g.Legs {
 			legKey := leg.NodeID + "/" + leg.ChannelID
 			if seenInGroup[legKey] {
@@ -338,30 +376,15 @@ func ValidateEventSheet(sheet EventSheet) error {
 			}
 			usedChannels[legKey] = g.Name
 
-			if leg.InPort != 0 {
-				if leg.InPort < 1 || leg.InPort > 65535 {
-					return fmt.Errorf("信号「%s」的推流/监听端口 %d 超出有效范围 (1-65535)", g.Name, leg.InPort)
-				}
-				inPortKey := fmt.Sprintf("%s:%d", leg.NodeID, leg.InPort)
-				if owner, exists := usedPorts[inPortKey]; exists {
-					return fmt.Errorf("端口冲突：信号「%s」与%s不能在同一服务器 (%s) 上共用端口 %d", g.Name, owner, leg.NodeID, leg.InPort)
-				}
-				usedPorts[inPortKey] = fmt.Sprintf("信号「%s」", g.Name)
+			if err := checkPort(leg.NodeID, g.Name, "推流/监听端口", leg.InPort); err != nil {
+				return err
 			}
-
+			if leg.OutPort != 0 && leg.OutPort == leg.InPort {
+				return fmt.Errorf("端口冲突：信号「%s」的推流端口与拉流端口不能相同 (%d)", g.Name, leg.OutPort)
+			}
 			// out_port is bound locally on the VPS and must be unique per node.
-			if leg.OutPort != 0 {
-				if leg.OutPort < 1 || leg.OutPort > 65535 {
-					return fmt.Errorf("信号「%s」的拉流端口 %d 超出有效范围 (1-65535)", g.Name, leg.OutPort)
-				}
-				if leg.OutPort == leg.InPort {
-					return fmt.Errorf("端口冲突：信号「%s」的推流端口与拉流端口不能相同 (%d)", g.Name, leg.OutPort)
-				}
-				outPortKey := fmt.Sprintf("%s:%d", leg.NodeID, leg.OutPort)
-				if owner, exists := usedPorts[outPortKey]; exists {
-					return fmt.Errorf("端口冲突：信号「%s」与%s不能在同一服务器 (%s) 上共用端口 %d", g.Name, owner, leg.NodeID, leg.OutPort)
-				}
-				usedPorts[outPortKey] = fmt.Sprintf("信号「%s」", g.Name)
+			if err := checkPort(leg.NodeID, g.Name, "拉流端口", leg.OutPort); err != nil {
+				return err
 			}
 		}
 	}
@@ -480,22 +503,45 @@ func ValidateEditLock(current, next EventSheet) error {
 	return nil
 }
 
+func cloneEventSheet(src EventSheet) EventSheet {
+	cp := EventSheet{
+		EventName: src.EventName,
+		Sites:     src.Sites,
+	}
+	if src.SignalGroups != nil {
+		cp.SignalGroups = make([]SignalGroupConfig, len(src.SignalGroups))
+		for i, g := range src.SignalGroups {
+			gc := g
+			if g.Enabled != nil {
+				gc.Enabled = BoolPtr(*g.Enabled)
+			}
+			if g.Legs != nil {
+				gc.Legs = make([]LegConfig, len(g.Legs))
+				copy(gc.Legs, g.Legs)
+			}
+			cp.SignalGroups[i] = gc
+		}
+	}
+	return cp
+}
+
 // EventStore manages thread-safe access and atomic persistence for event-sheet.json.
 type EventStore struct {
 	mu    sync.RWMutex
 	path  string
 	sheet EventSheet
+	rev   uint64
 }
 
 // NewEventStore loads an event sheet from path, or creates defaults if the file does not exist.
 func NewEventStore(path, defaultNodeID string) (*EventStore, error) {
 	if path == "" {
-		return &EventStore{sheet: DefaultEventSheet(defaultNodeID)}, nil
+		return &EventStore{sheet: DefaultEventSheet(defaultNodeID), rev: 1}, nil
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return &EventStore{path: path, sheet: DefaultEventSheet(defaultNodeID)}, nil
+			return &EventStore{path: path, sheet: DefaultEventSheet(defaultNodeID), rev: 1}, nil
 		}
 		return nil, fmt.Errorf("read event sheet %q: %w", path, err)
 	}
@@ -506,17 +552,21 @@ func NewEventStore(path, defaultNodeID string) (*EventStore, error) {
 	if err := ValidateEventSheet(sheet); err != nil {
 		return nil, fmt.Errorf("validate event sheet %q: %w", path, err)
 	}
-	return &EventStore{path: path, sheet: sheet}, nil
+	return &EventStore{path: path, sheet: sheet, rev: 1}, nil
 }
 
-// Get returns a deep-enough copy of the current EventSheet.
+// Get returns a deep copy of the current EventSheet without JSON serialization overhead.
 func (s *EventStore) Get() EventSheet {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	raw, _ := json.Marshal(s.sheet)
-	var cp EventSheet
-	_ = json.Unmarshal(raw, &cp)
-	return cp
+	return cloneEventSheet(s.sheet)
+}
+
+// GetWithRevision returns a deep copy of the current EventSheet along with its monotonic revision.
+func (s *EventStore) GetWithRevision() (EventSheet, uint64) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return cloneEventSheet(s.sheet), s.rev
 }
 
 // Save validates and atomically writes the new EventSheet to disk.
@@ -524,70 +574,58 @@ func (s *EventStore) Save(next EventSheet) error {
 	if err := ValidateEventSheet(next); err != nil {
 		return err
 	}
-	return s.writeSheet(next)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.writeSheetLocked(cloneEventSheet(next))
 }
 
-func (s *EventStore) writeSheet(next EventSheet) error {
+func (s *EventStore) writeSheetLocked(next EventSheet) error {
 	raw, err := json.MarshalIndent(next, "", "  ")
 	if err != nil {
 		return err
 	}
 	raw = append(raw, '\n')
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.path != "" {
-		if err := os.MkdirAll(filepath.Dir(s.path), 0o755); err != nil {
-			return err
-		}
-		tmp := s.path + ".tmp"
-		if err := os.WriteFile(tmp, raw, 0o644); err != nil {
-			return err
-		}
-		if err := os.Rename(tmp, s.path); err != nil {
+		if err := writeFileAtomic(s.path, raw, 0o644); err != nil {
 			return err
 		}
 	}
 	s.sheet = next
+	s.rev++
 	return nil
+}
+
+func (s *EventStore) updateGroup(groupID string, mutate func(*SignalGroupConfig)) (EventSheet, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	next := cloneEventSheet(s.sheet)
+	found := false
+	for i := range next.SignalGroups {
+		if next.SignalGroups[i].ID == groupID {
+			mutate(&next.SignalGroups[i])
+			found = true
+			break
+		}
+	}
+	if !found {
+		return next, fmt.Errorf("signal group %q not found", groupID)
+	}
+	if err := s.writeSheetLocked(next); err != nil {
+		return next, err
+	}
+	return cloneEventSheet(s.sheet), nil
 }
 
 // SetExpectedActive toggles expected_active for a single signal group atomically.
 func (s *EventStore) SetExpectedActive(groupID string, active bool) (EventSheet, error) {
-	cur := s.Get()
-	found := false
-	for i := range cur.SignalGroups {
-		if cur.SignalGroups[i].ID == groupID {
-			cur.SignalGroups[i].ExpectedActive = active
-			found = true
-			break
-		}
-	}
-	if !found {
-		return cur, fmt.Errorf("signal group %q not found", groupID)
-	}
-	if err := s.writeSheet(cur); err != nil {
-		return cur, err
-	}
-	return cur, nil
+	return s.updateGroup(groupID, func(g *SignalGroupConfig) {
+		g.ExpectedActive = active
+	})
 }
 
 // SetEnabled toggles the Haivision-style stream power/lock state for a single signal group atomically.
 func (s *EventStore) SetEnabled(groupID string, enabled bool) (EventSheet, error) {
-	cur := s.Get()
-	found := false
-	for i := range cur.SignalGroups {
-		if cur.SignalGroups[i].ID == groupID {
-			cur.SignalGroups[i].Enabled = BoolPtr(enabled)
-			found = true
-			break
-		}
-	}
-	if !found {
-		return cur, fmt.Errorf("signal group %q not found", groupID)
-	}
-	if err := s.writeSheet(cur); err != nil {
-		return cur, err
-	}
-	return cur, nil
+	return s.updateGroup(groupID, func(g *SignalGroupConfig) {
+		g.Enabled = BoolPtr(enabled)
+	})
 }

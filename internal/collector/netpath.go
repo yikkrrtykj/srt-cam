@@ -18,6 +18,9 @@ type PortPeerInfo struct {
 // loopback (e.g., sing-box Reality proxy on 127.0.0.1) or direct WAN, without needing tcpdump/root.
 func InspectLocalUDPPeers(ports map[int]bool) map[int]PortPeerInfo {
 	out := make(map[int]PortPeerInfo)
+	if len(ports) == 0 {
+		return out
+	}
 	f, err := os.Open("/proc/net/udp")
 	if err != nil {
 		return out

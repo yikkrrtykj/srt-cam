@@ -30,11 +30,13 @@ type Collector struct {
 
 // New creates a Collector for the local VPS node.
 func New(cfg config.NodeConfig) *Collector {
+	engineTransport := http.DefaultTransport.(*http.Transport).Clone()
+	engineTransport.MaxIdleConnsPerHost = 16
 	return &Collector{
 		cfg:          cfg,
 		docker:       NewDockerClient(cfg.DockerSocket),
 		host:         NewHostCollector(cfg.NodeID),
-		engineClient: &http.Client{Timeout: 500 * time.Millisecond},
+		engineClient: &http.Client{Timeout: 500 * time.Millisecond, Transport: engineTransport},
 		prevRestarts: make(map[string]int),
 		engineDelta:  NewEngineDeltaTracker(),
 		demoStopped:  make(map[string]bool),
@@ -147,18 +149,26 @@ func (c *Collector) CollectOnce(ctx context.Context, sheet config.EventSheet) (m
 
 	// Build local channel lookup from event sheet
 	type localLeg struct {
+		cid string
 		grp config.SignalGroupConfig
 		leg config.LegConfig
 	}
-	localLegs := make(map[string]localLeg)
-	portsToCheck := make(map[int]bool)
+	legIndex := make(map[string]int, 12)
+	entries := make([]localLeg, 0, 12)
+	portsToCheck := make(map[int]bool, 24)
 
 	for _, grp := range sheet.SignalGroups {
 		for _, leg := range grp.Legs {
 			if leg.NodeID != c.cfg.NodeID {
 				continue
 			}
-			localLegs[leg.ChannelID] = localLeg{grp: grp, leg: leg}
+			item := localLeg{cid: leg.ChannelID, grp: grp, leg: leg}
+			if idx, exists := legIndex[leg.ChannelID]; exists {
+				entries[idx] = item
+			} else {
+				legIndex[leg.ChannelID] = len(entries)
+				entries = append(entries, item)
+			}
 			if leg.InPort > 0 {
 				portsToCheck[leg.InPort] = true
 			}
@@ -171,10 +181,12 @@ func (c *Collector) CollectOnce(ctx context.Context, sheet config.EventSheet) (m
 	// Ensure default srt-cam1..10 are still observable even if omitted from custom event sheet
 	for i := 1; i <= 10; i++ {
 		cid := fmt.Sprintf("srt-cam%d", i)
-		if _, exists := localLegs[cid]; !exists {
+		if _, exists := legIndex[cid]; !exists {
 			portsToCheck[20000+i] = true
 			portsToCheck[21000+i] = true
-			localLegs[cid] = localLeg{
+			legIndex[cid] = len(entries)
+			entries = append(entries, localLeg{
+				cid: cid,
 				grp: config.SignalGroupConfig{ID: cid, Name: fmt.Sprintf("CAM%d", i), ExpectedActive: false},
 				leg: config.LegConfig{
 					Role:      "single",
@@ -184,25 +196,41 @@ func (c *Collector) CollectOnce(ctx context.Context, sheet config.EventSheet) (m
 					InPort:    20000 + i,
 					OutPort:   21000 + i,
 				},
-			}
+			})
 		}
 	}
 
 	udpPeers := InspectLocalUDPPeers(portsToCheck)
-	channelsMap := make(map[string]model.ChannelSample, len(localLegs))
-	samples := make([]model.ChannelSample, 0, len(localLegs))
+	collected := make([]model.ChannelSample, len(entries))
+	var wg sync.WaitGroup
+	for i, entry := range entries {
+		wg.Add(1)
+		go func(idx int, e localLeg) {
+			defer wg.Done()
+			collected[idx] = c.collectRelay(ctx, now, e.cid, e.leg, udpPeers)
+		}(i, entry)
+	}
+	wg.Wait()
 
-	for cid, entry := range localLegs {
-		sample := c.collectRelay(ctx, now, cid, entry.leg, udpPeers)
+	thresholds := c.currentThresholds()
+	channelsMap := make(map[string]model.ChannelSample, len(entries))
+	samples := make([]model.ChannelSample, 0, len(entries))
 
-		c.mu.Lock()
-		prevR, seen := c.prevRestarts[cid]
+	c.mu.Lock()
+	prevRestarts := make([]int, len(entries))
+	for i, entry := range entries {
+		rc := collected[i].RestartCount
+		prevR, seen := c.prevRestarts[entry.cid]
 		if !seen {
-			prevR = sample.RestartCount
+			prevR = rc
 		}
-		c.prevRestarts[cid] = sample.RestartCount
-		c.mu.Unlock()
+		prevRestarts[i] = prevR
+		c.prevRestarts[entry.cid] = rc
+	}
+	c.mu.Unlock()
 
+	for i, entry := range entries {
+		sample := collected[i]
 		cctx := diagnosis.ChannelContext{
 			SignalName:     entry.grp.Name,
 			DirectionLabel: sheet.DirectionLabel(entry.grp.Direction),
@@ -211,11 +239,11 @@ func (c *Collector) CollectOnce(ctx context.Context, sheet config.EventSheet) (m
 			DstDevice:      entry.leg.DstDevice,
 			StreamDisabled: !entry.grp.IsEnabled(),
 			ExpectedActive: entry.grp.ExpectedActive,
-			PrevRestarts:   prevR,
+			PrevRestarts:   prevRestarts[i],
 		}
-		diagnosis.DiagnoseSample(&sample, hostSample, cctx, c.currentThresholds())
+		diagnosis.DiagnoseSample(&sample, hostSample, cctx, thresholds)
 
-		channelsMap[cid] = sample
+		channelsMap[entry.cid] = sample
 		samples = append(samples, sample)
 	}
 
@@ -231,6 +259,21 @@ func (c *Collector) CollectOnce(ctx context.Context, sheet config.EventSheet) (m
 		Channels:    channelsMap,
 	}
 	return status, samples
+}
+
+func applyUDPPeer(udpPeers map[int]PortPeerInfo, port int, peerIP *string, hasLO, hasWAN *bool) {
+	p, ok := udpPeers[port]
+	if !ok {
+		return
+	}
+	if *peerIP == "" {
+		*peerIP = p.PeerIP
+	}
+	if p.PathMedium == "LO" {
+		*hasLO = true
+	} else {
+		*hasWAN = true
+	}
 }
 
 func (c *Collector) collectRelay(
@@ -261,7 +304,7 @@ func (c *Collector) collectRelay(
 	}
 
 	if info.Running {
-		if apiPort := engineAPIPort(leg.InPort); apiPort > 0 {
+		if apiPort := config.EngineAPIPort(leg.InPort); apiPort > 0 {
 			baseURL := fmt.Sprintf("http://127.0.0.1:%d", apiPort)
 			stats, err := FetchEngineStats(ctx, c.engineClient, baseURL)
 			sample.FetchedAtMs = time.Now().UnixMilli()
@@ -295,26 +338,8 @@ func (c *Collector) collectRelay(
 	if sample.DstPeerIP != "" {
 		classifyIPMedium(sample.DstPeerIP, &hasLO, &hasWAN)
 	}
-	if p, ok := udpPeers[leg.InPort]; ok {
-		if sample.SrcPeerIP == "" {
-			sample.SrcPeerIP = p.PeerIP
-		}
-		if p.PathMedium == "LO" {
-			hasLO = true
-		} else {
-			hasWAN = true
-		}
-	}
-	if p, ok := udpPeers[leg.OutPort]; ok {
-		if sample.DstPeerIP == "" {
-			sample.DstPeerIP = p.PeerIP
-		}
-		if p.PathMedium == "LO" {
-			hasLO = true
-		} else {
-			hasWAN = true
-		}
-	}
+	applyUDPPeer(udpPeers, leg.InPort, &sample.SrcPeerIP, &hasLO, &hasWAN)
+	applyUDPPeer(udpPeers, leg.OutPort, &sample.DstPeerIP, &hasLO, &hasWAN)
 	switch {
 	case hasWAN && hasLO:
 		sample.PathMedium = "WAN+LO"
@@ -325,13 +350,6 @@ func (c *Collector) collectRelay(
 	}
 
 	return sample
-}
-
-func engineAPIPort(inPort int) int {
-	if (inPort >= 20001 && inPort <= 20100) || (inPort >= 21111 && inPort <= 21200) {
-		return inPort + 8000
-	}
-	return 0
 }
 
 func floatPtr(v float64) *float64 { return &v }

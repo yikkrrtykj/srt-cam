@@ -169,30 +169,79 @@ func (m *Manager) SnapshotAll(local model.NodeLiveStatus) (map[string]model.Node
 	return out, m.peerRevision
 }
 
+func drainAndClose(body io.ReadCloser) {
+	_, _ = io.Copy(io.Discard, io.LimitReader(body, 4096))
+	_ = body.Close()
+}
+
+func (m *Manager) doPeerRequest(ctx context.Context, peer config.PeerNodeConfig, method, path string, body []byte) (*http.Response, error) {
+	endpoint := strings.TrimRight(peer.APIURL, "/") + path
+	var bodyReader io.Reader
+	if body != nil {
+		bodyReader = bytes.NewReader(body)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, endpoint, bodyReader)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+peer.APIToken)
+	req.Header.Set(PeerNodeHeader, peer.NodeID)
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	return m.httpClient.Do(req)
+}
+
+func (m *Manager) postPeerControl(ctx context.Context, nodeID, path, actionLabel string, payload any) error {
+	peer, ok := m.findPeer(nodeID)
+	if !ok {
+		return fmt.Errorf("peer node %q not configured", nodeID)
+	}
+	if err := m.verifyControlTarget(ctx, peer); err != nil {
+		return err
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	resp, err := m.doPeerRequest(ctx, peer, http.MethodPost, path, body)
+	if err != nil {
+		return err
+	}
+	defer drainAndClose(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("peer %s %s HTTP %d", nodeID, actionLabel, resp.StatusCode)
+	}
+	return nil
+}
+
 // CheckPrimaryHealthy returns true if PrimaryMonitorURL responds 200 OK (used by backup watchdogs).
 func (m *Manager) CheckPrimaryHealthy(ctx context.Context) bool {
 	if m.cfg.IsPrimaryMonitor || strings.TrimSpace(m.cfg.PrimaryMonitorURL) == "" {
 		return true
 	}
-	endpoint := strings.TrimRight(m.cfg.PrimaryMonitorURL, "/") + "/api/peer/healthz"
+	primaryBase := strings.TrimRight(m.cfg.PrimaryMonitorURL, "/")
+	endpoint := primaryBase + "/api/peer/healthz"
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return false
 	}
 	token := m.cfg.ClusterToken
-	for _, peer := range m.peersList() {
-		if strings.TrimRight(peer.APIURL, "/") == strings.TrimRight(m.cfg.PrimaryMonitorURL, "/") {
+	m.mu.RLock()
+	for _, peer := range m.cfg.Peers {
+		if strings.TrimRight(peer.APIURL, "/") == primaryBase {
 			token = peer.APIToken
 			req.Header.Set(PeerNodeHeader, peer.NodeID)
 			break
 		}
 	}
+	m.mu.RUnlock()
 	req.Header.Set("Authorization", "Bearer "+token)
 	resp, err := m.httpClient.Do(req)
 	if err != nil {
 		return false
 	}
-	defer resp.Body.Close()
+	defer drainAndClose(resp.Body)
 	return resp.StatusCode == http.StatusOK
 }
 
@@ -226,21 +275,14 @@ func (m *Manager) QueryPeerTimeline(ctx context.Context, nodeID, channelID strin
 	}
 	q := url.Values{}
 	q.Set("channel_id", channelID)
-	q.Set("from", fmt.Sprintf("%d", fromTS))
-	q.Set("to", fmt.Sprintf("%d", toTS))
-	endpoint := strings.TrimRight(peer.APIURL, "/") + "/api/peer/timeline?" + q.Encode()
+	q.Set("from", strconv.FormatInt(fromTS, 10))
+	q.Set("to", strconv.FormatInt(toTS, 10))
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	resp, err := m.doPeerRequest(ctx, peer, http.MethodGet, "/api/peer/timeline?"+q.Encode(), nil)
 	if err != nil {
 		return PeerTimelinePayload{}, err
 	}
-	req.Header.Set("Authorization", "Bearer "+peer.APIToken)
-	req.Header.Set(PeerNodeHeader, peer.NodeID)
-	resp, err := m.httpClient.Do(req)
-	if err != nil {
-		return PeerTimelinePayload{}, err
-	}
-	defer resp.Body.Close()
+	defer drainAndClose(resp.Body)
 	if resp.StatusCode != http.StatusOK {
 		err := fmt.Errorf("peer %s timeline HTTP %d", nodeID, resp.StatusCode)
 		switch resp.StatusCode {
@@ -277,34 +319,10 @@ func (m *Manager) RestartPeerChannel(ctx context.Context, nodeID, channelID, ope
 	if m.cfg.DemoMode {
 		return nil
 	}
-	peer, ok := m.findPeer(nodeID)
-	if !ok {
-		return fmt.Errorf("peer node %q not configured", nodeID)
-	}
-	if err := m.verifyControlTarget(ctx, peer); err != nil {
-		return err
-	}
-	body, _ := json.Marshal(map[string]string{
+	return m.postPeerControl(ctx, nodeID, "/api/peer/restart", "restart", map[string]string{
 		"channel_id": channelID,
 		"operator":   operator,
 	})
-	endpoint := strings.TrimRight(peer.APIURL, "/") + "/api/peer/restart"
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Authorization", "Bearer "+peer.APIToken)
-	req.Header.Set(PeerNodeHeader, peer.NodeID)
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := m.httpClient.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("peer %s restart HTTP %d", nodeID, resp.StatusCode)
-	}
-	return nil
 }
 
 // SetPeerChannelPower proxies an authenticated single-channel start/stop command to a remote peer VPS.
@@ -320,54 +338,23 @@ func (m *Manager) SetPeerChannelPower(ctx context.Context, nodeID, channelID str
 		m.mu.Unlock()
 		return nil
 	}
-	peer, ok := m.findPeer(nodeID)
-	if !ok {
-		return fmt.Errorf("peer node %q not configured", nodeID)
-	}
-	if err := m.verifyControlTarget(ctx, peer); err != nil {
-		return err
-	}
 	action := "stop"
 	if start {
 		action = "start"
 	}
-	body, _ := json.Marshal(map[string]string{
+	return m.postPeerControl(ctx, nodeID, "/api/peer/channel-power", action, map[string]string{
 		"channel_id": channelID,
 		"action":     action,
 		"operator":   operator,
 	})
-	endpoint := strings.TrimRight(peer.APIURL, "/") + "/api/peer/channel-power"
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Authorization", "Bearer "+peer.APIToken)
-	req.Header.Set(PeerNodeHeader, peer.NodeID)
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := m.httpClient.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("peer %s %s HTTP %d", nodeID, action, resp.StatusCode)
-	}
-	return nil
 }
 
 func (m *Manager) verifyControlTarget(ctx context.Context, peer config.PeerNodeConfig) error {
-	endpoint := strings.TrimRight(peer.APIURL, "/") + "/api/peer/healthz"
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	resp, err := m.doPeerRequest(ctx, peer, http.MethodGet, "/api/peer/healthz", nil)
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Authorization", "Bearer "+peer.APIToken)
-	req.Header.Set(PeerNodeHeader, peer.NodeID)
-	resp, err := m.httpClient.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
+	defer drainAndClose(resp.Body)
 	if resp.StatusCode != http.StatusOK || resp.Header.Get(PeerNodeHeader) != peer.NodeID {
 		return fmt.Errorf("peer %s did not verify its control target (HTTP %d)", peer.NodeID, resp.StatusCode)
 	}
@@ -388,21 +375,14 @@ func (m *Manager) QueryPeerLogs(ctx context.Context, nodeID, channelID string, s
 	}
 	q := url.Values{}
 	q.Set("channel_id", channelID)
-	q.Set("since", fmt.Sprintf("%d", sinceSec))
-	q.Set("tail", fmt.Sprintf("%d", tail))
-	endpoint := strings.TrimRight(peer.APIURL, "/") + "/api/peer/logs?" + q.Encode()
+	q.Set("since", strconv.Itoa(sinceSec))
+	q.Set("tail", strconv.Itoa(tail))
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	resp, err := m.doPeerRequest(ctx, peer, http.MethodGet, "/api/peer/logs?"+q.Encode(), nil)
 	if err != nil {
 		return "", err
 	}
-	req.Header.Set("Authorization", "Bearer "+peer.APIToken)
-	req.Header.Set(PeerNodeHeader, peer.NodeID)
-	resp, err := m.httpClient.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
+	defer drainAndClose(resp.Body)
 	if resp.StatusCode != http.StatusOK {
 		return "", fmt.Errorf("peer %s logs HTTP %d", nodeID, resp.StatusCode)
 	}
@@ -427,18 +407,11 @@ func (m *Manager) QueryPeerThumbnail(ctx context.Context, nodeID, channelID stri
 	}
 	q := url.Values{}
 	q.Set("channel_id", channelID)
-	endpoint := strings.TrimRight(peer.APIURL, "/") + "/api/peer/thumbnail?" + q.Encode()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	resp, err := m.doPeerRequest(ctx, peer, http.MethodGet, "/api/peer/thumbnail?"+q.Encode(), nil)
 	if err != nil {
 		return nil, "", err
 	}
-	req.Header.Set("Authorization", "Bearer "+peer.APIToken)
-	req.Header.Set(PeerNodeHeader, peer.NodeID)
-	resp, err := m.httpClient.Do(req)
-	if err != nil {
-		return nil, "", err
-	}
-	defer resp.Body.Close()
+	defer drainAndClose(resp.Body)
 	if resp.StatusCode == http.StatusNoContent || resp.StatusCode == http.StatusNotFound {
 		return nil, "", nil
 	}
@@ -460,7 +433,9 @@ func (m *Manager) QueryPeerThumbnail(ctx context.Context, nodeID, channelID stri
 }
 
 func (m *Manager) findPeer(nodeID string) (config.PeerNodeConfig, bool) {
-	for _, p := range m.peersList() {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, p := range m.cfg.Peers {
 		if p.NodeID == nodeID {
 			return p, true
 		}
@@ -478,22 +453,14 @@ func (m *Manager) fetchPeerLive(ctx context.Context, peer config.PeerNodeConfig)
 		UpdatedAt:   time.Now().Unix(),
 		Channels:    map[string]model.ChannelSample{},
 	}
-	endpoint := strings.TrimRight(peer.APIURL, "/") + "/api/peer/live"
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
-	if err != nil {
-		fallback.Error = err.Error()
-		return fallback
-	}
-	req.Header.Set("Authorization", "Bearer "+peer.APIToken)
-	req.Header.Set(PeerNodeHeader, peer.NodeID)
 	sent := time.Now()
-	resp, err := m.httpClient.Do(req)
+	resp, err := m.doPeerRequest(ctx, peer, http.MethodGet, "/api/peer/live", nil)
 	if err != nil {
 		fallback.Error = err.Error()
 		return fallback
 	}
 	received := time.Now()
-	defer resp.Body.Close()
+	defer drainAndClose(resp.Body)
 	if resp.StatusCode != http.StatusOK {
 		fallback.Error = fmt.Sprintf("HTTP %d", resp.StatusCode)
 		return fallback

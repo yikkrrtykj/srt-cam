@@ -399,6 +399,18 @@ type ChannelSample struct {
 	FaultSummary string    `json:"fault_summary"` // human-readable Chinese attribution text
 }
 
+// SyncLegacyBonding populates legacy BondingMode/BondingMembers summary fields from
+// IngestBonding (preferred) or EgressBonding without overwriting either side's detail struct.
+func (c *ChannelSample) SyncLegacyBonding() {
+	if c.IngestBonding != nil {
+		c.BondingMode = c.IngestBonding.Mode
+		c.BondingMembers = c.IngestBonding.Members
+	} else if c.EgressBonding != nil {
+		c.BondingMode = c.EgressBonding.Mode
+		c.BondingMembers = c.EgressBonding.Members
+	}
+}
+
 // HostSample captures Layer 2 VPS host health including Linux kernel UDP socket buffer drops.
 type HostSample struct {
 	Timestamp       int64   `json:"ts"`

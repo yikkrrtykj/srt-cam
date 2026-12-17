@@ -266,7 +266,7 @@ WHERE node_id=? AND channel_id=? AND ts BETWEEN ? AND ? ORDER BY ts LIMIT 1`,
 func (s *Store) queryHistoryRollups(ctx context.Context, node, channel string, from, to, bucket int64) ([]model.ChannelSample, error) {
 	first, last := fullHistoryBuckets(from, to, bucket)
 	if first > last {
-		return queryChannelInterval(ctx, s.reader, node, channel, from, to, bucket, historyBucketsSQL)
+		return queryChannelIntervalStream(ctx, s.reader, node, channel, from, to, bucket)
 	}
 	key := historyKey{node, channel}
 	tx, err := s.reader.BeginTx(ctx, nil)
@@ -311,25 +311,26 @@ func (s *Store) queryHistoryRollups(ctx context.Context, node, channel string, f
 		expected = entry.start + bucket
 	}
 	if missingRuns > 8 {
-		return queryChannelInterval(ctx, tx, node, channel, from, to, bucket, historyBucketsSQL)
+		return queryChannelIntervalStream(ctx, tx, node, channel, from, to, bucket)
 	}
 	result := make([]model.ChannelSample, 0, len(covered)+2)
 	cursor := from
-	for _, entry := range covered {
+	for i := range covered {
+		entry := &covered[i]
 		if entry.start > cursor {
-			missed, err := queryChannelInterval(ctx, tx, node, channel, cursor, entry.start-1, bucket, historyBucketsSQL)
+			missed, err := queryChannelIntervalStream(ctx, tx, node, channel, cursor, entry.start-1, bucket)
 			if err != nil {
 				return nil, err
 			}
 			result = append(result, missed...)
 		}
-		if entry.point != nil {
-			result = append(result, *entry.point)
+		if entry.valid {
+			result = append(result, entry.point)
 		}
 		cursor = entry.start + bucket
 	}
 	if cursor <= to {
-		lastPoints, err := queryChannelInterval(ctx, tx, node, channel, cursor, to, bucket, historyBucketsSQL)
+		lastPoints, err := queryChannelIntervalStream(ctx, tx, node, channel, cursor, to, bucket)
 		if err != nil {
 			return nil, err
 		}
@@ -356,7 +357,8 @@ type historyRollup struct {
 
 type historyPoint struct {
 	start int64
-	point *model.ChannelSample
+	valid bool
+	point model.ChannelSample
 }
 
 func readHistoryRollups(ctx context.Context, reader timelineReader, key historyKey, first, last, bucket int64) ([]historyPoint, []int64, error) {
@@ -368,7 +370,15 @@ ORDER BY bucket_ts`, key.node, key.channel, bucket, first, last)
 		return nil, nil, err
 	}
 	defer rows.Close()
-	var out []historyPoint
+	capHint := 0
+	if bucket > 0 && last >= first {
+		est := (last-first)/bucket + 1
+		if est > 1024 {
+			est = 1024
+		}
+		capHint = int(est)
+	}
+	out := make([]historyPoint, 0, capHint)
 	var refresh []int64
 	for rows.Next() {
 		var entry historyPoint
@@ -380,7 +390,7 @@ ORDER BY bucket_ts`, key.node, key.channel, bucket, first, last)
 			continue
 		}
 		if data != nil {
-			p := new(model.ChannelSample)
+			p := &entry.point
 			// A damaged or older ambiguous aggregate is a gap. Classify all
 			// gaps before running SQL and only repair from the original samples.
 			if json.Unmarshal(data, p) != nil || p.Timestamp != entry.start || p.NodeID != key.node ||
@@ -390,7 +400,7 @@ ORDER BY bucket_ts`, key.node, key.channel, bucket, first, last)
 				refresh = append(refresh, entry.start)
 				continue
 			}
-			entry.point = p
+			entry.valid = true
 		}
 		out = append(out, entry)
 	}
@@ -452,12 +462,21 @@ WHERE node_id = ? AND channel_id = ? AND ts BETWEEN ? AND ?`, key.node, key.chan
 		return err
 	}
 	// Cap each resolution independently, including small buckets, without
-	// changing raw retention or keeping a long transaction open.
+	// opening an unnecessary write transaction when nothing has expired.
+	cutoff := max(0, to-2*historyLookback(bucket))
+	var expired int
+	if err := s.reader.QueryRowContext(ctx, `SELECT 1 FROM history_rollup_v1
+WHERE node_id = ? AND channel_id = ? AND bucket_seconds = ? AND bucket_ts < ? LIMIT 1`,
+		key.node, key.channel, bucket, cutoff).Scan(&expired); errors.Is(err, sql.ErrNoRows) {
+		return nil
+	} else if err != nil {
+		return err
+	}
 	ctx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
 	defer cancel()
 	_, err = s.db.ExecContext(ctx, `DELETE FROM history_rollup_v1
 WHERE node_id = ? AND channel_id = ? AND bucket_seconds = ? AND bucket_ts < ?`,
-		key.node, key.channel, bucket, max(0, to-2*historyLookback(bucket)))
+		key.node, key.channel, bucket, cutoff)
 	return err
 }
 
@@ -502,7 +521,7 @@ func (s *Store) writeHistoryBatch(ctx context.Context, key historyKey, first, la
 		if from > to {
 			return nil
 		}
-		points, err := queryChannelInterval(ctx, tx, key.node, key.channel, from, to+bucket-1, bucket, historyBucketsSQL)
+		points, err := queryChannelIntervalStream(ctx, tx, key.node, key.channel, from, to+bucket-1, bucket)
 		if err != nil {
 			return err
 		}

@@ -8,12 +8,15 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/yikkrrtykj/srt-cam/internal/config"
+	"github.com/yikkrrtykj/srt-cam/internal/diagnosis"
 	"github.com/yikkrrtykj/srt-cam/internal/model"
 	"github.com/yikkrrtykj/srt-cam/internal/storage"
 )
@@ -52,13 +55,7 @@ func (w *WebhookSender) Send(ctx context.Context, card FeishuCard) error {
 	if w.webhookURL == "" {
 		return nil
 	}
-	md := ""
-	for i, line := range card.Lines {
-		if i > 0 {
-			md += "\n"
-		}
-		md += line
-	}
+	md := strings.Join(card.Lines, "\n")
 	elements := []any{
 		map[string]any{
 			"tag": "div",
@@ -115,7 +112,10 @@ func (w *WebhookSender) Send(ctx context.Context, card FeishuCard) error {
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+	}()
 	if resp.StatusCode >= 300 {
 		return fmt.Errorf("feishu webhook HTTP %d", resp.StatusCode)
 	}
@@ -135,7 +135,6 @@ type groupAlertState struct {
 	activeSev     model.GroupSeverity
 	lastAlertAt   time.Time
 	incidentStart time.Time
-	lastSummary   string
 }
 
 // AlertManager enforces debouncing, severity escalation, cooldowns, recovery notifications,
@@ -213,7 +212,6 @@ func (a *AlertManager) Evaluate(ctx context.Context, now time.Time, eventName st
 
 	for _, grp := range groups {
 		isBad := grp.ExpectedActive &&
-			grp.Severity != model.SeverityStopped &&
 			(grp.Severity == model.SeverityCriticalOutage ||
 				grp.Severity == model.SeverityDegradedProtected ||
 				grp.Severity == model.SeverityDegradedSingle)
@@ -295,7 +293,6 @@ func (a *AlertManager) Evaluate(ctx context.Context, now time.Time, eventName st
 		if shouldSendCard {
 			st.activeSev = grp.Severity
 			st.lastAlertAt = now
-			st.lastSummary = grp.Summary
 		}
 		incidentStart := st.incidentStart
 		a.mu.Unlock()
@@ -356,7 +353,7 @@ func timelineLinkFor(baseURL, groupID string) string {
 
 func firstBadLeg(grp model.SignalGroupLiveView) model.LegLiveView {
 	for _, leg := range grp.Legs {
-		if !leg.NodeOnline || (leg.Sample.FaultCode != model.FaultHealthy && leg.Sample.FaultCode != model.FaultTunnelLOWarning) {
+		if !leg.NodeOnline || !diagnosis.IsLegHealthy(leg.Sample.FaultCode) {
 			return leg
 		}
 	}

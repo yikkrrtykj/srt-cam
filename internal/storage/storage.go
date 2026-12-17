@@ -55,7 +55,7 @@ type v4ExtBlob struct {
 	EngineLatency           *model.EngineLatencySample   `json:"engine_latency,omitempty"`
 }
 
-func encodeV4Ext(c model.ChannelSample) string {
+func encodeV4Ext(c *model.ChannelSample) string {
 	b := v4ExtBlob{
 		DiagnosticObservations:  c.DiagnosticObservations,
 		AppIntervalAccounting:   c.AppIntervalAccounting,
@@ -97,14 +97,18 @@ func encodeV4Ext(c model.ChannelSample) string {
 	return string(raw)
 }
 
-func decodeV4Ext(raw string, c *model.ChannelSample) {
-	if raw == "" || raw == "{}" {
+func decodeV4Ext(raw []byte, c *model.ChannelSample) {
+	if len(raw) == 0 || (len(raw) == 2 && raw[0] == '{' && raw[1] == '}') {
 		return
 	}
 	var b v4ExtBlob
-	if err := json.Unmarshal([]byte(raw), &b); err != nil {
+	if err := json.Unmarshal(raw, &b); err != nil {
 		return
 	}
+	applyV4Ext(&b, c)
+}
+
+func applyV4Ext(b *v4ExtBlob, c *model.ChannelSample) {
 	c.DiagnosticObservations = b.DiagnosticObservations
 	c.QueueDropClasses = b.QueueDropClasses
 	c.RelayIntervalBounds = b.RelayIntervalBounds
@@ -134,21 +138,15 @@ func decodeV4Ext(raw string, c *model.ChannelSample) {
 	c.LastConnectError = b.LastConnectError
 	c.IngestBonding = b.IngestBonding
 	c.EgressBonding = b.EgressBonding
-	if b.IngestBonding != nil {
-		c.BondingMode = b.IngestBonding.Mode
-		c.BondingMembers = b.IngestBonding.Members
-	} else if b.EgressBonding != nil {
-		c.BondingMode = b.EgressBonding.Mode
-		c.BondingMembers = b.EgressBonding.Members
-	}
+	c.SyncLegacyBonding()
 	c.IngestTS = b.IngestTS
 	c.EgressTS = b.EgressTS
 	c.EngineLatency = b.EngineLatency
 }
 
-func mergeDiagnosticHistory(raw string) (model.DiagnosticObservations, error) {
+func mergeDiagnosticHistory(raw []byte) (model.DiagnosticObservations, error) {
 	var observations []model.DiagnosticObservations
-	if err := json.Unmarshal([]byte(raw), &observations); err != nil {
+	if err := json.Unmarshal(raw, &observations); err != nil {
 		return nil, err
 	}
 	var out model.DiagnosticObservations
@@ -465,7 +463,8 @@ INSERT INTO channel_samples (
 		defer stmt.Close()
 
 		storedAtMs := time.Now().UnixMilli()
-		for _, c := range channels {
+		for i := range channels {
+			c := &channels[i]
 			stMs := c.StoredAtMs
 			if stMs == 0 {
 				stMs = storedAtMs
@@ -515,7 +514,7 @@ func (s *Store) QueryChannelTimeline(ctx context.Context, nodeID, channelID stri
 	if s.reader != s.db && historyLookback(bucket) > 0 && fromTS >= 0 && fromTS <= toTS && toTS <= math.MaxInt64-96 {
 		return s.queryHistoryRollups(ctx, nodeID, channelID, fromTS, toTS, bucket)
 	}
-	return queryChannelInterval(ctx, s.reader, nodeID, channelID, fromTS, toTS, bucket, historyBucketsSQL)
+	return queryChannelIntervalStream(ctx, s.reader, nodeID, channelID, fromTS, toTS, bucket)
 }
 
 func timelineBucketWidth(fromTS, toTS int64, maxPoints int) int64 {
@@ -553,35 +552,56 @@ func queryChannelInterval(ctx context.Context, reader timelineReader, nodeID, ch
 	}
 	defer rows.Close()
 
+	var capHint int
+	if bucket > 0 && toTS >= fromTS {
+		est := (toTS-fromTS)/bucket + 1
+		if est > 1024 {
+			est = 1024
+		}
+		capHint = int(est)
+	}
 	var out []model.ChannelSample
+	if capHint > 0 {
+		out = make([]model.ChannelSample, 0, capHint)
+	}
+
+	var (
+		c                                        model.ChannelSample
+		h                                        model.TimelineBucket
+		modeStr, fcStr                           string
+		srcConn, dstConn, hasStats, enc          int
+		bufCap, consOK                           int
+		inCC, outCC                              int64
+		extJSON, ingestEvidence, egressEvidence  sql.RawBytes
+		inHistoryTS, outHistoryTS                sql.RawBytes
+		diagnosticHistory                        sql.RawBytes
+	)
+	hasDiagHistory := bucket > 1 && bucketSQL == historyBucketsSQL
+	columns := make([]any, 0, 81)
+	columns = append(columns,
+		&c.Timestamp, &c.NodeID, &c.ChannelID, &modeStr, &c.ProcessState, &c.RestartCount, &c.UptimeSec,
+		&srcConn, &c.SrcMbps, &c.SrcRTTMs, &c.SrcPackets, &c.SrcLost, &c.SrcRetrans, &c.SrcDropped, &c.SrcBelated, &c.SrcBytes, &c.SrcBufMs, &c.SrcTSBPDMs, &c.SrcLinkBWMbps, &c.SrcMaxBWMbps, &c.SrcReconnects, &c.SrcPeerIP,
+		&dstConn, &c.DstMbps, &c.DstRTTMs, &c.DstPackets, &c.DstLost, &c.DstRetrans, &c.DstDropped, &c.DstNAKCount, &c.DstBytes, &c.DstBufMs, &c.DstLinkBWMbps, &c.DstMaxBWMbps, &c.DstReconnects, &c.DstPeerIP,
+		&c.PathMedium, &hasStats, &enc, &c.VideoFPS, &c.AppSentPkts, &c.AppSendErrs, &c.AppQueueDrops, &bufCap, &fcStr, &c.FaultLayer, &c.FaultSummary,
+		&c.InstanceID, &c.SampledAtMs, &c.FetchedAtMs, &c.StoredAtMs, &c.IngestPathMbps, &c.EgressPathMbps,
+		&c.AppRxOKPkts, &c.AppRxOKBytes, &c.AppSentBytes, &c.AppSendErrBytes, &c.AppQueueDropBytes,
+		&c.AppReconnectFlushPkts, &c.AppReconnectFlushBytes, &c.AppRxErrors, &c.AppConnectErrors,
+		&consOK, &c.QueuePeak, &inCC, &outCC,
+		&c.PeakSrcLost, &c.PeakSrcDropped, &c.PeakDstDropped, &c.PeakTSCCErrors, &extJSON,
+	)
+	if bucket > 1 {
+		columns = append(columns, &h.Samples, &h.NativeSamples, &h.AppConservationSamples, &h.LatestTS, &h.FaultTS, &h.InstanceChanged, &ingestEvidence, &egressEvidence, &inHistoryTS, &outHistoryTS)
+		if hasDiagHistory {
+			columns = append(columns, &diagnosticHistory)
+		}
+	}
+
 	for rows.Next() {
-		var c model.ChannelSample
-		var modeStr, fcStr, extJSON string
-		var srcConn, dstConn, hasStats, enc, bufCap, consOK int
-		var inCC, outCC int64
-		var inHistoryTS, outHistoryTS, diagnosticHistory sql.NullString
-		var ingestEvidence, egressEvidence string
-		columns := []any{
-			&c.Timestamp, &c.NodeID, &c.ChannelID, &modeStr, &c.ProcessState, &c.RestartCount, &c.UptimeSec,
-			&srcConn, &c.SrcMbps, &c.SrcRTTMs, &c.SrcPackets, &c.SrcLost, &c.SrcRetrans, &c.SrcDropped, &c.SrcBelated, &c.SrcBytes, &c.SrcBufMs, &c.SrcTSBPDMs, &c.SrcLinkBWMbps, &c.SrcMaxBWMbps, &c.SrcReconnects, &c.SrcPeerIP,
-			&dstConn, &c.DstMbps, &c.DstRTTMs, &c.DstPackets, &c.DstLost, &c.DstRetrans, &c.DstDropped, &c.DstNAKCount, &c.DstBytes, &c.DstBufMs, &c.DstLinkBWMbps, &c.DstMaxBWMbps, &c.DstReconnects, &c.DstPeerIP,
-			&c.PathMedium, &hasStats, &enc, &c.VideoFPS, &c.AppSentPkts, &c.AppSendErrs, &c.AppQueueDrops, &bufCap, &fcStr, &c.FaultLayer, &c.FaultSummary,
-			&c.InstanceID, &c.SampledAtMs, &c.FetchedAtMs, &c.StoredAtMs, &c.IngestPathMbps, &c.EgressPathMbps,
-			&c.AppRxOKPkts, &c.AppRxOKBytes, &c.AppSentBytes, &c.AppSendErrBytes, &c.AppQueueDropBytes,
-			&c.AppReconnectFlushPkts, &c.AppReconnectFlushBytes, &c.AppRxErrors, &c.AppConnectErrors,
-			&consOK, &c.QueuePeak, &inCC, &outCC,
-			&c.PeakSrcLost, &c.PeakSrcDropped, &c.PeakDstDropped, &c.PeakTSCCErrors, &extJSON,
-		}
+		c = model.ChannelSample{}
 		if bucket > 1 {
-			h := &model.TimelineBucket{}
-			columns = append(columns, &h.Samples, &h.NativeSamples, &h.AppConservationSamples, &h.LatestTS, &h.FaultTS, &h.InstanceChanged, &ingestEvidence, &egressEvidence, &inHistoryTS, &outHistoryTS)
-			if bucketSQL == historyBucketsSQL {
-				columns = append(columns, &diagnosticHistory)
-			}
-			c.TimelineBucket = h
+			h = model.TimelineBucket{}
 		}
-		err := rows.Scan(columns...)
-		if err != nil {
+		if err := rows.Scan(columns...); err != nil {
 			return nil, err
 		}
 		c.Mode = model.ChannelMode(modeStr)
@@ -594,40 +614,44 @@ func queryChannelInterval(ctx context.Context, reader timelineReader, nodeID, ch
 		c.BufCapped = bufCap != 0
 		c.AppConservationOK = consOK != 0
 		decodeV4Ext(extJSON, &c)
-		if diagnosticHistory.Valid {
-			c.DiagnosticObservations, err = mergeDiagnosticHistory(diagnosticHistory.String)
+		if hasDiagHistory && len(diagnosticHistory) > 0 {
+			c.DiagnosticObservations, err = mergeDiagnosticHistory(diagnosticHistory)
 			if err != nil {
 				return nil, fmt.Errorf("decode diagnostic history: %w", err)
 			}
 		}
-		if c.TimelineBucket != nil {
-			if err := json.Unmarshal([]byte(ingestEvidence), &c.TimelineBucket.IngestEvidence); err != nil {
+		if bucket > 1 {
+			if err := json.Unmarshal(ingestEvidence, &h.IngestEvidence); err != nil {
 				return nil, fmt.Errorf("decode ingest history evidence: %w", err)
 			}
-			if err := json.Unmarshal([]byte(egressEvidence), &c.TimelineBucket.EgressEvidence); err != nil {
+			if err := json.Unmarshal(egressEvidence, &h.EgressEvidence); err != nil {
 				return nil, fmt.Errorf("decode egress history evidence: %w", err)
 			}
-			if inHistoryTS.Valid {
-				if err := json.Unmarshal([]byte(inHistoryTS.String), &c.TimelineBucket.IngestTS); err != nil {
+			if len(inHistoryTS) > 0 {
+				if err := json.Unmarshal(inHistoryTS, &h.IngestTS); err != nil {
 					return nil, fmt.Errorf("decode ingest TS history: %w", err)
 				}
 			}
-			if outHistoryTS.Valid {
-				if err := json.Unmarshal([]byte(outHistoryTS.String), &c.TimelineBucket.EgressTS); err != nil {
+			if len(outHistoryTS) > 0 {
+				if err := json.Unmarshal(outHistoryTS, &h.EgressTS); err != nil {
 					return nil, fmt.Errorf("decode egress TS history: %w", err)
 				}
 			}
-		} else if inCC > 0 || c.IngestTS != nil {
-			if c.IngestTS == nil {
-				c.IngestTS = &model.TSContinuitySample{}
+			hc := h
+			c.TimelineBucket = &hc
+		} else {
+			if inCC > 0 || c.IngestTS != nil {
+				if c.IngestTS == nil {
+					c.IngestTS = &model.TSContinuitySample{}
+				}
+				c.IngestTS.CCErrors = inCC
 			}
-			c.IngestTS.CCErrors = inCC
-		}
-		if c.TimelineBucket == nil && (outCC > 0 || c.EgressTS != nil) {
-			if c.EgressTS == nil {
-				c.EgressTS = &model.TSContinuitySample{}
+			if outCC > 0 || c.EgressTS != nil {
+				if c.EgressTS == nil {
+					c.EgressTS = &model.TSContinuitySample{}
+				}
+				c.EgressTS.CCErrors = outCC
 			}
-			c.EgressTS.CCErrors = outCC
 		}
 		if fcStr == "" {
 			c.FaultCode = model.FaultHealthy
@@ -642,17 +666,7 @@ func queryChannelInterval(ctx context.Context, reader timelineReader, nodeID, ch
 
 // QueryHostTimeline returns Layer 2 host health samples in [fromTS, toTS].
 func (s *Store) QueryHostTimeline(ctx context.Context, nodeID string, fromTS, toTS int64, maxPoints int) ([]model.HostSample, error) {
-	if maxPoints <= 0 {
-		maxPoints = 900
-	}
-	span := toTS - fromTS
-	bucket := int64(1)
-	if span > int64(maxPoints)*2 {
-		bucket = span / int64(maxPoints)
-		if bucket < 1 {
-			bucket = 1
-		}
-	}
+	bucket := timelineBucketWidth(fromTS, toTS, maxPoints)
 
 	var rows *sql.Rows
 	var err error
@@ -721,23 +735,21 @@ func (s *Store) QueryFaultEvents(ctx context.Context, signalGroupID string, from
 	if limit <= 0 {
 		limit = 200
 	}
-	var rows *sql.Rows
-	var err error
+	query := `
+SELECT id, start_ts, end_ts, node_id, signal_group_id, signal_name, channel_id, role,
+	severity, fault_code, fault_layer, summary, protected_by
+FROM fault_events
+WHERE `
+	args := make([]any, 0, 4)
 	if signalGroupID != "" {
-		rows, err = s.reader.QueryContext(ctx, `
-SELECT id, start_ts, end_ts, node_id, signal_group_id, signal_name, channel_id, role,
-	severity, fault_code, fault_layer, summary, protected_by
-FROM fault_events
-WHERE signal_group_id = ? AND start_ts <= ? AND (end_ts = 0 OR end_ts >= ?)
-ORDER BY start_ts DESC LIMIT ?`, signalGroupID, toTS, fromTS, limit)
-	} else {
-		rows, err = s.reader.QueryContext(ctx, `
-SELECT id, start_ts, end_ts, node_id, signal_group_id, signal_name, channel_id, role,
-	severity, fault_code, fault_layer, summary, protected_by
-FROM fault_events
-WHERE start_ts <= ? AND (end_ts = 0 OR end_ts >= ?)
-ORDER BY start_ts DESC LIMIT ?`, toTS, fromTS, limit)
+		query += `signal_group_id = ? AND `
+		args = append(args, signalGroupID)
 	}
+	query += `start_ts <= ? AND (end_ts = 0 OR end_ts >= ?)
+ORDER BY start_ts DESC LIMIT ?`
+	args = append(args, toTS, fromTS, limit)
+
+	rows, err := s.reader.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}

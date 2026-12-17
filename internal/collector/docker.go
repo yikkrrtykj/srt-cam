@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 )
@@ -16,7 +17,6 @@ import (
 // DockerClient talks directly to Docker Engine over its local Unix domain socket using stdlib HTTP.
 // Zero third-party Docker SDK bloat; keeps control plane decoupled from data-plane containers.
 type DockerClient struct {
-	socketPath string
 	httpClient *http.Client
 }
 
@@ -35,17 +35,22 @@ func NewDockerClient(socketPath string) *DockerClient {
 		socketPath = "/var/run/docker.sock"
 	}
 	transport := &http.Transport{
+		MaxIdleConnsPerHost: 16,
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 			return (&net.Dialer{Timeout: 3 * time.Second}).DialContext(ctx, "unix", socketPath)
 		},
 	}
 	return &DockerClient{
-		socketPath: socketPath,
 		httpClient: &http.Client{
 			Transport: transport,
 			Timeout:   8 * time.Second,
 		},
 	}
+}
+
+func drainBody(body io.ReadCloser) {
+	_, _ = io.Copy(io.Discard, io.LimitReader(body, 4096))
+	_ = body.Close()
 }
 
 // Inspect returns container runtime state and restart count.
@@ -59,7 +64,7 @@ func (d *DockerClient) Inspect(ctx context.Context, name string) (ContainerInfo,
 	if err != nil {
 		return ContainerInfo{Name: name, Status: "docker_unreachable"}, err
 	}
-	defer resp.Body.Close()
+	defer drainBody(resp.Body)
 
 	if resp.StatusCode == http.StatusNotFound {
 		return ContainerInfo{Name: name, Status: "not_found"}, nil
@@ -111,6 +116,7 @@ func (d *DockerClient) RecentLogs(ctx context.Context, name string, sinceSec int
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return "", fmt.Errorf("docker logs %s: HTTP %d", name, resp.StatusCode)
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
@@ -120,49 +126,42 @@ func (d *DockerClient) RecentLogs(ctx context.Context, name string, sinceSec int
 	return DemuxDockerStream(raw), nil
 }
 
+func (d *DockerClient) postAction(ctx context.Context, name, action, pathSuffix string, okCodes []int, notFoundErr error) error {
+	endpoint := fmt.Sprintf("http://docker/containers/%s/%s", url.PathEscape(name), pathSuffix)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, nil)
+	if err != nil {
+		return err
+	}
+	resp, err := d.httpClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer drainBody(resp.Body)
+	if slices.Contains(okCodes, resp.StatusCode) {
+		return nil
+	}
+	if resp.StatusCode == http.StatusNotFound && notFoundErr != nil {
+		return notFoundErr
+	}
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+	return fmt.Errorf("docker %s %s: HTTP %d (%s)", action, name, resp.StatusCode, string(body))
+}
+
 // Restart safely restarts ONLY the single specified container without touching any sibling channel.
 func (d *DockerClient) Restart(ctx context.Context, name string, timeoutSec int) error {
 	if timeoutSec <= 0 {
 		timeoutSec = 5
 	}
-	endpoint := fmt.Sprintf("http://docker/containers/%s/restart?t=%d", url.PathEscape(name), timeoutSec)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, nil)
-	if err != nil {
-		return err
-	}
-	resp, err := d.httpClient.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return fmt.Errorf("docker restart %s: HTTP %d (%s)", name, resp.StatusCode, string(body))
-	}
-	return nil
+	return d.postAction(ctx, name, "restart", fmt.Sprintf("restart?t=%d", timeoutSec),
+		[]int{http.StatusNoContent, http.StatusOK}, nil)
 }
 
 // Start starts a single stopped channel container without touching any sibling channel.
 // HTTP 204 (started) and 304 (already running) are both treated as success.
 func (d *DockerClient) Start(ctx context.Context, name string) error {
-	endpoint := fmt.Sprintf("http://docker/containers/%s/start", url.PathEscape(name))
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, nil)
-	if err != nil {
-		return err
-	}
-	resp, err := d.httpClient.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusNoContent || resp.StatusCode == http.StatusNotModified || resp.StatusCode == http.StatusOK {
-		return nil
-	}
-	if resp.StatusCode == http.StatusNotFound {
-		return fmt.Errorf("容器 %s 尚未创建，请先启动数据面容器", name)
-	}
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-	return fmt.Errorf("docker start %s: HTTP %d (%s)", name, resp.StatusCode, string(body))
+	return d.postAction(ctx, name, "start", "start",
+		[]int{http.StatusNoContent, http.StatusNotModified, http.StatusOK},
+		fmt.Errorf("容器 %s 尚未创建，请先启动数据面容器", name))
 }
 
 // Stop cleanly stops a single running channel container without touching any sibling channel.
@@ -171,24 +170,8 @@ func (d *DockerClient) Stop(ctx context.Context, name string, timeoutSec int) er
 	if timeoutSec <= 0 {
 		timeoutSec = 5
 	}
-	endpoint := fmt.Sprintf("http://docker/containers/%s/stop?t=%d", url.PathEscape(name), timeoutSec)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, nil)
-	if err != nil {
-		return err
-	}
-	resp, err := d.httpClient.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusNoContent ||
-		resp.StatusCode == http.StatusNotModified ||
-		resp.StatusCode == http.StatusNotFound ||
-		resp.StatusCode == http.StatusOK {
-		return nil
-	}
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-	return fmt.Errorf("docker stop %s: HTTP %d (%s)", name, resp.StatusCode, string(body))
+	return d.postAction(ctx, name, "stop", fmt.Sprintf("stop?t=%d", timeoutSec),
+		[]int{http.StatusNoContent, http.StatusNotModified, http.StatusNotFound, http.StatusOK}, nil)
 }
 
 // DemuxDockerStream decodes Docker's 8-byte multiplexed stdout/stderr log framing
