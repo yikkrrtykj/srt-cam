@@ -78,8 +78,11 @@ async function openWall(browser, origin, overview, size = viewport, clock = fals
     });
   });
   await page.goto(origin);
-  await page.getByTestId("wall-tile").last().waitFor();
-  assert.equal(await page.getByTestId("wall-tile").count(), overview.groups.length);
+  // The initial HTML can render the demo channels before the mocked SSE
+  // overview arrives. Even a matching tile count can be the wrong snapshot.
+  const tiles = page.getByTestId("wall-tile");
+  await tiles.getByText(overview.groups[0].name, { exact: true }).waitFor();
+  assert.equal(await tiles.count(), overview.groups.length);
   return { page, requests, errors };
 }
 

@@ -40,6 +40,19 @@ test("missing, shifted or cross-instance boundaries cannot qualify a bar", () =>
   }
 });
 
+test("a balanced bucket needs conservation evidence for every sample", () => {
+  const bucket = { samples: 3, native_samples: 3 };
+  const row = point(1000, 4000, 0, 0, 12, 12);
+  for (const bytes of [false, true]) {
+    for (const count of [undefined, 0, 1, 2, 3]) {
+      const timeline_bucket = { ...bucket, app_conservation_samples: count };
+      const result = summarizeRelay([{ ...row, timeline_bucket }], bytes);
+      assert.equal(result.state, count === 3 ? "verified" : "incomplete");
+      assert.equal(result.received, bytes ? amount(12) : 12);
+    }
+  }
+});
+
 test("legacy drop totals and available portions of a partial bucket are retained", () => {
   const old = { has_native_stats: true, app_queue_drops: 7, app_sent_pkts: 3 };
   const v402 = point(1000, 2000, 0, 0, 10, 7, {

@@ -74,7 +74,9 @@ export function summarizeRelay(samples: ChannelSample[], bytes = false) {
       const b = s.relay_interval_bounds;
       if (
         !b || !check || !s.instance_id || s.instance_id !== firstInstance ||
-        (bucket && (bucket.instance_changed || bucket.native_samples !== bucket.samples)) ||
+        // The top-level flag only describes the last sample of a bucket.
+        (bucket && (bucket.instance_changed || bucket.native_samples !== bucket.samples ||
+          bucket.app_conservation_samples !== bucket.samples)) ||
         b.to_ms <= b.from_ms
       ) {
         contiguous = false;
