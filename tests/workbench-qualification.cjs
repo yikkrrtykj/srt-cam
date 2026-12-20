@@ -152,11 +152,14 @@ function historyPoint(sample, name) {
   const leg = { single_samples: 4, comparable_samples: 4, group_samples: 0, group_drop_samples: 0,
     single_lost: 4, single_retrans: 5, single_dropped: 0, ts_observed_samples: 0 };
   const history = {
-    samples: 4, native_samples: 4, latest_ts: sample.ts, fault_ts: sample.ts,
+    samples: 4, native_samples: 4, app_conservation_samples: 4, latest_ts: sample.ts, fault_ts: sample.ts,
     ingest_evidence: { ...leg }, egress_evidence: { ...leg },
   };
   sample.timeline_bucket = history;
-  if (name === "history-group") {
+  if (name === "history-incomplete-accounting") {
+    // All native samples are present, but only the latest has conservation evidence.
+    history.app_conservation_samples = 1;
+  } else if (name === "history-group") {
     const group = { enabled: true, mode: "broadcast", valid: true,
       native_group: { supported: true, valid: true, group_drop_pkts: 0 }, members: [],
       path_total_dropped: 1000, path_total_mbps: 20 };
