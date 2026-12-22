@@ -598,7 +598,9 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request, _ string) {
 
 	// Send current snapshot immediately
 	initPayload, _ := s.overviewSnapshotJSON()
-	_, _ = fmt.Fprintf(w, "event: overview\ndata: %s\n\n", initPayload)
+	if _, err := fmt.Fprintf(w, "event: overview\ndata: %s\n\n", initPayload); err != nil {
+		return
+	}
 	flusher.Flush()
 
 	keepalive := time.NewTicker(20 * time.Second)
@@ -609,10 +611,14 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request, _ string) {
 		case <-r.Context().Done():
 			return
 		case data := <-ch:
-			_, _ = fmt.Fprintf(w, "event: overview\ndata: %s\n\n", data)
+			if _, err := fmt.Fprintf(w, "event: overview\ndata: %s\n\n", data); err != nil {
+				return
+			}
 			flusher.Flush()
 		case <-keepalive.C:
-			_, _ = fmt.Fprint(w, ": ping\n\n")
+			if _, err := fmt.Fprint(w, ": ping\n\n"); err != nil {
+				return
+			}
 			flusher.Flush()
 		}
 	}
