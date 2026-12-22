@@ -1,5 +1,5 @@
 import { useEffect, useImperativeHandle, useRef, forwardRef } from "react";
-import * as echarts from "echarts";
+import { echarts, type ECharts, type EChartsOption, type SeriesOption } from "@/lib/echarts";
 import type { ChannelSample, GroupTimelineResponse, LegTimeline } from "@/types";
 import { formatTime } from "@/api";
 import { CLOCK_SKEW_LIMIT_MS, sameRoute } from "@/lib/broadcastTelemetry";
@@ -211,8 +211,8 @@ function buildDirectionLayerOption(
     primaryDrop?: SeriesPoint[];
     backupRate?: SeriesPoint[];
   },
-): echarts.EChartsOption {
-  const series: echarts.SeriesOption[] = [];
+): EChartsOption {
+  const series: SeriesOption[] = [];
   if (primaryLabel && opts.primaryRate && opts.primaryRtt && opts.primaryRetrans && opts.primaryDrop) {
     series.push(
       {
@@ -299,7 +299,7 @@ export const SyncedTimeline = forwardRef<SyncedTimelineHandle, Props>(function S
   const layer2Ref = useRef<HTMLDivElement>(null);
   const layer3Ref = useRef<HTMLDivElement>(null);
   const layer4Ref = useRef<HTMLDivElement>(null);
-  const chartsRef = useRef<echarts.ECharts[]>([]);
+  const chartsRef = useRef<ECharts[]>([]);
 
   useImperativeHandle(ref, () => ({
     exportReportPNG(headerLines: string[]) {
@@ -418,7 +418,7 @@ export const SyncedTimeline = forwardRef<SyncedTimelineHandle, Props>(function S
     );
 
     // Layer 2: Live Video FPS & Bitrate Correlation
-    const l2Series: echarts.SeriesOption[] = [];
+    const l2Series: SeriesOption[] = [];
     if (pLabel && primary) {
       l2Series.push(
         {
@@ -519,7 +519,7 @@ export const SyncedTimeline = forwardRef<SyncedTimelineHandle, Props>(function S
     );
 
     // Layer 4: Overall Status Band
-    const l4Series: echarts.SeriesOption[] = [];
+    const l4Series: SeriesOption[] = [];
     if (pLabel && primary) {
       l4Series.push({
         name: pLabel,

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type CSSProperties } from "react";
+import { lazy, Suspense, useEffect, useMemo, useState, type CSSProperties } from "react";
 import {
   ArrowUpRight,
   Check,
@@ -29,9 +29,9 @@ import {
 import { RouteThumbnail } from "@/components/RouteThumbnail";
 import { LiveRouteSummary, WallDualTelemetry, wallGroupStatus, wallPreviewLeg, wallRouteTelemetry, wallRoutes, type WallPreview } from "@/components/WallDualTelemetry";
 import { StreamOverview } from "@/components/BroadcastStatistics";
-import { TelemetryChartsAndStats } from "@/components/TelemetryChartsAndStats";
-import { DiagnosisPanel } from "@/components/DiagnosisPanel";
-import { ChannelLogsPanel } from "@/components/ChannelLogsPanel";
+const TelemetryChartsAndStats = lazy(() => import("@/components/TelemetryChartsAndStats").then((m) => ({ default: m.TelemetryChartsAndStats })));
+const DiagnosisPanel = lazy(() => import("@/components/DiagnosisPanel").then((m) => ({ default: m.DiagnosisPanel })));
+const ChannelLogsPanel = lazy(() => import("@/components/ChannelLogsPanel").then((m) => ({ default: m.ChannelLogsPanel })));
 import { SafeRestartModal } from "@/components/SafeRestartModal";
 import { StopStreamDialog } from "@/components/StopStreamDialog";
 import { Button } from "@/components/ui/button";
@@ -747,35 +747,37 @@ export function MonitorPage({
                   <LiveRouteSummary readings={activeReading.readings} selected={activeLeg}
                     onSelect={leg => setLegIdx(activeGroup.legs.indexOf(leg))} />
                 )}
-                {(subTab === "realtime" || subTab === "technical" || subTab === "compare") && (
-                  <TelemetryChartsAndStats
-                    group={activeGroup}
-                    legIdx={legIdx}
-                    technical={subTab === "technical"}
-                    compare={subTab === "compare"}
-                    liveUnavailable={liveUnavailable}
-                  />
-                )}
-                {subTab === "diagnosis" && (
-                  <DiagnosisPanel
-                    group={activeGroup}
-                    liveUnavailable={liveUnavailable}
-                    highRttMs={highRttMs}
-                    cleanView={false}
-                    onToggleCleanView={onToggleCleanView}
-                    onRestartLeg={(leg) =>
-                      setRestartTarget({
-                        nodeId: leg.node_id,
-                        nodeName: leg.node_name,
-                        channelId: leg.channel_id,
-                        signalName: activeGroup.name,
-                      })
-                    }
-                  />
-                )}
-                {subTab === "logs" && (
-                  <ChannelLogsPanel group={activeGroup} legIdx={legIdx} />
-                )}
+                <Suspense fallback={<div className="rounded-lg border border-[#232730] bg-[#111316] p-4 text-[12px] text-[#7C8596]">正在加载监看模块...</div>}>
+                  {(subTab === "realtime" || subTab === "technical" || subTab === "compare") && (
+                    <TelemetryChartsAndStats
+                      group={activeGroup}
+                      legIdx={legIdx}
+                      technical={subTab === "technical"}
+                      compare={subTab === "compare"}
+                      liveUnavailable={liveUnavailable}
+                    />
+                  )}
+                  {subTab === "diagnosis" && (
+                    <DiagnosisPanel
+                      group={activeGroup}
+                      liveUnavailable={liveUnavailable}
+                      highRttMs={highRttMs}
+                      cleanView={false}
+                      onToggleCleanView={onToggleCleanView}
+                      onRestartLeg={(leg) =>
+                        setRestartTarget({
+                          nodeId: leg.node_id,
+                          nodeName: leg.node_name,
+                          channelId: leg.channel_id,
+                          signalName: activeGroup.name,
+                        })
+                      }
+                    />
+                  )}
+                  {subTab === "logs" && (
+                    <ChannelLogsPanel group={activeGroup} legIdx={legIdx} />
+                  )}
+                </Suspense>
               </>
             )}
           </div>

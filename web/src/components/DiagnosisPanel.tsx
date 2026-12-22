@@ -27,6 +27,7 @@ const PRESETS = [
   { label: "2小时", sec: 2 * 3600 },
   { label: "6小时", sec: 6 * 3600 },
   { label: "24小时", sec: 24 * 3600 },
+  { label: "72小时", sec: 72 * 3600 },
   { label: "7天", sec: 7 * 86400 },
 ];
 
