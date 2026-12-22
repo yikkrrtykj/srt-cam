@@ -123,6 +123,12 @@ impl TsFpsMeter {
         }
     }
 
+    /// Inspect a single already-synced 188-byte MPEG-TS packet (used in the single-pass ingest path).
+    #[inline]
+    pub(crate) fn observe_ts_packet(&mut self, pkt: &[u8], now_ns: i64) {
+        self.inspect_packet(pkt, now_ns);
+    }
+
     fn inspect_packet(&mut self, pkt: &[u8], now_ns: i64) {
         // Fast path: ignore packets without Payload Unit Start Indicator (PUSI).
         if (pkt[1] & 0x40) == 0 {
@@ -486,5 +492,30 @@ mod tests {
         );
         // After >3s silence, fps becomes 0
         assert_eq!(reader.fps(now_ns + 4_000_000_000), 0.0);
+    }
+
+    #[test]
+    fn b_frame_reordered_5994_fps_survives_33bit_pts_wraparound() {
+        let (mut meter, reader) = TsFpsMeter::new();
+        // Start 120 frames before 2^33 so the window crosses the 33-bit PTS wrap boundary.
+        let start_pts = PTS_MODULUS - 120 * 1502;
+        let gop_offsets: [i64; 4] = [0, 3, 1, 2];
+        let mut now_ns = 1_000_000_000i64;
+        for i in 0..240usize {
+            let gop_base = (i / 4) * 4;
+            let disp_idx = gop_base + gop_offsets[i % 4] as usize;
+            let delta = ((disp_idx as f64) * 1501.5).round() as u64;
+            let pts = (start_pts + delta) & (PTS_MODULUS - 1);
+            let pkt = make_video_pes_ts(0x0100, pts);
+            let jitter = if i % 2 == 0 { 25_000_000 } else { -25_000_000 };
+            let wall = now_ns + (i as i64) * 16_683_333 + jitter;
+            meter.observe_ts_packet(&pkt, wall);
+        }
+        now_ns += 240 * 16_683_333;
+        let fps = reader.fps(now_ns);
+        assert!(
+            (fps - 59.94).abs() < 0.15,
+            "expected ~59.94 fps across 33-bit PTS wraparound, got {fps}"
+        );
     }
 }

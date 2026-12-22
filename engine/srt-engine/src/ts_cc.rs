@@ -1,4 +1,5 @@
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
@@ -122,6 +123,10 @@ impl TsCcState {
     }
 
     fn observe_payload(&mut self, payload: &[u8]) {
+        self.observe_payload_with(payload, |_| {});
+    }
+
+    fn observe_payload_with<F: FnMut(&[u8])>(&mut self, payload: &[u8], mut on_ts_packet: F) {
         let n = payload.len();
         if n < TS_PACKET_SIZE {
             if n > 0 {
@@ -173,7 +178,11 @@ impl TsCcState {
                 }
             }
 
-            self.inspect_ts_packet(&payload[off..off + TS_PACKET_SIZE]);
+            let pkt = &payload[off..off + TS_PACKET_SIZE];
+            self.inspect_ts_packet(pkt);
+            if (pkt[1] & 0x80) == 0 {
+                on_ts_packet(pkt);
+            }
             parsed_any = true;
             self.snap.has_ts_lock = true;
             off += TS_PACKET_SIZE;
@@ -275,6 +284,123 @@ impl TsCcState {
             self.pids[idx].last_cc = cc;
             self.pids[idx].dup_streak = 0;
             self.pids[idx].last_payload_hash = pay_hash;
+        }
+    }
+}
+
+#[derive(Default)]
+struct TsCcShared {
+    ts_packets_total: AtomicU64,
+    cc_errors_total: AtomicU64,
+    sync_errors_total: AtomicU64,
+    tei_errors_total: AtomicU64,
+    duplicate_packets_total: AtomicU64,
+    discontinuity_events_total: AtomicU64,
+    adaptation_only_pkts_total: AtomicU64,
+    null_packets_total: AtomicU64,
+    non_ts_payloads_total: AtomicU64,
+    partial_ts_bytes_total: AtomicU64,
+    active_pids: AtomicUsize,
+    has_ts_lock: AtomicBool,
+}
+
+/// Lock-free reader handle for publishing MPEG-TS CC snapshots to the read-only HTTP API.
+#[derive(Clone)]
+pub struct TsCcReader {
+    shared: Arc<TsCcShared>,
+}
+
+impl TsCcReader {
+    pub fn snapshot(&self) -> TsCcSnapshot {
+        let has_ts_lock = self.shared.has_ts_lock.load(Ordering::Acquire);
+        TsCcSnapshot {
+            ts_packets_total: self.shared.ts_packets_total.load(Ordering::Relaxed),
+            cc_errors_total: self.shared.cc_errors_total.load(Ordering::Relaxed),
+            sync_errors_total: self.shared.sync_errors_total.load(Ordering::Relaxed),
+            tei_errors_total: self.shared.tei_errors_total.load(Ordering::Relaxed),
+            duplicate_packets_total: self.shared.duplicate_packets_total.load(Ordering::Relaxed),
+            discontinuity_events_total: self.shared.discontinuity_events_total.load(Ordering::Relaxed),
+            adaptation_only_pkts_total: self.shared.adaptation_only_pkts_total.load(Ordering::Relaxed),
+            null_packets_total: self.shared.null_packets_total.load(Ordering::Relaxed),
+            non_ts_payloads_total: self.shared.non_ts_payloads_total.load(Ordering::Relaxed),
+            partial_ts_bytes_total: self.shared.partial_ts_bytes_total.load(Ordering::Relaxed),
+            active_pids: self.shared.active_pids.load(Ordering::Relaxed),
+            has_ts_lock,
+        }
+    }
+}
+
+/// Single-writer MPEG-TS CC analyzer with zero mutex locking on the media hot path.
+/// Only changed counters are flushed to atomics once per SRT message.
+pub struct TsCcWriter {
+    state: TsCcState,
+    published: TsCcSnapshot,
+    shared: Arc<TsCcShared>,
+}
+
+impl TsCcWriter {
+    pub fn new() -> (Self, TsCcReader) {
+        let shared = Arc::new(TsCcShared::default());
+        let reader = TsCcReader {
+            shared: Arc::clone(&shared),
+        };
+        (
+            Self {
+                state: TsCcState::new(),
+                published: TsCcSnapshot::default(),
+                shared,
+            },
+            reader,
+        )
+    }
+
+    pub fn observe(&mut self, payload: &[u8]) {
+        self.observe_with(payload, |_| {});
+    }
+
+    pub fn observe_with<F: FnMut(&[u8])>(&mut self, payload: &[u8], on_ts_packet: F) {
+        self.state.observe_payload_with(payload, on_ts_packet);
+        self.publish_delta();
+    }
+
+    pub fn reset_session(&mut self) {
+        self.state.reset_session();
+        self.publish_delta();
+    }
+
+    #[inline]
+    fn publish_delta(&mut self) {
+        let cur = &self.state.snap;
+        let pub_snap = &mut self.published;
+        macro_rules! sync_u64 {
+            ($field:ident) => {
+                if cur.$field != pub_snap.$field {
+                    self.shared.$field.store(cur.$field, Ordering::Relaxed);
+                    pub_snap.$field = cur.$field;
+                }
+            };
+        }
+        sync_u64!(ts_packets_total);
+        sync_u64!(cc_errors_total);
+        sync_u64!(sync_errors_total);
+        sync_u64!(tei_errors_total);
+        sync_u64!(duplicate_packets_total);
+        sync_u64!(discontinuity_events_total);
+        sync_u64!(adaptation_only_pkts_total);
+        sync_u64!(null_packets_total);
+        sync_u64!(non_ts_payloads_total);
+        sync_u64!(partial_ts_bytes_total);
+        if cur.active_pids != pub_snap.active_pids {
+            self.shared
+                .active_pids
+                .store(cur.active_pids, Ordering::Relaxed);
+            pub_snap.active_pids = cur.active_pids;
+        }
+        if cur.has_ts_lock != pub_snap.has_ts_lock {
+            self.shared
+                .has_ts_lock
+                .store(cur.has_ts_lock, Ordering::Release);
+            pub_snap.has_ts_lock = cur.has_ts_lock;
         }
     }
 }
@@ -452,5 +578,32 @@ mod tests {
         assert_eq!(snap.cc_errors_total, 0);
         assert_eq!(snap.non_ts_payloads_total, 2);
         assert_eq!(snap.partial_ts_bytes_total, 40);
+    }
+
+    #[test]
+    fn lock_free_writer_reader_and_single_pass_callback() {
+        let (mut writer, reader) = TsCcWriter::new();
+        let mut stream = Vec::new();
+        stream.extend_from_slice(&make_ts(0x100, 0, 1, false, false, 0x11));
+        stream.extend_from_slice(&make_ts(0x100, 1, 1, false, true, 0x12)); // TEI=1 skipped by callback
+        stream.extend_from_slice(&make_ts(0x100, 1, 1, false, false, 0x13));
+
+        let mut seen = Vec::new();
+        writer.observe_with(&stream, |pkt| seen.push(pkt[187]));
+        assert_eq!(seen, vec![0x11, 0x13]);
+
+        let snap = reader.snapshot();
+        assert!(snap.has_ts_lock);
+        assert_eq!(snap.ts_packets_total, 3);
+        assert_eq!(snap.tei_errors_total, 1);
+        assert_eq!(snap.cc_errors_total, 0);
+        assert_eq!(snap.active_pids, 1);
+
+        writer.reset_session();
+        let reset = reader.snapshot();
+        assert!(!reset.has_ts_lock);
+        assert_eq!(reset.active_pids, 0);
+        assert_eq!(reset.ts_packets_total, 3);
+        assert_eq!(reset.tei_errors_total, 1);
     }
 }

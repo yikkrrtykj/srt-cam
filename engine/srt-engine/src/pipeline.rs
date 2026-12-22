@@ -17,7 +17,7 @@ use crate::srt::{
     srt_version_string, state_raw, SessionMeta, SocketOpts, SrtEpoll, SrtSocket,
 };
 use crate::telemetry::{monotonic_now_ns, unix_now_sec, EngineTelemetry};
-use crate::ts_cc::TsCcMeter;
+use crate::ts_cc::TsCcWriter;
 
 struct ShutdownWait {
     lock: Mutex<bool>,
@@ -121,8 +121,8 @@ impl EngineHandle {
         let ring = Arc::new(RingQueue::new(cfg.queue_cap));
         let preview_hub = PreviewHub::new(cfg.max_preview_viewers);
         let (fps_meter, fps_reader) = TsFpsMeter::new();
-        let ingest_ts = Arc::new(TsCcMeter::new());
-        let egress_ts = Arc::new(TsCcMeter::new());
+        let (ingest_ts, ingest_ts_reader) = TsCcWriter::new();
+        let (egress_ts, egress_ts_reader) = TsCcWriter::new();
         let latency = Arc::new(LatencyTracker::new());
         let shutdown = Arc::new(AtomicBool::new(false));
         let shutdown_wait = Arc::new(ShutdownWait::new());
@@ -164,8 +164,8 @@ impl EngineHandle {
                 telemetry: Arc::clone(&telemetry),
                 ring: Arc::clone(&ring),
                 fps: fps_reader,
-                ingest_ts: Arc::clone(&ingest_ts),
-                egress_ts: Arc::clone(&egress_ts),
+                ingest_ts: ingest_ts_reader,
+                egress_ts: egress_ts_reader,
                 latency: Arc::clone(&latency),
                 preview: Arc::clone(&preview_hub),
                 shutdown: Arc::clone(&shutdown),
@@ -179,7 +179,6 @@ impl EngineHandle {
         {
             let telemetry = Arc::clone(&telemetry);
             let ring = Arc::clone(&ring);
-            let ingest_ts = Arc::clone(&ingest_ts);
             let preview_hub = Arc::clone(&preview_hub);
             let shutdown = Arc::clone(&shutdown);
             let active_ingest = Arc::clone(&active_ingest);
@@ -210,7 +209,6 @@ impl EngineHandle {
         {
             let telemetry = Arc::clone(&telemetry);
             let ring = Arc::clone(&ring);
-            let egress_ts = Arc::clone(&egress_ts);
             let latency = Arc::clone(&latency);
             let shutdown = Arc::clone(&shutdown);
             let shutdown_wait = Arc::clone(&shutdown_wait);
@@ -318,7 +316,7 @@ fn ingest_loop(
     rcvbuf: i32,
     sndbuf: i32,
     mut fps_meter: TsFpsMeter,
-    ingest_ts: Arc<TsCcMeter>,
+    mut ingest_ts: TsCcWriter,
     telemetry: Arc<EngineTelemetry>,
     ring: Arc<RingQueue>,
     preview_hub: Arc<PreviewHub>,
@@ -377,8 +375,7 @@ fn ingest_loop(
                 Ok(n) => {
                     let rx_ns = monotonic_now_ns();
                     let payload = &recv_buf[..n];
-                    fps_meter.observe(payload, rx_ns);
-                    ingest_ts.observe(payload);
+                    ingest_ts.observe_with(payload, |pkt| fps_meter.observe_ts_packet(pkt, rx_ns));
                     if last_activity_ns == 0 || rx_ns.saturating_sub(last_activity_ns) >= 250_000_000 {
                         telemetry.mark_ingest_activity(unix_now_sec());
                         last_activity_ns = rx_ns;
@@ -423,7 +420,7 @@ fn egress_loop(
     opts: SocketOpts,
     telemetry: Arc<EngineTelemetry>,
     ring: Arc<RingQueue>,
-    egress_ts: Arc<TsCcMeter>,
+    mut egress_ts: TsCcWriter,
     latency: Arc<LatencyTracker>,
     active_egress: Arc<RwLock<Option<SrtSocket>>>,
     shutdown: Arc<AtomicBool>,
@@ -446,7 +443,7 @@ fn egress_loop(
                     &opts,
                     &telemetry,
                     &ring,
-                    &egress_ts,
+                    &mut egress_ts,
                     &latency,
                     &active_egress,
                     &shutdown,
@@ -466,7 +463,7 @@ fn egress_loop(
                             &opts,
                             &telemetry,
                             &ring,
-                            &egress_ts,
+                            &mut egress_ts,
                             &latency,
                             &active_egress,
                             &shutdown,
@@ -493,7 +490,7 @@ fn run_egress_session(
     opts: &SocketOpts,
     telemetry: &Arc<EngineTelemetry>,
     ring: &Arc<RingQueue>,
-    egress_ts: &Arc<TsCcMeter>,
+    egress_ts: &mut TsCcWriter,
     latency: &Arc<LatencyTracker>,
     active_egress: &Arc<RwLock<Option<SrtSocket>>>,
     shutdown: &Arc<AtomicBool>,
