@@ -24,6 +24,7 @@ const PRESETS = [
   { label: "5分钟", sec: 5 * 60 },
   { label: "15分钟", sec: 15 * 60 },
   { label: "30分钟", sec: 30 * 60 },
+  { label: "1小时", sec: 3600 },
   { label: "2小时", sec: 2 * 3600 },
   { label: "6小时", sec: 6 * 3600 },
   { label: "24小时", sec: 24 * 3600 },

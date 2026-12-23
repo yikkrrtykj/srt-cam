@@ -755,6 +755,7 @@ export function MonitorPage({
                       technical={subTab === "technical"}
                       compare={subTab === "compare"}
                       liveUnavailable={liveUnavailable}
+                      onOpenHistory={() => setSubTab("diagnosis")}
                     />
                   )}
                   {subTab === "diagnosis" && (

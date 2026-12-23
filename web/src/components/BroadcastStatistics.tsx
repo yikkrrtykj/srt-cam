@@ -88,7 +88,7 @@ function Counter({ value, denominator }: { value: number | null; denominator: nu
   </span>;
 }
 
-function LinkStats({ leg, input, data }: { leg: LegLiveView; input: boolean; data: ReturnType<typeof directionalRange> }) {
+function LinkStats({ leg, input, data, sinceReset }: { leg: LegLiveView; input: boolean; data: ReturnType<typeof directionalRange>; sinceReset?: boolean }) {
   const s = leg.sample;
   const group = input ? s.ingest_bonding : s.egress_bonding;
   const fresh = directionAvailable(leg, input) && (input ? s.src_connected : s.dst_connected);
@@ -104,7 +104,7 @@ function LinkStats({ leg, input, data }: { leg: LegLiveView; input: boolean; dat
       { label: input ? "Receive Buffer" : "Send Buffer", value: ms(single ? (input ? s.src_buf_ms : s.dst_buf_ms) ?? 0 : null) },
       { label: input ? "Link Bandwidth" : "Max Bandwidth", value: rate(single ? bandwidth : null) },
     ]} />
-    <div className="border-t border-[#2a303b] px-3 pt-1 text-[11px] text-[#aab4c3]">Selected Range · SRT Protocol
+    <div className="border-t border-[#2a303b] px-3 pt-1 text-[11px] text-[#aab4c3]">{sinceReset ? "自清零累计 · SRT Protocol" : "Selected Range · SRT Protocol"}
       {data.observedSamples < data.totalSamples && <span className={colors.warn}> · 观测不全</span>}
     </div>
     <Rows rows={[
@@ -123,7 +123,7 @@ function LinkStats({ leg, input, data }: { leg: LegLiveView; input: boolean; dat
 type Accounting = ReturnType<typeof summarizeRelay>;
 const relayColors = { sent: "#5ba98b", failed: "#e1656b", queue: "#c1924b", flush: "#aaa175", shutdown: "#9165ac", closing: "#5e87ad" };
 
-function RelayStats({ relay, relayBytes, leg, partial }: { relay: Accounting; relayBytes: Accounting; leg: LegLiveView; partial: boolean }) {
+function RelayStats({ relay, relayBytes, leg, partial, sinceReset }: { relay: Accounting; relayBytes: Accounting; leg: LegLiveView; partial: boolean; sinceReset?: boolean }) {
   const s = leg.sample;
   const t = relay.totals;
   const available = relay.available;
@@ -146,7 +146,10 @@ function RelayStats({ relay, relayBytes, leg, partial }: { relay: Accounting; re
   const queue = fresh && s.queue_cap != null && s.queue_cap > 0;
   const forward = fresh ? s.engine_latency?.ingest_to_egress : undefined;
   const mismatch = relay.state === "mismatch" || relayBytes.state === "mismatch";
-  return <Section title="Relay Statistics" hint="本机媒体转发统计" scope={partial ? "部分时段 · Messages" : "Selected Range · Messages"} testId="relay-disposition">
+  const scope = partial
+    ? (sinceReset ? "部分时段 · 自清零累计" : "部分时段 · Messages")
+    : (sinceReset ? "自清零累计 · Messages" : "Selected Range · Messages");
+  return <Section title="Relay Statistics" hint="本机媒体转发统计" scope={scope} testId="relay-disposition">
     <Rows rows={[{ label: "Received Messages", value: count(relay.received), id: "relay-received" }]} />
     {bar && <div data-testid="relay-bar" role="img" aria-label="Local relay disposition proportions" className="mx-3 my-1.5 flex h-2 overflow-hidden rounded-sm">
       {groups.map(({ key, value }) => value != null && value > 0 && <span key={key} style={{ width: (value / available) * 100 + "%", background: relayColors[key] }} />)}
@@ -242,18 +245,20 @@ function BondingStats({ group, input, drops, available }: { group?: BondingGroup
   </div>;
 }
 
-interface Props { group: SignalGroupLiveView; leg: LegLiveView; points: ChannelSample[]; relayPoints: ChannelSample[]; range?: Range; loadedRange?: Range; cadence?: number; events: FaultEvent[]; historical: boolean; technical: boolean; historyFailed: boolean; comparison?: boolean; }
+interface Props { group: SignalGroupLiveView; leg: LegLiveView; points: ChannelSample[]; relayPoints: ChannelSample[]; range?: Range; loadedRange?: Range; cadence?: number; events: FaultEvent[]; historical: boolean; technical: boolean; historyFailed: boolean; comparison?: boolean; sinceResetTs?: number; }
 
-export function HistoryStatus({ loadedRange, historyFailed }: Pick<Props, "loadedRange" | "historyFailed">) {
-  const bounds = loadedRange ? time(loadedRange.from * 1000) + " – " + time(loadedRange.to * 1000) : "";
+export function HistoryStatus({ loadedRange, historyFailed, sinceResetTs }: Pick<Props, "loadedRange" | "historyFailed" | "sinceResetTs">) {
+  const bounds = sinceResetTs != null && sinceResetTs > 0
+    ? `自清零 · ${time(sinceResetTs * 1000)} – ${loadedRange && loadedRange.to > sinceResetTs ? time(loadedRange.to * 1000) : "等待新采样"}`
+    : loadedRange ? `统计时段 · ${time(loadedRange.from * 1000)} – ${time(loadedRange.to * 1000)}` : "";
   return <span className="inline-flex flex-wrap items-baseline gap-x-3 gap-y-0.5 text-xs tabular-nums text-[#aab4c3]">
-    {bounds && <span data-testid="selected-bounds">统计时段 · {bounds}</span>}
+    {bounds && <span data-testid="selected-bounds">{bounds}</span>}
     {!bounds && !historyFailed && <span>等待历史统计</span>}
     {historyFailed && <strong data-testid="history-failed" className={colors.warn}>{bounds ? "历史读取失败 · 保留所示范围的上次成功数据" : "历史读取失败 · 无已保留数据"}</strong>}
   </span>;
 }
 
-export function BroadcastStatistics({ group, leg, points, relayPoints, range, loadedRange, cadence, events, historical, technical, historyFailed, comparison }: Props) {
+export function BroadcastStatistics({ group, leg, points, relayPoints, range, loadedRange, cadence, events, historical, technical, historyFailed, comparison, sinceResetTs }: Props) {
   const input = useMemo(() => directionalRange(points, true), [points]);
   const output = useMemo(() => directionalRange(points, false), [points]);
   const a = useMemo(() => transportRange(points, true), [points]);
@@ -262,6 +267,7 @@ export function BroadcastStatistics({ group, leg, points, relayPoints, range, lo
   const relayBytes = useMemo(() => summarizeRelay(relayPoints, true), [relayPoints]);
   const fresh = currentAvailable(leg);
   const evidenceRange = loadedRange ?? range;
+  const sinceReset = sinceResetTs != null && sinceResetTs > 0;
   const coverage = useMemo(
     () => selectedRangeCoverage(evidenceRange, relay, input, output, cadence, historyFailed),
     [evidenceRange, relay, input, output, cadence, historyFailed],
@@ -279,13 +285,13 @@ export function BroadcastStatistics({ group, leg, points, relayPoints, range, lo
     const idle = !historical && fresh && s.src_mbps === 0 && s.dst_mbps === 0;
     return <div className="grid min-w-0 gap-2 xl:grid-cols-2" data-testid="technical-diagnostics">
       <div className="min-w-0 xl:col-span-2">
-        <Section title="Fault Diagnostics" scope={historical ? "Selected Range" : "Current / Selected Range"} testId="fault-diagnostics">
+        <Section title="Fault Diagnostics" scope={sinceReset ? "自清零累计" : historical ? "Selected Range" : "Current / Selected Range"} testId="fault-diagnostics">
           <div className="space-y-1 px-3 py-1.5 text-xs leading-relaxed">
             <div className="flex flex-wrap items-baseline gap-x-3 gap-y-0.5">
               {healthy && <strong data-testid="full-health" className={colors.ok}>Observed media · No reported errors</strong>}
               {!findings.length && !healthy && <span className={colors.unknown}>{idle ? "No media at the observed points" :
                 !coverage.hasData ? "Insufficient Telemetry" : "结论仅限已观测范围"}</span>}
-              <HistoryStatus loadedRange={loadedRange} historyFailed={historyFailed} />
+              <HistoryStatus loadedRange={loadedRange} historyFailed={historyFailed} sinceResetTs={sinceResetTs} />
             </div>
             {(coverage.edges || coverage.partial || tsPartial) && <p data-testid="partial-data" className={colors.warn}>
               {coverage.offset && !coverage.partial && !tsPartial ? "Boundary Offset" : "Partial Data"}
@@ -313,9 +319,9 @@ export function BroadcastStatistics({ group, leg, points, relayPoints, range, lo
 
   return <div className="broadcast-stats space-y-2" data-testid="broadcast-statistics">
     <div className={`broadcast-metrics grid min-w-0 gap-2 ${comparison ? "lg:grid-cols-2" : "lg:grid-cols-3"}`}>
-      <LinkStats leg={leg} input data={input} />
-      <LinkStats leg={leg} input={false} data={output} />
-      <RelayStats leg={leg} relay={relay} relayBytes={relayBytes} partial={relay.state === "incomplete" || (coverage.edges && !coverage.offset)} />
+      <LinkStats leg={leg} input data={input} sinceReset={sinceReset} />
+      <LinkStats leg={leg} input={false} data={output} sinceReset={sinceReset} />
+      <RelayStats leg={leg} relay={relay} relayBytes={relayBytes} partial={relay.state === "incomplete" || (coverage.edges && !coverage.offset)} sinceReset={sinceReset} />
       {comparison && <TransportStats leg={leg} input={a} output={b} technical={false} />}
     </div>
     {(s.ingest_bonding?.enabled || s.egress_bonding?.enabled) && <Section title="Bonding Statistics" scope="Native Group / Separate Member Paths" testId="bonding-statistics">

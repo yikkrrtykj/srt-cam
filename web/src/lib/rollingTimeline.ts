@@ -26,6 +26,7 @@ export function mergeLiveTimeline(
   prior: GroupTimelineResponse | null,
   live: SignalGroupLiveView,
   windowSeconds: number,
+  fixedFromTs?: number,
 ): GroupTimelineResponse {
   if (server.group.id !== live.id) return server;
   const matchingPrior = prior?.group.id === server.group.id ? prior : null;
@@ -39,8 +40,15 @@ export function mergeLiveTimeline(
       liveTo = leg.sample.ts;
     }
   }
-  const to = Math.max(liveTo, matchingPrior?.to_ts ?? server.to_ts);
-  const from = to > server.to_ts ? Math.max(server.from_ts, to - windowSeconds) : server.from_ts;
+  const hasFixedFrom = fixedFromTs != null;
+  const to = hasFixedFrom
+    ? Math.max(liveTo, matchingPrior?.to_ts ?? server.to_ts, fixedFromTs)
+    : Math.max(liveTo, matchingPrior?.to_ts ?? server.to_ts);
+  const from = hasFixedFrom
+    ? fixedFromTs
+    : to > server.to_ts
+      ? Math.max(server.from_ts, to - windowSeconds)
+      : server.from_ts;
   let changed = from !== server.from_ts || to !== server.to_ts;
 
   const legs = server.legs.map((entry) => {
@@ -67,10 +75,9 @@ export function mergeLiveTimeline(
     if (current && hasRollingSample(current) && current.sample.ts > newer && current.sample.ts >= from && current.sample.ts <= to) {
       replay.push(current.sample);
     }
-    // Once the rolling range moves, drop entire boundary buckets that would
-    // contribute counts from before the new edge. The next SQL query clips it.
+    // Once the rolling range moves (or fixed reset boundary excludes earlier points), drop prefix samples < from.
     let dropPrefix = 0;
-    if (from > server.from_ts) {
+    if (from > server.from_ts || hasFixedFrom) {
       while (dropPrefix < entry.samples.length && entry.samples[dropPrefix].ts < from) {
         dropPrefix++;
       }

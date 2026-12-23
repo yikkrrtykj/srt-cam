@@ -27,6 +27,9 @@ async function session(browser, origin, username, i) {
   await page.goto(origin);
   await page.getByTestId("monitor-toolbar").getByRole("button", {name:"工作台"}).click();
   await (await init).finished();
+  const tech = page.getByRole("tab", {name:"Diagnostics", exact:true});
+  await tech.click();
+  await page.getByTestId("technical-diagnostics").waitFor();
   const changes = [];
   for (const label of i === 0 ? ["1小时", "24小时", "15分钟"] : ["24小时", "1小时", "15分钟"]) {
     const started = performance.now();
@@ -37,12 +40,7 @@ async function session(browser, origin, username, i) {
   }
   const periodic = await page.waitForResponse(r => r.url().includes("/api/v1/timeline/") && r.ok(), {timeout: 75_000});
   await periodic.finished();
-  const tech = page.getByRole("tab", {name:"Diagnostics", exact:true});
-  if (await tech.count()) {
-    await tech.click();
-    await page.getByTestId("technical-diagnostics").waitFor();
-    await page.getByRole("tab", {name:"实时监看"}).click();
-  }
+  await page.getByRole("tab", {name:"实时监看"}).click();
   assert.equal(requests.sse, 1, "one SSE connection per concurrently open workbench");
   assert.equal(requests.timeline, 5, "one request per range, one periodic reconciliation, and no extra Diagnostics request");
   assert.deepEqual(errors, []);

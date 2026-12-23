@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net/http"
 	"net/url"
@@ -198,6 +200,7 @@ type Server struct {
 	local         model.NodeLiveStatus
 	overview      OverviewResponse
 	overviewJSON  []byte
+	statsResets   map[string]int64
 
 	sseMu   sync.Mutex
 	sseSubs map[chan []byte]struct{}
@@ -214,16 +217,23 @@ func NewServer(
 	testFeishu func(ctx context.Context) error,
 	staticFS fs.FS,
 ) *Server {
+	resets := make(map[string]int64)
+	if store != nil {
+		if loaded, err := store.LoadStatsResets(context.Background()); err == nil {
+			resets = loaded
+		}
+	}
 	return &Server{
-		cfg:        cfg,
-		events:     events,
-		store:      store,
-		authMgr:    authMgr,
-		clusterMgr: clusterMgr,
-		restartFn:  restartFn,
-		testFeishu: testFeishu,
-		staticFS:   staticFS,
-		sseSubs:    make(map[chan []byte]struct{}),
+		cfg:         cfg,
+		events:      events,
+		store:       store,
+		authMgr:     authMgr,
+		clusterMgr:  clusterMgr,
+		restartFn:   restartFn,
+		testFeishu:  testFeishu,
+		staticFS:    staticFS,
+		statsResets: resets,
+		sseSubs:     make(map[chan []byte]struct{}),
 	}
 }
 
@@ -297,6 +307,9 @@ func (s *Server) UpdateSnapshot(local model.NodeLiveStatus, sheet config.EventSh
 
 	s.mu.RLock()
 	highRTT := s.cfg.Thresholds.HighRTTMs
+	for i := range groups {
+		groups[i].StatsResetTS = s.statsResets[groups[i].ID]
+	}
 	s.mu.RUnlock()
 	if highRTT <= 0 {
 		highRTT = 250
@@ -447,6 +460,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PUT /api/v1/event-sheet", s.withAuth(s.handlePutEventSheet))
 	mux.HandleFunc("PATCH /api/v1/signal-groups/{groupID}/expected-active", s.withAuth(s.handleToggleExpectedActive))
 	mux.HandleFunc("PATCH /api/v1/signal-groups/{groupID}/enabled", s.withAuth(s.handleSetGroupEnabled))
+	mux.HandleFunc("POST /api/v1/signal-groups/{groupID}/stats-reset", s.withAuth(s.handleResetSignalStats))
 	mux.HandleFunc("POST /api/v1/channels/{nodeID}/{channelID}/restart", s.withAuth(s.handleRestartChannel))
 	mux.HandleFunc("GET /api/v1/channels/{nodeID}/{channelID}/logs", s.withAuth(s.handleChannelLogs))
 	mux.HandleFunc("GET /api/v1/channels/{nodeID}/{channelID}/thumbnail", s.withAuth(s.handleChannelThumbnail))
@@ -642,7 +656,7 @@ func (s *Server) handleTimeline(w http.ResponseWriter, r *http.Request, _ string
 	now := time.Now().Unix()
 	toTS := parseInt64Param(q, "to", now)
 	fromTS := parseInt64Param(q, "from", toTS-300) // default last 5 min
-	if fromTS >= toTS {
+	if fromTS > toTS {
 		fromTS = toTS - 300
 	}
 
@@ -917,6 +931,98 @@ func (s *Server) handleSetGroupEnabled(w http.ResponseWriter, r *http.Request, u
 		"ok":          true,
 		"enabled":     body.Enabled,
 		"event_sheet": sheet,
+	})
+}
+
+func (s *Server) handleResetSignalStats(w http.ResponseWriter, r *http.Request, user string) {
+	groupID := r.PathValue("groupID")
+	cur := s.events.Get()
+	target := findSignalGroup(&cur, groupID)
+	if target == nil {
+		writeError(w, http.StatusNotFound, "未找到该信号通道")
+		return
+	}
+
+	var body struct {
+		Clear bool `json:"clear"`
+	}
+	if err := decodeJSONBody(w, r, 1024, &body); err != nil && !errors.Is(err, io.EOF) {
+		writeError(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+
+	var resetTS int64
+	if body.Clear {
+		if s.store != nil {
+			if err := s.store.ClearStatsReset(r.Context(), groupID); err != nil {
+				writeError(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+		}
+	} else {
+		resetTS = time.Now().Unix()
+		s.mu.RLock()
+		for _, g := range s.overview.Groups {
+			if g.ID == groupID {
+				for _, leg := range g.Legs {
+					if leg.Sample.Timestamp > resetTS {
+						resetTS = leg.Sample.Timestamp
+					}
+				}
+				break
+			}
+		}
+		s.mu.RUnlock()
+		if s.store != nil {
+			if err := s.store.SetStatsReset(r.Context(), groupID, resetTS, user); err != nil {
+				writeError(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+		}
+	}
+
+	var payload []byte
+	var marshalErr error
+	s.mu.Lock()
+	if s.statsResets == nil {
+		s.statsResets = make(map[string]int64)
+	}
+	if body.Clear {
+		delete(s.statsResets, groupID)
+	} else {
+		s.statsResets[groupID] = resetTS
+	}
+	for i := range s.overview.Groups {
+		if s.overview.Groups[i].ID == groupID {
+			s.overview.Groups[i].StatsResetTS = resetTS
+		}
+	}
+	if len(s.overview.Groups) > 0 || s.overview.UpdatedAt > 0 {
+		payload, marshalErr = json.Marshal(s.overview)
+		if marshalErr == nil {
+			s.overviewJSON = payload
+		} else {
+			s.overviewJSON = nil
+		}
+	}
+	s.mu.Unlock()
+
+	if marshalErr == nil && len(payload) > 0 {
+		s.broadcastSSE(payload)
+	}
+
+	if body.Clear {
+		s.recordAudit(r.Context(), user, s.cfg.NodeID, "clear_stats_reset", target.Name,
+			fmt.Sprintf("清除信号「%s」统计清零点（历史库保留）", target.Name))
+	} else {
+		s.recordAudit(r.Context(), user, s.cfg.NodeID, "reset_stats", target.Name,
+			fmt.Sprintf("清零信号「%s」统计起点（reset_ts=%d，历史库保留）", target.Name, resetTS))
+	}
+	s.triggerRefresh()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":             true,
+		"group_id":       groupID,
+		"stats_reset_ts": resetTS,
 	})
 }
 

@@ -503,4 +503,5 @@ type SignalGroupLiveView struct {
 	ProductionSwitch string         `json:"production_switch"`
 	MediaContinuity  string         `json:"media_continuity"`
 	Legs             []LegLiveView  `json:"legs"`
+	StatsResetTS     int64          `json:"stats_reset_ts,omitempty"`
 }
