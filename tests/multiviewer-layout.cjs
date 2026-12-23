@@ -586,10 +586,11 @@ async function run() {
     ]);
     await textMatches(comparison.page.locator("p"), "历史不可用 · isolated peer timeout");
     await comparison.page.screenshot({ path: join(output, "v405-history-peer-timeout.png"), fullPage: true });
-    await comparison.page.getByRole("tab", { name: "主备 Compare" }).click();
+    await comparison.page.getByRole("tab", { name: "Diagnostics" }).click();
     const streams = () => comparison.requests.filter(([, path]) => path === "/api/v1/stream").length;
     const streamsBefore = streams();
     await comparison.page.getByRole("button", { name: "24小时" }).click();
+    await comparison.page.getByRole("tab", { name: "主备 Compare" }).click();
     await textMatches(backupOverview.getByTestId("history-failed"), "无已保留数据");
     await primaryOverview.getByTestId("selected-bounds").waitFor();
     const primaryBounds = await primaryOverview.getByTestId("selected-bounds").innerText();
