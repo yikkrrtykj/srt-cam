@@ -103,7 +103,16 @@ async function run() {
         await verifyNow(input, "0.50%");
         await verifyNow(output, "0.10%");
         await verifyNow(page.getByTestId("relay-disposition"), "部分时段");
+        for (const label of ["5分钟", "15分钟", "30分钟"]) {
+          await page.getByRole("button", { name: label, exact: true }).waitFor();
+        }
+        await page.getByTestId("reset-stats-btn").waitFor();
+        assert.equal(await page.getByRole("button", { name: "1小时", exact: true }).count(), 0);
+        assert.equal(await page.getByRole("button", { name: "24小时", exact: true }).count(), 0);
+        assert.equal(await page.getByLabel("开始").count(), 0);
+        await page.getByRole("tab", { name: "Diagnostics" }).click();
         await page.getByRole("button", { name: "1小时", exact: true }).click();
+        await page.getByRole("tab", { name: "实时监看" }).click();
         await verifyNow(card.getByTestId("relay-received"), "1,000");
         assert.equal(timelines, 2);
         await page.screenshot({ path: join(out, "history-1h.png"), fullPage: true });
@@ -148,13 +157,17 @@ async function run() {
       if (name === "mismatch") await verifyNow(card, "Accounting Mismatch");
       if (name === "history-group") {
         for (const label of ["1小时", "24小时"]) {
+          await page.getByRole("tab", { name: "Diagnostics" }).click();
           await page.getByRole("button", { name: label, exact: true }).click();
+          await page.getByRole("tab", { name: "实时监看" }).click();
           await verifyNow(input, /Historical Group Drops\s*25/);
           await verifyNow(output, /Historical Group Drops\s*25/);
         }
       }
       if (name === "history-reconnect" || name === "history-invalid-counters") {
+        await page.getByRole("tab", { name: "Diagnostics" }).click();
         await page.getByRole("button", { name: "24小时", exact: true }).click();
+        await page.getByRole("tab", { name: "实时监看" }).click();
         await verifyNow(card.getByTestId("relay-received"), "1,000");
         if (name === "history-reconnect") {
           await verifyNow(input, /Received Packets\s*37,509/);
@@ -216,6 +229,69 @@ async function run() {
       await page.close();
       console.log("Broadcast browser fixture passed:", name);
     }
+
+    // Verify manual Reset statistics flow (set + pinned timeline query + clear)
+    {
+      const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+      const errors = [];
+      const timelineFroms = [];
+      const resetBodies = [];
+      page.on("pageerror", e => errors.push(e.message));
+      page.on("request", r => {
+        if (r.url().includes("/api/v1/timeline/")) {
+          timelineFroms.push(Number(new URL(r.url()).searchParams.get("from")));
+        }
+      });
+      await routeFixture(page, ov, group, leg, "normal");
+      const resetTs = Math.floor(Date.now() / 1000);
+      await page.route("**/api/v1/signal-groups/*/stats-reset", async route => {
+        const body = route.request().postDataJSON() || {};
+        resetBodies.push(body);
+        const ts = body.clear ? 0 : resetTs;
+        await route.fulfill({ json: { ok: true, group_id: group.id, stats_reset_ts: ts } });
+      });
+      await page.route("**/api/v1/timeline/**", async route => {
+        const params = new URL(route.request().url()).searchParams;
+        const from = Number(params.get("from"));
+        const to = Number(params.get("to"));
+        if (from >= resetTs) {
+          await route.fulfill({ json: {
+            event_name: ov.event_name, from_ts: from, to_ts: to, group, live_group: group,
+            direction_label: group.direction_label, events: [],
+            legs: [{ leg, node_name: leg.node_id, host: [], samples: [] }],
+          } });
+          return;
+        }
+        await route.fallback();
+      });
+      await workbench(page, candidate);
+      await page.getByTestId("relay-received").waitFor();
+      await page.getByTestId("reset-stats-btn").click();
+      const sinceResetBtn = page.getByRole("button", { name: "自清零", exact: true });
+      await sinceResetBtn.waitFor();
+      assert.equal(await sinceResetBtn.getAttribute("aria-pressed"), "true");
+      assert.ok(timelineFroms.includes(resetTs + 1), "expected timeline query from=resetTs+1, got " + JSON.stringify(timelineFroms));
+      await textMatches(page.getByTestId("selected-bounds"), "自清零");
+      await textMatches(page.getByTestId("selected-bounds"), "等待新采样");
+      await textMatches(page.getByTestId("relay-disposition"), "自清零累计");
+      assert.deepEqual(resetBodies[0], { clear: false });
+      await page.getByTestId("clear-reset-btn").click();
+      await sinceResetBtn.waitFor({ state: "detached" });
+      assert.equal(await page.getByRole("button", { name: "5分钟", exact: true }).getAttribute("aria-pressed"), "true");
+      assert.deepEqual(resetBodies[1], { clear: true });
+      await page.getByRole("tab", { name: "Diagnostics" }).click();
+      await page.getByRole("button", { name: "1小时", exact: true }).click();
+      await page.getByRole("tab", { name: "实时监看" }).click();
+      const extBadge = page.getByTestId("extended-window-badge");
+      await textMatches(extBadge, "当前窗口：1小时");
+      await extBadge.getByRole("button", { name: "返回 5 分钟实时" }).click();
+      await extBadge.waitFor({ state: "detached" });
+      assert.equal(await page.getByRole("button", { name: "5分钟", exact: true }).getAttribute("aria-pressed"), "true");
+      assert.deepEqual(errors, []);
+      await page.close();
+      console.log("Broadcast browser fixture passed: stats-reset");
+    }
+
     await writeFile(join(out, "browser-performance.json"), JSON.stringify(perf, null, 2));
   } finally {
     await browser.close();

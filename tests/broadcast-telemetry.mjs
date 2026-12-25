@@ -151,6 +151,55 @@ test("rolling replay keeps live samples that arrived before a slower history res
   assert.equal(mergeLiveTimeline(next, null, event(404), 300), next);
 });
 
+test("mergeLiveTimeline pins from_ts and excludes pre-reset points when fixedFromTs is provided", () => {
+  const legId = { node_id: "vps", channel_id: "one" };
+  const server = {
+    group: { id: "g" },
+    from_ts: 100,
+    to_ts: 120,
+    legs: [{ leg: legId, samples: [sample({ ...legId, ts: 98 }), sample({ ...legId, ts: 100 }), sample({ ...legId, ts: 120 })] }],
+  };
+  const live = ts => ({ id: "g", legs: [{ ...legId, node_online: true, sample: sample({ ...legId, ts }) }] });
+  const first = mergeLiveTimeline(server, null, live(500), 60, 101);
+  assert.equal(first.from_ts, 101);
+  assert.equal(first.to_ts, 500);
+  assert.deepEqual(first.legs[0].samples.map(p => p.ts), [120, 500]);
+  const emptyPostReset = {
+    group: { id: "g" },
+    from_ts: 501,
+    to_ts: 501,
+    legs: [{ leg: legId, samples: [] }],
+  };
+  const waiting = mergeLiveTimeline(emptyPostReset, null, live(500), 60, 501);
+  assert.equal(waiting.from_ts, 501);
+  assert.equal(waiting.to_ts, 501);
+  assert.deepEqual(waiting.legs[0].samples, []);
+  const arrived = mergeLiveTimeline(emptyPostReset, waiting, live(502), 60, 501);
+  assert.equal(arrived.from_ts, 501);
+  assert.equal(arrived.to_ts, 502);
+  assert.deepEqual(arrived.legs[0].samples.map(p => p.ts), [502]);
+});
+
+test("mergeLiveTimeline keeps floor-aligned downsampled bucket at fixedFromTs", () => {
+  const legId = { node_id: "vps", channel_id: "one" };
+  const bucketSample = sample({
+    ...legId,
+    ts: 1000,
+    timeline_bucket: { samples: 4, native_samples: 4, latest_ts: 1009, fault_ts: 1005 },
+  });
+  const server = {
+    group: { id: "g" },
+    from_ts: 1001,
+    to_ts: 2800,
+    legs: [{ leg: legId, samples: [bucketSample, sample({ ...legId, ts: 1010 })] }],
+  };
+  const live = ts => ({ id: "g", legs: [{ ...legId, node_online: true, sample: sample({ ...legId, ts }) }] });
+  const merged = mergeLiveTimeline(server, null, live(2802), 1800, 1001);
+  assert.equal(merged.from_ts, 1001);
+  assert.equal(merged.to_ts, 2802);
+  assert.deepEqual(merged.legs[0].samples.map(p => p.ts), [1000, 1010, 2802]);
+});
+
 test("a newer cross-route sample cannot advance the history window or leak into the other route", () => {
   const backup = { node_id: "vps-2", channel_id: "cam" };
   const server = { group: { id: "g" }, from_ts: 1, to_ts: 10, legs: [{ leg: backup, samples: [sample(backup)] }] };

@@ -207,6 +207,14 @@ export const api = {
         body: JSON.stringify({ enabled, force }),
       }
     ),
+  resetSignalStats: (groupId: string, clear = false) =>
+    reqJSON<{ ok: boolean; group_id: string; stats_reset_ts: number }>(
+      `/api/v1/signal-groups/${encodeURIComponent(groupId)}/stats-reset`,
+      {
+        method: "POST",
+        body: JSON.stringify({ clear }),
+      }
+    ),
   restartChannel: (nodeId: string, channelId: string, confirmChannelId: string) =>
     reqJSON<{ ok: boolean }>(
       `/api/v1/channels/${encodeURIComponent(nodeId)}/${encodeURIComponent(channelId)}/restart`,
@@ -534,6 +542,10 @@ export function auditActionText(action: string): string {
       return "保存通道配置";
     case "toggle_expected_active":
       return "切换断流告警";
+    case "reset_stats":
+      return "清零统计计数";
+    case "clear_stats_reset":
+      return "清除统计清零点";
     case "update_alert_config":
       return "修改告警设置";
     case "test_feishu_alert":

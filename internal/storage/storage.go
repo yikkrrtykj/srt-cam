@@ -358,6 +358,12 @@ CREATE TABLE IF NOT EXISTS audit_logs (
 );
 CREATE INDEX IF NOT EXISTS idx_audit_logs_ts
 	ON audit_logs(ts);
+
+CREATE TABLE IF NOT EXISTS signal_stats_resets (
+	signal_group_id TEXT PRIMARY KEY,
+	reset_ts INTEGER NOT NULL,
+	updated_by TEXT NOT NULL DEFAULT ''
+);
 `
 	_, err := s.db.Exec(schema)
 	if err != nil {
@@ -875,3 +881,43 @@ func (s *Store) PruneOlderThan(ctx context.Context, cutoffTS int64) (int64, erro
 	}
 	return total, nil
 }
+
+// SetStatsReset persists a per-signal manual statistics reset timestamp without modifying telemetry history.
+func (s *Store) SetStatsReset(ctx context.Context, groupID string, resetTS int64, updatedBy string) error {
+	_, err := s.db.ExecContext(ctx, `
+INSERT INTO signal_stats_resets (signal_group_id, reset_ts, updated_by)
+VALUES (?, ?, ?)
+ON CONFLICT(signal_group_id) DO UPDATE SET
+	reset_ts = excluded.reset_ts,
+	updated_by = excluded.updated_by`,
+		groupID, resetTS, updatedBy,
+	)
+	return err
+}
+
+// ClearStatsReset removes the persisted manual statistics reset point for a signal group.
+func (s *Store) ClearStatsReset(ctx context.Context, groupID string) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM signal_stats_resets WHERE signal_group_id = ?`, groupID)
+	return err
+}
+
+// LoadStatsResets returns all persisted positive per-signal reset timestamps.
+func (s *Store) LoadStatsResets(ctx context.Context) (map[string]int64, error) {
+	rows, err := s.reader.QueryContext(ctx, `SELECT signal_group_id, reset_ts FROM signal_stats_resets WHERE reset_ts > 0`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make(map[string]int64)
+	for rows.Next() {
+		var id string
+		var ts int64
+		if err := rows.Scan(&id, &ts); err != nil {
+			return nil, err
+		}
+		out[id] = ts
+	}
+	return out, rows.Err()
+}
+

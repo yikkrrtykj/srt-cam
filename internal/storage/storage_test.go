@@ -578,3 +578,59 @@ func TestPruneOlderThanBatchedAndOrphanRollups(t *testing.T) {
 		t.Fatalf("orphan rollups expired=%d kept=%d, want 0 and 1", expiredRollups, keptRollups)
 	}
 }
+
+func TestStatsResetPersistence(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "reset.db")
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const sampleTS int64 = 1700001000
+	if err := st.InsertSamples(ctx, model.HostSample{NodeID: "vps-1", Timestamp: sampleTS}, []model.ChannelSample{
+		{NodeID: "vps-1", ChannelID: "srt-cam1", Timestamp: sampleTS, Mode: model.ModeSRTRelay, ProcessState: "running", HasNativeStats: true, SrcMbps: 8.5},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetStatsReset(ctx, "cam1", sampleTS, "admin"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetStatsReset(ctx, "cam1", sampleTS+20, "ops"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	reopened, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+
+	resets, err := reopened.LoadStatsResets(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resets["cam1"] != sampleTS+20 {
+		t.Fatalf("loaded reset_ts = %d, want %d", resets["cam1"], sampleTS+20)
+	}
+
+	// Historical samples MUST remain untouched.
+	rows, err := reopened.QueryChannelTimeline(ctx, "vps-1", "srt-cam1", sampleTS-10, sampleTS+10, 100)
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("expected historical sample preserved, got %d err=%v", len(rows), err)
+	}
+
+	if err := reopened.ClearStatsReset(ctx, "cam1"); err != nil {
+		t.Fatal(err)
+	}
+	resets, err = reopened.LoadStatsResets(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := resets["cam1"]; exists {
+		t.Fatalf("expected cam1 reset cleared, got %+v", resets)
+	}
+}

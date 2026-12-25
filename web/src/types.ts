@@ -371,6 +371,7 @@ export interface SignalGroupLiveView {
   production_switch?: "unknown";
   media_continuity?: "unknown";
   legs: LegLiveView[];
+  stats_reset_ts?: number;
 }
 
 export interface OverviewResponse {

@@ -1,5 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { echarts, type ECharts, type SeriesOption, type YAXisComponentOption } from "@/lib/echarts";
+import { RotateCcw, X } from "lucide-react";
+import { toast } from "sonner";
 import type { GroupTimelineResponse, LegLiveView, SignalGroupLiveView } from "@/types";
 import { api, formatTime, getCachedTimeline, setCachedTimeline, timelineRoutes } from "@/api";
 import { cn } from "@/lib/utils";
@@ -30,12 +32,17 @@ interface Props {
   technical: boolean;
   compare?: boolean;
   liveUnavailable: boolean;
+  onOpenHistory?: () => void;
 }
 
-const WINDOWS = [
+const LIVE_WINDOWS = [
   { label: "5分钟", sec: 5 * 60 },
   { label: "15分钟", sec: 15 * 60 },
   { label: "30分钟", sec: 30 * 60 },
+];
+
+const DIAGNOSTIC_WINDOWS = [
+  ...LIVE_WINDOWS,
   { label: "1小时", sec: 3600 },
   { label: "2小时", sec: 2 * 3600 },
   { label: "24小时", sec: 24 * 3600 },
@@ -120,15 +127,51 @@ function computeRateAndFpsAxes(maxRate: number, maxFps: number) {
   };
 }
 
-export function TelemetryChartsAndStats({ group, legIdx, technical, compare = false, liveUnavailable }: Props) {
+export function TelemetryChartsAndStats({ group, legIdx, technical, compare = false, liveUnavailable, onOpenHistory }: Props) {
+  const serverResetTs = group.stats_reset_ts ?? 0;
+  const [prevGroup, setPrevGroup] = useState({ id: group.id, resetTs: serverResetTs });
   const [windowSec, setWindowSec] = useState(5 * 60);
   const [customRange, setCustomRange] = useState<{ from: number; to: number } | null>(null);
+  const [localResetOverride, setLocalResetOverride] = useState<{ groupId: string; ts: number } | null>(null);
+  const [rangeMode, setRangeMode] = useState<"since_reset" | "window" | "custom">(
+    () => (serverResetTs > 0 ? "since_reset" : "window"),
+  );
+  const [resetBusy, setResetBusy] = useState(false);
+
+  if (prevGroup.id !== group.id) {
+    setPrevGroup({ id: group.id, resetTs: serverResetTs });
+    setCustomRange(null);
+    setLocalResetOverride(null);
+    setWindowSec(5 * 60);
+    setRangeMode(serverResetTs > 0 ? "since_reset" : "window");
+  } else if (prevGroup.resetTs !== serverResetTs) {
+    setPrevGroup({ id: group.id, resetTs: serverResetTs });
+    setLocalResetOverride(null);
+    if (serverResetTs > 0 && (!technical || rangeMode === "since_reset")) {
+      setRangeMode("since_reset");
+      setCustomRange(null);
+    } else if (serverResetTs === 0 && rangeMode === "since_reset") {
+      setRangeMode("window");
+      setWindowSec(5 * 60);
+    }
+  }
+
+  const activeResetTs = localResetOverride?.groupId === group.id ? localResetOverride.ts : serverResetTs;
+  const isSinceReset = rangeMode === "since_reset" && activeResetTs > 0;
+  const isCustom = rangeMode === "custom" && customRange !== null;
   const routes = timelineRoutes(group.legs, group.peer_revision);
-  const scopeKey = JSON.stringify([group.id, routes, windowSec, customRange?.from, customRange?.to]);
+  const scopeKey = JSON.stringify([
+    group.id,
+    routes,
+    rangeMode,
+    isSinceReset ? activeResetTs : windowSec,
+    isCustom ? customRange.from : null,
+    isCustom ? customRange.to : null,
+  ]);
   const [historyFailed, setHistoryFailed] = useState(false);
   const [loadedScope, setLoadedScope] = useState(scopeKey);
   const [timeline, setTimeline] = useState<GroupTimelineResponse | null>(() =>
-    getCachedTimeline(group.id, 5 * 60, undefined, routes)
+    rangeMode === "window" ? getCachedTimeline(group.id, 5 * 60, undefined, routes) : null
   );
 
   const [chartDir, setChartDir] = useState<"input" | "output">("input");
@@ -154,15 +197,16 @@ export function TelemetryChartsAndStats({ group, legIdx, technical, compare = fa
   const paired = compare ? wallRoutes(group) : undefined;
   const showCharts = !technical && !paired && Boolean(activeLeg);
 
-  // Initial history load + light 60s SQLite reconciliation; live 2s ticks come from SSE below.
+  // Initial history load + light 60s/120s SQLite reconciliation; live 2s ticks come from SSE below.
   useEffect(() => {
     let active = true;
     let inFlight = false;
     let currentCtrl: AbortController | null = null;
     let nextTimer: number | null = null;
-    const pollMs = windowSec >= 6 * 3600 ? 120000 : 60000;
+    const pollSpan = isSinceReset ? Math.max(0, Math.floor(Date.now() / 1000) - activeResetTs) : windowSec;
+    const pollMs = pollSpan >= 6 * 3600 ? 120000 : 60000;
 
-    const cached = customRange ? null : getCachedTimeline(group.id, windowSec, undefined, routes);
+    const cached = rangeMode === "window" ? getCachedTimeline(group.id, windowSec, undefined, routes) : null;
     setTimeline(cached ?? null);
     setHistoryFailed(false);
     setLoadedScope(scopeKey);
@@ -177,15 +221,38 @@ export function TelemetryChartsAndStats({ group, legIdx, technical, compare = fa
         if (active && !ctrl.signal.aborted) {
           setTimeline(prev => {
             const loaded = retainFailedTimelineLegs(res, prev);
-            return customRange ? loaded : mergeLiveTimeline(loaded, prev, latestGroup.current, windowSec);
+            if (isCustom) return loaded;
+            if (isSinceReset) {
+              return mergeLiveTimeline(
+                loaded,
+                prev,
+                latestGroup.current,
+                Math.max(60, now - activeResetTs),
+                activeResetTs + 1,
+              );
+            }
+            return mergeLiveTimeline(loaded, prev, latestGroup.current, windowSec);
           });
           setHistoryFailed(false);
         }
       }
       try {
-        const res = await api.timeline(group.id, customRange?.from ?? now - windowSec, customRange?.to ?? now, {
-          signal: ctrl.signal, bypassCache, routes, onPartial: display,
-          exactRange: customRange !== null,
+        const fromTS = isSinceReset
+          ? activeResetTs + 1
+          : isCustom
+            ? customRange.from
+            : now - windowSec;
+        const toTS = isSinceReset
+          ? Math.max(now, activeResetTs + 1)
+          : isCustom
+            ? customRange.to
+            : now;
+        const res = await api.timeline(group.id, fromTS, toTS, {
+          signal: ctrl.signal,
+          bypassCache: bypassCache || isSinceReset,
+          routes,
+          onPartial: display,
+          exactRange: isCustom || isSinceReset,
         });
         display(res);
       } catch {
@@ -193,7 +260,7 @@ export function TelemetryChartsAndStats({ group, legIdx, technical, compare = fa
       } finally {
         inFlight = false;
         if (currentCtrl === ctrl) currentCtrl = null;
-        if (active && !customRange) {
+        if (active && !isCustom) {
           nextTimer = window.setTimeout(() => void load(true), pollMs);
         }
       }
@@ -205,18 +272,27 @@ export function TelemetryChartsAndStats({ group, legIdx, technical, compare = fa
       if (nextTimer !== null) window.clearTimeout(nextTimer);
       if (currentCtrl) currentCtrl.abort();
     };
-  }, [group.id, windowSec, customRange, scopeKey, routes]);
+  }, [group.id, windowSec, customRange, rangeMode, isSinceReset, isCustom, activeResetTs, scopeKey, routes]);
 
   // Reconcile SQLite and live samples without restarting the SSE stream.
   useEffect(() => {
-    if (customRange || loadedScope !== scopeKey || liveUnavailable || historyFailed) return;
+    if (isCustom || loadedScope !== scopeKey || liveUnavailable || historyFailed) return;
     setTimeline(prev => {
       if (!prev || prev.group.id !== group.id) return prev;
+      if (isSinceReset) {
+        return mergeLiveTimeline(
+          prev,
+          null,
+          group,
+          Math.max(60, Math.floor(Date.now() / 1000) - activeResetTs),
+          activeResetTs + 1,
+        );
+      }
       const next = mergeLiveTimeline(prev, null, group, windowSec);
       if (next !== prev) setCachedTimeline(group.id, windowSec, next, true);
       return next;
     });
-  }, [group, windowSec, customRange, loadedScope, scopeKey, liveUnavailable, historyFailed]);
+  }, [group, windowSec, isCustom, isSinceReset, activeResetTs, loadedScope, scopeKey, liveUnavailable, historyFailed]);
 
   // Manage ECharts instances and ResizeObserver strictly on chart mount/unmount.
   useEffect(() => {
@@ -273,11 +349,17 @@ export function TelemetryChartsAndStats({ group, legIdx, technical, compare = fa
     }
 
     const chartRange = activeLegHistory.retained_range ?? { from: timeline.from_ts, to: timeline.to_ts };
-    const spanSec = customRange ? Math.max(1, chartRange.to - chartRange.from) : Math.max(chartRange.to - chartRange.from, windowSec);
+    const axisFrom = isSinceReset ? activeResetTs : chartRange.from;
+    const axisTo = isSinceReset ? Math.max(chartRange.to, activeResetTs + 10) : chartRange.to;
+    const spanSec = isSinceReset
+      ? Math.max(10, axisTo - axisFrom)
+      : isCustom
+        ? Math.max(1, chartRange.to - chartRange.from)
+        : Math.max(chartRange.to - chartRange.from, windowSec);
     const gapThresholdSec = computeGapThresholdSec(spanSec);
     const cadenceSec = activeLegHistory.sample_interval_sec ?? 2;
     const isInput = chartDir === "input";
-    const xAxis = createTimeAxis(chartRange.from, chartRange.to, spanSec, 10);
+    const xAxis = createTimeAxis(axisFrom, axisTo, spanSec, 10);
 
     const samples = activeLegHistory.samples;
     const rttData: Array<[number, number | null]> = [];
@@ -511,6 +593,9 @@ export function TelemetryChartsAndStats({ group, legIdx, technical, compare = fa
     activeLegHistory,
     windowSec,
     customRange,
+    isSinceReset,
+    isCustom,
+    activeResetTs,
     chartDir,
     showRtt,
     showBuf,
@@ -527,13 +612,23 @@ export function TelemetryChartsAndStats({ group, legIdx, technical, compare = fa
       : undefined),
     [loadedScope, scopeKey, timeline, group.id],
   );
-  const selected = customRange ?? responseRange;
+  const selected = isCustom
+    ? customRange
+    : isSinceReset && responseRange
+      ? { from: activeResetTs, to: Math.max(activeResetTs, responseRange.to) }
+      : responseRange;
 
   const { single, pairedRoutes } = useMemo(() => {
     const build = (leg: LegLiveView) => {
       const history = responseRange ? timeline?.legs.find((l) => sameRoute(l.leg, leg)) : undefined;
       // A returned group range only covers the routes actually present in that response.
-      const loadedRange = history && (history.error ? history.retained_range : responseRange);
+      const loadedRange = history && (
+        history.error
+          ? history.retained_range
+          : isSinceReset && responseRange
+            ? { from: activeResetTs, to: Math.max(activeResetTs, responseRange.to) }
+            : responseRange
+      );
       const events = history?.retained_events ?? (responseRange ? timeline?.events ?? [] : []);
       const relayRange = loadedRange ?? selected;
       const points = history?.samples ?? [];
@@ -543,8 +638,9 @@ export function TelemetryChartsAndStats({ group, legIdx, technical, compare = fa
       }) : [];
       return {
         group, leg: withLiveAvailability(leg, liveUnavailable), points, relayPoints, range: selected, loadedRange, events,
-        cadence: history?.sample_interval_sec, historical: customRange !== null, technical,
+        cadence: history?.sample_interval_sec, historical: isCustom, technical,
         comparison: Boolean(paired), historyFailed: historyFailed || Boolean(history?.error || (responseRange && !history)),
+        sinceResetTs: isSinceReset ? activeResetTs : undefined,
       };
     };
     if (paired) {
@@ -560,14 +656,60 @@ export function TelemetryChartsAndStats({ group, legIdx, technical, compare = fa
       single: activeLeg ? build(activeLeg) : null,
       pairedRoutes: null,
     };
-  }, [group, activeLeg, paired, timeline, responseRange, selected, liveUnavailable, customRange, technical, historyFailed]);
+  }, [group, activeLeg, paired, timeline, responseRange, selected, liveUnavailable, isCustom, isSinceReset, activeResetTs, technical, historyFailed]);
 
   if (!activeLeg) return null;
 
-  const chartNotice = single && !single.loadedRange && (
-    <div className="pointer-events-none absolute inset-0 flex items-center justify-center text-[11.5px] text-[#aab4c3]">
-      {single.historyFailed ? "历史曲线不可用" : "正在加载曲线数据..."}
-    </div>
+  async function handleResetStats() {
+    const targetGroupId = group.id;
+    const targetGroupName = group.name;
+    setResetBusy(true);
+    try {
+      const res = await api.resetSignalStats(targetGroupId, false);
+      if (latestGroup.current.id === targetGroupId) {
+        setLocalResetOverride({ groupId: targetGroupId, ts: res.stats_reset_ts });
+        setCustomRange(null);
+        setRangeMode("since_reset");
+      }
+      toast.success(`已清零 ${targetGroupName} 统计计数（历史库保留）`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "清零统计计数失败");
+    } finally {
+      setResetBusy(false);
+    }
+  }
+
+  async function handleClearReset() {
+    const targetGroupId = group.id;
+    const targetGroupName = group.name;
+    setResetBusy(true);
+    try {
+      await api.resetSignalStats(targetGroupId, true);
+      if (latestGroup.current.id === targetGroupId) {
+        setLocalResetOverride({ groupId: targetGroupId, ts: 0 });
+        if (rangeMode === "since_reset") {
+          setRangeMode("window");
+          setWindowSec(5 * 60);
+        }
+      }
+      toast.success(`已清除 ${targetGroupName} 清零起点`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "清除清零起点失败");
+    } finally {
+      setResetBusy(false);
+    }
+  }
+
+  const chartNotice = single && (
+    !single.loadedRange ? (
+      <div className="pointer-events-none absolute inset-0 flex items-center justify-center text-[11.5px] text-[#aab4c3]">
+        {single.historyFailed ? "历史曲线不可用" : "正在加载曲线数据..."}
+      </div>
+    ) : isSinceReset && single.points.length === 0 && !single.historyFailed ? (
+      <div className="pointer-events-none absolute inset-0 flex items-center justify-center text-[11.5px] text-[#aab4c3]">
+        已清零 · 等待新采样...
+      </div>
+    ) : null
   );
 
   const legendBtn = (on: boolean, color: string, label: string, onClick: () => void) => (
@@ -585,6 +727,50 @@ export function TelemetryChartsAndStats({ group, legIdx, technical, compare = fa
     </button>
   );
 
+  const windows = technical ? DIAGNOSTIC_WINDOWS : LIVE_WINDOWS;
+  const activeExtendedWindow = !technical && rangeMode === "window"
+    ? DIAGNOSTIC_WINDOWS.find((w) => w.sec === windowSec && !LIVE_WINDOWS.some((lw) => lw.sec === w.sec))
+    : undefined;
+  const resetControls = (
+    <div className="flex flex-wrap items-center gap-1.5 pb-1.5">
+      <button
+        type="button"
+        data-testid="reset-stats-btn"
+        disabled={resetBusy}
+        onClick={() => void handleResetStats()}
+        className="inline-flex items-center gap-1 rounded border border-[#343b48] bg-[#151920] px-2 py-0.5 text-[11px] font-medium text-[#D7DCE4] hover:border-[#4c5566] hover:text-[#F1F3F6] disabled:opacity-50 cursor-pointer"
+      >
+        <RotateCcw className="h-3 w-3" />
+        Reset 统计
+      </button>
+      {activeResetTs > 0 && (
+        <span className="inline-flex items-center gap-1 rounded border border-[#2a303b] bg-[#141820] px-1.5 py-0.5 text-[11px] tabular-nums text-[#aeb8c7]">
+          清零于 {formatTime(activeResetTs)}
+          <button
+            type="button"
+            data-testid="clear-reset-btn"
+            aria-label="清除清零起点"
+            disabled={resetBusy}
+            onClick={() => void handleClearReset()}
+            className="rounded p-0.5 text-[#7c8596] hover:bg-[#232936] hover:text-[#f1f3f6] disabled:opacity-50 cursor-pointer"
+          >
+            <X className="h-3 w-3" />
+          </button>
+        </span>
+      )}
+      {!technical && !compare && onOpenHistory && (
+        <button
+          type="button"
+          data-testid="open-history-btn"
+          onClick={onOpenHistory}
+          className="rounded border border-[#2a303b] px-2 py-0.5 text-[11px] text-[#98a1b0] hover:border-[#3e4656] hover:text-[#e6e9ef] cursor-pointer"
+        >
+          历史趋势 →
+        </button>
+      )}
+    </div>
+  );
+
   // ==============================================================
   return (
     <div className="min-w-0 space-y-2">
@@ -592,15 +778,30 @@ export function TelemetryChartsAndStats({ group, legIdx, technical, compare = fa
       <div className="rounded-lg border border-[#232730] bg-[#111316] overflow-hidden">
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#1E222B] px-4 pt-2.5">
           <div className="flex flex-wrap items-center gap-x-4 gap-y-1" role="group" aria-label="时间窗口">
-            {WINDOWS.map((w) => (
+            {activeResetTs > 0 && (
+              <button
+                type="button"
+                aria-pressed={isSinceReset}
+                onClick={() => { setCustomRange(null); setRangeMode("since_reset"); }}
+                className={cn(
+                  "relative pb-2.5 text-[12px] font-medium transition-colors cursor-pointer",
+                  isSinceReset
+                    ? "text-[#F1F3F6] after:absolute after:inset-x-0 after:bottom-[-1px] after:h-[2px] after:bg-[#F1F3F6]"
+                    : "text-[#7C8596] hover:text-[#D1D7E2]"
+                )}
+              >
+                自清零
+              </button>
+            )}
+            {windows.map((w) => (
               <button
                 key={w.label}
                 type="button"
-                aria-pressed={!customRange && windowSec === w.sec}
-                onClick={() => { setCustomRange(null); setWindowSec(w.sec); }}
+                aria-pressed={rangeMode === "window" && windowSec === w.sec}
+                onClick={() => { setCustomRange(null); setRangeMode("window"); setWindowSec(w.sec); }}
                 className={cn(
                   "relative pb-2.5 text-[12px] font-medium transition-colors cursor-pointer",
-                  !customRange && windowSec === w.sec
+                  rangeMode === "window" && windowSec === w.sec
                     ? "text-[#F1F3F6] after:absolute after:inset-x-0 after:bottom-[-1px] after:h-[2px] after:bg-[#F1F3F6]"
                     : "text-[#7C8596] hover:text-[#D1D7E2]"
                 )}
@@ -608,19 +809,50 @@ export function TelemetryChartsAndStats({ group, legIdx, technical, compare = fa
                 {w.label}
               </button>
             ))}
+            {activeExtendedWindow && (
+              <span data-testid="extended-window-badge" className="inline-flex items-center gap-1 rounded border border-[#343b48] bg-[#171c24] px-2 py-0.5 mb-1.5 text-[11px] font-medium text-[#F1F3F6]">
+                当前窗口：{activeExtendedWindow.label}
+                <button
+                  type="button"
+                  aria-label="返回 5 分钟实时"
+                  onClick={() => { setCustomRange(null); setRangeMode("window"); setWindowSec(5 * 60); }}
+                  className="rounded p-0.5 text-[#8b95a7] hover:bg-[#232936] hover:text-[#f1f3f6] cursor-pointer"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              </span>
+            )}
+            {!technical && isCustom && (
+              <span data-testid="custom-range-badge" className="inline-flex items-center gap-1 rounded border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 mb-1.5 text-[11px] font-medium text-amber-200">
+                自定义时段 · 实时已暂停
+                <button
+                  type="button"
+                  aria-label="退出自定义时段"
+                  onClick={() => { setCustomRange(null); setRangeMode(activeResetTs > 0 ? "since_reset" : "window"); setWindowSec(5 * 60); }}
+                  className="rounded p-0.5 text-amber-200/80 hover:bg-amber-500/20 hover:text-amber-100 cursor-pointer"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              </span>
+            )}
           </div>
 
-          <RangePicker onChange={setCustomRange} />
-          {!paired && <span className="tabular pb-2 text-[11px] text-[#6B7485]">
-            {activeLeg.src_device || "发端"} → {activeLeg.node_id} (:{activeLeg.in_port} / :
-            {activeLeg.out_port}) → {activeLeg.dst_device || "收端"}
-          </span>}
+          <div className="flex flex-wrap items-center gap-2">
+            {resetControls}
+            {technical && (
+              <RangePicker onChange={(range) => { setCustomRange(range); setRangeMode("custom"); }} />
+            )}
+            {!paired && <span className="tabular pb-2 text-[11px] text-[#6B7485]">
+              {activeLeg.src_device || "发端"} → {activeLeg.node_id} (:{activeLeg.in_port} / :
+              {activeLeg.out_port}) → {activeLeg.dst_device || "收端"}
+            </span>}
+          </div>
         </div>
 
         {!technical && single && <section aria-label="Transmission Charts" data-testid="transmission-charts">
         <div className="flex flex-wrap items-center justify-between gap-2 px-3 pt-2">
           <h3 className="text-[13px] font-semibold text-[#edf1f6]">Transmission Charts</h3>
-          <HistoryStatus loadedRange={single.loadedRange} historyFailed={single.historyFailed} />
+          <HistoryStatus loadedRange={single.loadedRange} historyFailed={single.historyFailed} sinceResetTs={single.sinceResetTs} hasSamples={single.points.length > 0} />
           <div className="inline-flex rounded border border-[#252A34] bg-[#0B0D10] p-0.5 text-[11px]" role="group" aria-label="Chart Direction" data-testid="chart-direction-switch">
             <button
               type="button"
@@ -692,7 +924,7 @@ export function TelemetryChartsAndStats({ group, legIdx, technical, compare = fa
             <div data-testid="compare-overview" className="min-w-0 rounded-md border border-[#292e38] bg-[#111316] px-3 py-2">
               <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
                 <h2 className="break-all font-semibold">{role} · {leg.node_name || leg.node_id}</h2>
-                <HistoryStatus loadedRange={data.loadedRange} historyFailed={data.historyFailed} />
+                <HistoryStatus loadedRange={data.loadedRange} historyFailed={data.historyFailed} sinceResetTs={data.sinceResetTs} hasSamples={data.points.length > 0} />
               </div>
               <div className="break-all text-xs text-[#aab4c3]">{leg.node_id} / {leg.channel_id}</div>
               {leg.clock_skew_ms != null && Math.abs(leg.clock_skew_ms) >= CLOCK_SKEW_LIMIT_MS &&
