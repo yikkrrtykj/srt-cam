@@ -1,13 +1,13 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { LogOut, Pencil, Radio } from "lucide-react";
 import { Toaster, toast } from "sonner";
 import type { AuthStatus, OverviewResponse } from "@/types";
 import { api } from "@/api";
 import { LoginPage } from "@/pages/LoginPage";
 import { MonitorPage } from "@/pages/MonitorPage";
-import { EventSheetPage } from "@/pages/EventSheetPage";
-import { AlertsPage } from "@/pages/AlertsPage";
-import { NodesPage } from "@/pages/NodesPage";
+const EventSheetPage = lazy(() => import("@/pages/EventSheetPage").then((m) => ({ default: m.EventSheetPage })));
+const AlertsPage = lazy(() => import("@/pages/AlertsPage").then((m) => ({ default: m.AlertsPage })));
+const NodesPage = lazy(() => import("@/pages/NodesPage").then((m) => ({ default: m.NodesPage })));
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { TallyDot } from "@/components/ui/badge";
@@ -432,12 +432,16 @@ export function App() {
               onToggleWallFullscreen={(next) => void toggleWallFullscreen(next)}
               onRefresh={() => void loadOverview()}
             />
-          ) : tab === "sheet" ? (
-            <EventSheetPage nodes={overview.nodes} onSaved={() => void loadOverview()} />
-          ) : tab === "alerts" ? (
-            <AlertsPage overview={overview} onRefreshOverview={() => void loadOverview()} />
           ) : (
-            <NodesPage nodes={overview.nodes} onNodesChanged={() => void loadOverview()} />
+            <Suspense fallback={<div className="p-6 text-[12.5px] text-[#7C8596]">正在加载页面...</div>}>
+              {tab === "sheet" ? (
+                <EventSheetPage nodes={overview.nodes} onSaved={() => void loadOverview()} />
+              ) : tab === "alerts" ? (
+                <AlertsPage overview={overview} onRefreshOverview={() => void loadOverview()} />
+              ) : (
+                <NodesPage nodes={overview.nodes} onNodesChanged={() => void loadOverview()} />
+              )}
+            </Suspense>
           )}
         </main>
       </div>

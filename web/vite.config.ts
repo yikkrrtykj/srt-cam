@@ -14,6 +14,18 @@ export default defineConfig({
     outDir: "dist",
     emptyOutDir: true,
     sourcemap: false,
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (id.includes("node_modules/tslib/")) {
+            return "tslib";
+          }
+          if (id.includes("node_modules/echarts/") || id.includes("node_modules/zrender/")) {
+            return "echarts";
+          }
+        },
+      },
+    },
   },
   server: {
     port: 5173,

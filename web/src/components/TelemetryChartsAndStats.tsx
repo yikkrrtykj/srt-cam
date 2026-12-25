@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import * as echarts from "echarts";
+import { echarts, type ECharts, type SeriesOption, type YAXisComponentOption } from "@/lib/echarts";
 import type { GroupTimelineResponse, LegLiveView, SignalGroupLiveView } from "@/types";
 import { api, formatTime, getCachedTimeline, setCachedTimeline, timelineRoutes } from "@/api";
 import { cn } from "@/lib/utils";
@@ -39,6 +39,7 @@ const WINDOWS = [
   { label: "1小时", sec: 3600 },
   { label: "2小时", sec: 2 * 3600 },
   { label: "24小时", sec: 24 * 3600 },
+  { label: "72小时", sec: 72 * 3600 },
 ];
 
 // Broadcast instrument trace colors (no neon purple)
@@ -142,8 +143,8 @@ export function TelemetryChartsAndStats({ group, legIdx, technical, compare = fa
 
   const leftChartRef = useRef<HTMLDivElement>(null);
   const rightChartRef = useRef<HTMLDivElement>(null);
-  const leftInstRef = useRef<echarts.ECharts | null>(null);
-  const rightInstRef = useRef<echarts.ECharts | null>(null);
+  const leftInstRef = useRef<ECharts | null>(null);
+  const rightInstRef = useRef<ECharts | null>(null);
 
   const latestGroup = useRef(group);
   useEffect(() => { latestGroup.current = group; }, [group]);
@@ -366,7 +367,7 @@ export function TelemetryChartsAndStats({ group, legIdx, technical, compare = fa
     }
 
     // Chart 1: Single-direction Delay & Buffer (ms), <= 3 series
-    const leftSeries: echarts.SeriesOption[] = [];
+    const leftSeries: SeriesOption[] = [];
     if (showRtt) {
       leftSeries.push({
         name: "RTT (ms)",
@@ -421,7 +422,7 @@ export function TelemetryChartsAndStats({ group, legIdx, technical, compare = fa
     );
 
     // Chart 2: Bitrate (Mb/s), Live Video FPS (fps), Retransmit (Mb/s), Dropped (Mb/s) — 2 Y-axes only
-    const rightSeries: echarts.SeriesOption[] = [];
+    const rightSeries: SeriesOption[] = [];
     if (showRate) {
       rightSeries.push({
         name: isInput ? "Input Bitrate (Mb/s)" : "Output Bitrate (Mb/s)",
@@ -468,7 +469,7 @@ export function TelemetryChartsAndStats({ group, legIdx, technical, compare = fa
     }
 
     const axes = computeRateAndFpsAxes(maxRate, maxFps);
-    const rightYAxis: echarts.YAXisComponentOption[] = [
+    const rightYAxis: YAXisComponentOption[] = [
       {
         type: "value",
         name: "Mb/s",

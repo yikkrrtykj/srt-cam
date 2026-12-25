@@ -521,3 +521,60 @@ func TestTimelineDownsamplingPreservesRelayBoundariesAndMixedQueueClasses(t *tes
 		t.Fatalf("gap qualified as continuous: %+v, err = %v", gap, err)
 	}
 }
+
+func TestPruneOlderThanBatchedAndOrphanRollups(t *testing.T) {
+	ctx := t.Context()
+	st, err := openStore(filepath.Join(t.TempDir(), "prune.db"), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	const start int64 = 1728000000
+	const expiredCount = 2300
+	const keptCount = 300
+	const cutoff = start + expiredCount
+
+	rows := make([]model.ChannelSample, 0, expiredCount+keptCount)
+	for i := range expiredCount + keptCount {
+		s := timelineSample(start+int64(i), "cam-active")
+		rows = append(rows, s)
+	}
+	if err := st.InsertSamples(ctx, model.HostSample{NodeID: "node", Timestamp: start}, rows); err != nil {
+		t.Fatal(err)
+	}
+
+	// Insert an expired orphaned rollup (removed channel, NULL payload) and an unexpired rollup.
+	if _, err := st.db.ExecContext(ctx,
+		`INSERT INTO history_rollup_v1 (node_id, channel_id, bucket_ts, bucket_seconds, sample_json) VALUES (?, ?, ?, ?, NULL), (?, ?, ?, ?, NULL)`,
+		"node", "cam-removed", cutoff-96, 96,
+		"node", "cam-removed", cutoff, 96,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	deleted, err := st.PruneOlderThan(ctx, cutoff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Expect exactly expiredCount channel rows + 1 host sample at start.
+	if deleted != expiredCount+1 {
+		t.Fatalf("deleted = %d, want %d", deleted, expiredCount+1)
+	}
+
+	var remaining int
+	if err := st.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM channel_samples`).Scan(&remaining); err != nil || remaining != keptCount {
+		t.Fatalf("remaining channel_samples = %d (err=%v), want %d", remaining, err, keptCount)
+	}
+
+	var expiredRollups, keptRollups int
+	if err := st.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM history_rollup_v1 WHERE channel_id = 'cam-removed' AND bucket_ts + bucket_seconds <= ?`, cutoff).Scan(&expiredRollups); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM history_rollup_v1 WHERE channel_id = 'cam-removed' AND bucket_ts >= ?`, cutoff).Scan(&keptRollups); err != nil {
+		t.Fatal(err)
+	}
+	if expiredRollups != 0 || keptRollups != 1 {
+		t.Fatalf("orphan rollups expired=%d kept=%d, want 0 and 1", expiredRollups, keptRollups)
+	}
+}

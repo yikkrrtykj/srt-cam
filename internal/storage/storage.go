@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -813,23 +814,64 @@ FROM audit_logs ORDER BY ts DESC LIMIT ?`, limit)
 	return out, rows.Err()
 }
 
-// PruneOlderThan deletes telemetry and closed events older than cutoffTS (e.g., 7 days ago).
+const pruneBatchLimit = 2000
+
+func (s *Store) pruneBatched(ctx context.Context, query string, cutoffTS int64) (int64, error) {
+	var deleted int64
+	for {
+		if err := ctx.Err(); err != nil {
+			return deleted, err
+		}
+		res, err := s.db.ExecContext(ctx, query, cutoffTS)
+		if err != nil {
+			return deleted, err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return deleted, err
+		}
+		deleted += n
+		if n < pruneBatchLimit {
+			return deleted, nil
+		}
+		// Yield between bounded batches so concurrent 2s InsertSamples writers can interleave.
+		runtime.Gosched()
+	}
+}
+
+// PruneOlderThan deletes telemetry and closed events older than cutoffTS (e.g., 7 days ago)
+// in bounded batches so bulk cleanup never starves concurrent writes, cleans expired orphaned
+// rollup buckets on file-backed stores, and performs passive WAL/planner maintenance.
 func (s *Store) PruneOlderThan(ctx context.Context, cutoffTS int64) (int64, error) {
 	var total int64
 	queries := []string{
-		`DELETE FROM channel_samples WHERE ts < ?`,
-		`DELETE FROM host_samples WHERE ts < ?`,
-		`DELETE FROM fault_events WHERE end_ts > 0 AND end_ts < ?`,
-		`DELETE FROM audit_logs WHERE ts < ?`,
+		`DELETE FROM channel_samples WHERE rowid IN (SELECT rowid FROM channel_samples WHERE ts < ? LIMIT 2000)`,
+		`DELETE FROM host_samples WHERE rowid IN (SELECT rowid FROM host_samples WHERE ts < ? LIMIT 2000)`,
+		`DELETE FROM fault_events WHERE id IN (SELECT id FROM fault_events WHERE end_ts > 0 AND end_ts < ? LIMIT 2000)`,
+		`DELETE FROM audit_logs WHERE id IN (SELECT id FROM audit_logs WHERE ts < ? LIMIT 2000)`,
 	}
 	for _, q := range queries {
-		res, err := s.db.ExecContext(ctx, q, cutoffTS)
+		n, err := s.pruneBatched(ctx, q, cutoffTS)
+		total += n
+		if err != nil {
+			return total, err
+		}
+	}
+	var rollupsDeleted int64
+	if s.reader != s.db {
+		// Clean fully expired/orphaned rollups (e.g. removed channels); straddling buckets
+		// whose raw rows were deleted above are already invalidated by AFTER DELETE triggers.
+		res, err := s.db.ExecContext(ctx, `DELETE FROM history_rollup_v1 WHERE bucket_ts + bucket_seconds <= ?`, cutoffTS)
 		if err != nil {
 			return total, err
 		}
 		if n, err := res.RowsAffected(); err == nil {
-			total += n
+			rollupsDeleted = n
 		}
+	}
+	if s.reader != s.db && (total > 0 || rollupsDeleted > 0) {
+		_, _ = s.db.ExecContext(ctx, "PRAGMA wal_checkpoint(PASSIVE)")
+		_, _ = s.db.ExecContext(ctx, "PRAGMA optimize")
 	}
 	return total, nil
 }

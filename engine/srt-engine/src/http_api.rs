@@ -12,7 +12,7 @@ use crate::latency::LatencyTracker;
 use crate::preview::PreviewHub;
 use crate::ring::RingQueue;
 use crate::telemetry::{monotonic_now_ns, EngineTelemetry};
-use crate::ts_cc::TsCcMeter;
+use crate::ts_cc::TsCcReader;
 
 const API_WORKERS: usize = 4;
 const API_QUEUE_CAP: usize = 32;
@@ -21,8 +21,8 @@ pub struct HttpApiDeps {
     pub telemetry: Arc<EngineTelemetry>,
     pub ring: Arc<RingQueue>,
     pub fps: FpsReader,
-    pub ingest_ts: Arc<TsCcMeter>,
-    pub egress_ts: Arc<TsCcMeter>,
+    pub ingest_ts: TsCcReader,
+    pub egress_ts: TsCcReader,
     pub latency: Arc<LatencyTracker>,
     pub preview: Arc<PreviewHub>,
     pub shutdown: Arc<AtomicBool>,

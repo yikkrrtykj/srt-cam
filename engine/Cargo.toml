@@ -6,3 +6,8 @@ resolver = "2"
 version = "4.0.2"
 edition = "2021"
 license = "MIT"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
