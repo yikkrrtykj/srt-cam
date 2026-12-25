@@ -180,6 +180,26 @@ test("mergeLiveTimeline pins from_ts and excludes pre-reset points when fixedFro
   assert.deepEqual(arrived.legs[0].samples.map(p => p.ts), [502]);
 });
 
+test("mergeLiveTimeline keeps floor-aligned downsampled bucket at fixedFromTs", () => {
+  const legId = { node_id: "vps", channel_id: "one" };
+  const bucketSample = sample({
+    ...legId,
+    ts: 1000,
+    timeline_bucket: { samples: 4, native_samples: 4, latest_ts: 1009, fault_ts: 1005 },
+  });
+  const server = {
+    group: { id: "g" },
+    from_ts: 1001,
+    to_ts: 2800,
+    legs: [{ leg: legId, samples: [bucketSample, sample({ ...legId, ts: 1010 })] }],
+  };
+  const live = ts => ({ id: "g", legs: [{ ...legId, node_online: true, sample: sample({ ...legId, ts }) }] });
+  const merged = mergeLiveTimeline(server, null, live(2802), 1800, 1001);
+  assert.equal(merged.from_ts, 1001);
+  assert.equal(merged.to_ts, 2802);
+  assert.deepEqual(merged.legs[0].samples.map(p => p.ts), [1000, 1010, 2802]);
+});
+
 test("a newer cross-route sample cannot advance the history window or leak into the other route", () => {
   const backup = { node_id: "vps-2", channel_id: "cam" };
   const server = { group: { id: "g" }, from_ts: 1, to_ts: 10, legs: [{ leg: backup, samples: [sample(backup)] }] };

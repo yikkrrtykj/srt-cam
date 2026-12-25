@@ -75,9 +75,10 @@ export function mergeLiveTimeline(
     if (current && hasRollingSample(current) && current.sample.ts > newer && current.sample.ts >= from && current.sample.ts <= to) {
       replay.push(current.sample);
     }
-    // Once the rolling range moves (or fixed reset boundary excludes earlier points), drop prefix samples < from.
+    // Once the rolling range moves (or fixedFromTs advances past server.from_ts), drop prefix samples < from.
+    // When from === server.from_ts, keep floor-aligned downsampled SQLite buckets already filtered by WHERE ts >= from.
     let dropPrefix = 0;
-    if (from > server.from_ts || hasFixedFrom) {
+    if (from > server.from_ts) {
       while (dropPrefix < entry.samples.length && entry.samples[dropPrefix].ts < from) {
         dropPrefix++;
       }

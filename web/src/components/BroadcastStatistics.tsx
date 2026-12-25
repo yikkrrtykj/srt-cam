@@ -247,9 +247,14 @@ function BondingStats({ group, input, drops, available }: { group?: BondingGroup
 
 interface Props { group: SignalGroupLiveView; leg: LegLiveView; points: ChannelSample[]; relayPoints: ChannelSample[]; range?: Range; loadedRange?: Range; cadence?: number; events: FaultEvent[]; historical: boolean; technical: boolean; historyFailed: boolean; comparison?: boolean; sinceResetTs?: number; }
 
-export function HistoryStatus({ loadedRange, historyFailed, sinceResetTs }: Pick<Props, "loadedRange" | "historyFailed" | "sinceResetTs">) {
+export function HistoryStatus({
+  loadedRange,
+  historyFailed,
+  sinceResetTs,
+  hasSamples = true,
+}: Pick<Props, "loadedRange" | "historyFailed" | "sinceResetTs"> & { hasSamples?: boolean }) {
   const bounds = sinceResetTs != null && sinceResetTs > 0
-    ? `自清零 · ${time(sinceResetTs * 1000)} – ${loadedRange && loadedRange.to > sinceResetTs ? time(loadedRange.to * 1000) : "等待新采样"}`
+    ? `自清零 · ${time(sinceResetTs * 1000)} – ${hasSamples && loadedRange && loadedRange.to > sinceResetTs ? time(loadedRange.to * 1000) : "等待新采样"}`
     : loadedRange ? `统计时段 · ${time(loadedRange.from * 1000)} – ${time(loadedRange.to * 1000)}` : "";
   return <span className="inline-flex flex-wrap items-baseline gap-x-3 gap-y-0.5 text-xs tabular-nums text-[#aab4c3]">
     {bounds && <span data-testid="selected-bounds">{bounds}</span>}
@@ -291,7 +296,7 @@ export function BroadcastStatistics({ group, leg, points, relayPoints, range, lo
               {healthy && <strong data-testid="full-health" className={colors.ok}>Observed media · No reported errors</strong>}
               {!findings.length && !healthy && <span className={colors.unknown}>{idle ? "No media at the observed points" :
                 !coverage.hasData ? "Insufficient Telemetry" : "结论仅限已观测范围"}</span>}
-              <HistoryStatus loadedRange={loadedRange} historyFailed={historyFailed} sinceResetTs={sinceResetTs} />
+              <HistoryStatus loadedRange={loadedRange} historyFailed={historyFailed} sinceResetTs={sinceResetTs} hasSamples={points.length > 0} />
             </div>
             {(coverage.edges || coverage.partial || tsPartial) && <p data-testid="partial-data" className={colors.warn}>
               {coverage.offset && !coverage.partial && !tsPartial ? "Boundary Offset" : "Partial Data"}

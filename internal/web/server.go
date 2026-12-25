@@ -305,12 +305,11 @@ func (s *Server) UpdateSnapshot(local model.NodeLiveStatus, sheet config.EventSh
 		return nodes[i].NodeID < nodes[j].NodeID
 	})
 
-	s.mu.RLock()
+	s.mu.Lock()
 	highRTT := s.cfg.Thresholds.HighRTTMs
 	for i := range groups {
 		groups[i].StatsResetTS = s.statsResets[groups[i].ID]
 	}
-	s.mu.RUnlock()
 	if highRTT <= 0 {
 		highRTT = 250
 	}
@@ -325,8 +324,6 @@ func (s *Server) UpdateSnapshot(local model.NodeLiveStatus, sheet config.EventSh
 		Groups:    groups,
 	}
 	payload, err := json.Marshal(ov)
-
-	s.mu.Lock()
 	s.local = local
 	s.overview = ov
 	if err == nil {
@@ -960,12 +957,18 @@ func (s *Server) handleResetSignalStats(w http.ResponseWriter, r *http.Request, 
 			}
 		}
 	} else {
-		resetTS = time.Now().Unix()
+		nowSec := time.Now().Unix()
+		resetTS = nowSec
+		const maxClockSkewMs int64 = 5000
+		const maxFutureLeadSec int64 = 2
 		s.mu.RLock()
 		for _, g := range s.overview.Groups {
 			if g.ID == groupID {
 				for _, leg := range g.Legs {
-					if leg.Sample.Timestamp > resetTS {
+					if leg.ClockSkewMs != nil && (*leg.ClockSkewMs >= maxClockSkewMs || *leg.ClockSkewMs <= -maxClockSkewMs) {
+						continue
+					}
+					if leg.Sample.Timestamp > resetTS && leg.Sample.Timestamp <= nowSec+maxFutureLeadSec {
 						resetTS = leg.Sample.Timestamp
 					}
 				}

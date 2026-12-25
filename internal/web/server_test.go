@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 	"testing/fstest"
+	"time"
 
 	"github.com/yikkrrtykj/srt-cam/internal/auth"
 	"github.com/yikkrrtykj/srt-cam/internal/cluster"
@@ -759,6 +760,125 @@ func TestSignalStatsResetAndExactTimelineBounds(t *testing.T) {
 	}
 	if !sawReset || !sawClear {
 		t.Fatalf("missing expected audit logs: sawReset=%v sawClear=%v entries=%+v", sawReset, sawClear, audits)
+	}
+}
+
+func TestSignalStatsResetSkewGuardAndSnapshotPreservation(t *testing.T) {
+	hash, err := auth.HashPassword("test-pass-123")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.DefaultNodeConfig()
+	cfg.Auth.Username = "admin"
+	cfg.Auth.PasswordHash = hash
+	cfg.Auth.SessionSecret = "0123456789abcdef0123456789abcdef"
+
+	st, err := storage.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	evStore, err := config.NewEventStore("", cfg.NodeID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := NewServer(cfg, evStore, st, auth.NewManager(cfg.Auth, ""), cluster.NewManager(cfg), nil, nil, nil)
+
+	skewMs := int64(600000)
+	nowSec := time.Now().Unix()
+	local := model.NodeLiveStatus{
+		NodeID: cfg.NodeID, DisplayName: cfg.DisplayName, Online: true,
+		Channels: map[string]model.ChannelSample{
+			"srt-cam1": {NodeID: cfg.NodeID, ChannelID: "srt-cam1", Timestamp: nowSec + 600, Mode: model.ModeSRTRelay, ProcessState: "running", FaultCode: model.FaultHealthy},
+		},
+	}
+	srv.UpdateSnapshot(local, evStore.Get())
+	srv.mu.Lock()
+	for gi := range srv.overview.Groups {
+		if srv.overview.Groups[gi].ID == "cam1" {
+			for li := range srv.overview.Groups[gi].Legs {
+				srv.overview.Groups[gi].Legs[li].ClockSkewMs = &skewMs
+			}
+		}
+	}
+	srv.mu.Unlock()
+
+	handler := srv.Handler()
+	loginBody, _ := json.Marshal(map[string]string{"username": "admin", "password": "test-pass-123"})
+	recLogin := httptest.NewRecorder()
+	handler.ServeHTTP(recLogin, httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", bytes.NewReader(loginBody)))
+	cookie := recLogin.Result().Cookies()[0]
+
+	before := time.Now().Unix()
+	reqSet := httptest.NewRequest(http.MethodPost, "/api/v1/signal-groups/cam1/stats-reset", nil)
+	reqSet.AddCookie(cookie)
+	recSet := httptest.NewRecorder()
+	handler.ServeHTTP(recSet, reqSet)
+	if recSet.Code != http.StatusOK {
+		t.Fatalf("set stats reset failed: %d %s", recSet.Code, recSet.Body.String())
+	}
+	var setResp struct {
+		StatsResetTS int64 `json:"stats_reset_ts"`
+	}
+	if err := json.Unmarshal(recSet.Body.Bytes(), &setResp); err != nil {
+		t.Fatal(err)
+	}
+	if setResp.StatsResetTS < before || setResp.StatsResetTS > time.Now().Unix()+2 {
+		t.Fatalf("skewed leg pulled stats_reset_ts out of bounds: got %d (before=%d)", setResp.StatsResetTS, before)
+	}
+
+	sseCh := make(chan []byte, 4)
+	srv.sseMu.Lock()
+	srv.sseSubs[sseCh] = struct{}{}
+	srv.sseMu.Unlock()
+	defer func() {
+		srv.sseMu.Lock()
+		delete(srv.sseSubs, sseCh)
+		srv.sseMu.Unlock()
+	}()
+
+	// Verify concurrent UpdateSnapshot preserves StatsResetTS in overview and SSE.
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range 10 {
+			srv.UpdateSnapshot(local, evStore.Get())
+		}
+	}()
+	for range 5 {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/signal-groups/cam1/stats-reset", nil)
+		req.AddCookie(cookie)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("concurrent reset failed: %d", rec.Code)
+		}
+	}
+	<-done
+
+	ov := srv.UpdateSnapshot(local, evStore.Get())
+	if ov.Groups[0].StatsResetTS < setResp.StatsResetTS {
+		t.Fatalf("UpdateSnapshot lost StatsResetTS: got %d, want >= %d", ov.Groups[0].StatsResetTS, setResp.StatsResetTS)
+	}
+	var sawSSE bool
+	for {
+		select {
+		case raw := <-sseCh:
+			var push OverviewResponse
+			if err := json.Unmarshal(raw, &push); err != nil {
+				t.Fatal(err)
+			}
+			if push.Groups[0].StatsResetTS < setResp.StatsResetTS {
+				t.Fatalf("SSE pushed stale StatsResetTS: got %d, want >= %d", push.Groups[0].StatsResetTS, setResp.StatsResetTS)
+			}
+			sawSSE = true
+		default:
+			if !sawSSE {
+				t.Fatal("expected SSE broadcast from UpdateSnapshot")
+			}
+			return
+		}
 	}
 }
 

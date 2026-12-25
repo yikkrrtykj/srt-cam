@@ -661,13 +661,17 @@ export function TelemetryChartsAndStats({ group, legIdx, technical, compare = fa
   if (!activeLeg) return null;
 
   async function handleResetStats() {
+    const targetGroupId = group.id;
+    const targetGroupName = group.name;
     setResetBusy(true);
     try {
-      const res = await api.resetSignalStats(group.id, false);
-      setLocalResetOverride({ groupId: group.id, ts: res.stats_reset_ts });
-      setCustomRange(null);
-      setRangeMode("since_reset");
-      toast.success(`已清零 ${group.name} 统计计数（历史库保留）`);
+      const res = await api.resetSignalStats(targetGroupId, false);
+      if (latestGroup.current.id === targetGroupId) {
+        setLocalResetOverride({ groupId: targetGroupId, ts: res.stats_reset_ts });
+        setCustomRange(null);
+        setRangeMode("since_reset");
+      }
+      toast.success(`已清零 ${targetGroupName} 统计计数（历史库保留）`);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "清零统计计数失败");
     } finally {
@@ -676,15 +680,19 @@ export function TelemetryChartsAndStats({ group, legIdx, technical, compare = fa
   }
 
   async function handleClearReset() {
+    const targetGroupId = group.id;
+    const targetGroupName = group.name;
     setResetBusy(true);
     try {
-      await api.resetSignalStats(group.id, true);
-      setLocalResetOverride({ groupId: group.id, ts: 0 });
-      if (rangeMode === "since_reset") {
-        setRangeMode("window");
-        setWindowSec(5 * 60);
+      await api.resetSignalStats(targetGroupId, true);
+      if (latestGroup.current.id === targetGroupId) {
+        setLocalResetOverride({ groupId: targetGroupId, ts: 0 });
+        if (rangeMode === "since_reset") {
+          setRangeMode("window");
+          setWindowSec(5 * 60);
+        }
       }
-      toast.success(`已清除 ${group.name} 清零起点`);
+      toast.success(`已清除 ${targetGroupName} 清零起点`);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "清除清零起点失败");
     } finally {
@@ -720,6 +728,9 @@ export function TelemetryChartsAndStats({ group, legIdx, technical, compare = fa
   );
 
   const windows = technical ? DIAGNOSTIC_WINDOWS : LIVE_WINDOWS;
+  const activeExtendedWindow = !technical && rangeMode === "window"
+    ? DIAGNOSTIC_WINDOWS.find((w) => w.sec === windowSec && !LIVE_WINDOWS.some((lw) => lw.sec === w.sec))
+    : undefined;
   const resetControls = (
     <div className="flex flex-wrap items-center gap-1.5 pb-1.5">
       <button
@@ -798,6 +809,32 @@ export function TelemetryChartsAndStats({ group, legIdx, technical, compare = fa
                 {w.label}
               </button>
             ))}
+            {activeExtendedWindow && (
+              <span data-testid="extended-window-badge" className="inline-flex items-center gap-1 rounded border border-[#343b48] bg-[#171c24] px-2 py-0.5 mb-1.5 text-[11px] font-medium text-[#F1F3F6]">
+                当前窗口：{activeExtendedWindow.label}
+                <button
+                  type="button"
+                  aria-label="返回 5 分钟实时"
+                  onClick={() => { setCustomRange(null); setRangeMode("window"); setWindowSec(5 * 60); }}
+                  className="rounded p-0.5 text-[#8b95a7] hover:bg-[#232936] hover:text-[#f1f3f6] cursor-pointer"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              </span>
+            )}
+            {!technical && isCustom && (
+              <span data-testid="custom-range-badge" className="inline-flex items-center gap-1 rounded border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 mb-1.5 text-[11px] font-medium text-amber-200">
+                自定义时段 · 实时已暂停
+                <button
+                  type="button"
+                  aria-label="退出自定义时段"
+                  onClick={() => { setCustomRange(null); setRangeMode(activeResetTs > 0 ? "since_reset" : "window"); setWindowSec(5 * 60); }}
+                  className="rounded p-0.5 text-amber-200/80 hover:bg-amber-500/20 hover:text-amber-100 cursor-pointer"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              </span>
+            )}
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
@@ -815,7 +852,7 @@ export function TelemetryChartsAndStats({ group, legIdx, technical, compare = fa
         {!technical && single && <section aria-label="Transmission Charts" data-testid="transmission-charts">
         <div className="flex flex-wrap items-center justify-between gap-2 px-3 pt-2">
           <h3 className="text-[13px] font-semibold text-[#edf1f6]">Transmission Charts</h3>
-          <HistoryStatus loadedRange={single.loadedRange} historyFailed={single.historyFailed} sinceResetTs={single.sinceResetTs} />
+          <HistoryStatus loadedRange={single.loadedRange} historyFailed={single.historyFailed} sinceResetTs={single.sinceResetTs} hasSamples={single.points.length > 0} />
           <div className="inline-flex rounded border border-[#252A34] bg-[#0B0D10] p-0.5 text-[11px]" role="group" aria-label="Chart Direction" data-testid="chart-direction-switch">
             <button
               type="button"
@@ -887,7 +924,7 @@ export function TelemetryChartsAndStats({ group, legIdx, technical, compare = fa
             <div data-testid="compare-overview" className="min-w-0 rounded-md border border-[#292e38] bg-[#111316] px-3 py-2">
               <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
                 <h2 className="break-all font-semibold">{role} · {leg.node_name || leg.node_id}</h2>
-                <HistoryStatus loadedRange={data.loadedRange} historyFailed={data.historyFailed} sinceResetTs={data.sinceResetTs} />
+                <HistoryStatus loadedRange={data.loadedRange} historyFailed={data.historyFailed} sinceResetTs={data.sinceResetTs} hasSamples={data.points.length > 0} />
               </div>
               <div className="break-all text-xs text-[#aab4c3]">{leg.node_id} / {leg.channel_id}</div>
               {leg.clock_skew_ms != null && Math.abs(leg.clock_skew_ms) >= CLOCK_SKEW_LIMIT_MS &&
