@@ -31,6 +31,7 @@ type v4ExtBlob struct {
 	ProtocolCountersVersion int                          `json:"protocol_counters_version,omitempty"`
 	SrcProtocolPackets      int64                        `json:"src_protocol_packets,omitempty"`
 	DstProtocolPackets      int64                        `json:"dst_protocol_packets,omitempty"`
+	DstTSBPDMs              float64                      `json:"dst_tsbpd_ms,omitempty"`
 	IngestStats             *model.LegTelemetry          `json:"ingest_stats,omitempty"`
 	EgressStats             *model.LegTelemetry          `json:"egress_stats,omitempty"`
 	StatsStatus             string                       `json:"stats_status,omitempty"`
@@ -67,6 +68,7 @@ func encodeV4Ext(c *model.ChannelSample) string {
 		ProtocolCountersVersion: c.ProtocolCountersVersion,
 		SrcProtocolPackets:      c.SrcProtocolPackets,
 		DstProtocolPackets:      c.DstProtocolPackets,
+		DstTSBPDMs:              c.DstTSBPDMs,
 		IngestStats:             c.IngestStats,
 		EgressStats:             c.EgressStats,
 		StatsStatus:             c.StatsStatus,
@@ -117,6 +119,7 @@ func applyV4Ext(b *v4ExtBlob, c *model.ChannelSample) {
 	c.ProtocolCountersVersion = b.ProtocolCountersVersion
 	c.SrcProtocolPackets = b.SrcProtocolPackets
 	c.DstProtocolPackets = b.DstProtocolPackets
+	c.DstTSBPDMs = b.DstTSBPDMs
 	c.AppIntervalAccounting = b.AppIntervalAccounting
 	c.AppConservationKnown = b.AppConservationKnown
 	c.IngestStats = b.IngestStats

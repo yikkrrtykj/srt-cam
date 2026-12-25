@@ -10,7 +10,7 @@ const cases = [
   "input-recovery", "input-drop", "output-drop", "input-rtt", "output-buffer", "input-ts", "output-ts", "source-interrupt",
   "receiver-disconnect", "opening-and-ending", "history-group", "bonding", "multiple", "history-partial-clean",
   "history-partial-error", "history-mixed", "legacy", "unsupported", "restart", "mismatch", "large", "stale", "no-decoder",
-  "history-reconnect", "history-invalid-counters",
+  "history-reconnect", "history-invalid-counters", "history-incomplete-accounting",
 ];
 
 async function run() {
@@ -87,7 +87,11 @@ async function run() {
       assert.equal(await page.getByText("Fault Diagnostics", {exact:true}).count(), 0);
       const verifyNow = async (locator, value) => textMatches(locator, value);
       const verified = !["idle", "source-listening", "connected-idle", "restart", "stale", "mismatch", "legacy", "unsupported",
-        "history-partial-clean", "history-partial-error"].includes(name);
+        "history-partial-clean", "history-partial-error", "history-incomplete-accounting"].includes(name);
+      if (name === "history-incomplete-accounting") {
+        await verifyNow(card.getByTestId("relay-received"), "100");
+        await verifyNow(card, "部分时段");
+      }
       if (verified) await card.getByTestId("relay-bar").waitFor();
       else assert.equal(await card.getByTestId("relay-bar").count(), 0, name);
       assert.equal(await page.getByTestId("broadcast-statistics").locator("details, summary").count(), 0);

@@ -32,7 +32,10 @@ export function mergeLiveTimeline(
   let liveTo = server.to_ts;
   for (let i = 0; i < live.legs.length; i++) {
     const leg = live.legs[i];
-    if (hasRollingSample(leg) && leg.sample.ts > liveTo) {
+    // An omitted or failed route cannot contribute a point. Letting it
+    // move the window would still discard history on the other route.
+    if (hasRollingSample(leg) && leg.sample.ts > liveTo &&
+        server.legs.some(entry => !entry.error && sameRoute(entry.leg, leg))) {
       liveTo = leg.sample.ts;
     }
   }

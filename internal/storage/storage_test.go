@@ -367,6 +367,41 @@ INSERT INTO channel_samples VALUES (
 	}
 }
 
+func TestTimelinePreservesDirectionalLatency(t *testing.T) {
+	ctx := t.Context()
+	st, err := openStore(filepath.Join(t.TempDir(), "latency.db"), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	const start = timelineFixtureStart
+	rows := []model.ChannelSample{timelineSample(start, "cam"), timelineSample(start+2, "cam")}
+	rows[0].SrcTSBPDMs, rows[0].DstTSBPDMs = 250, 220
+	rows[1].SrcTSBPDMs, rows[1].DstTSBPDMs = 300, 180
+	if err := st.InsertSamples(ctx, model.HostSample{Timestamp: start, NodeID: "node"}, rows); err != nil {
+		t.Fatal(err)
+	}
+	check := func(stage string, span int64, want []model.ChannelSample) {
+		t.Helper()
+		got, err := st.QueryChannelTimeline(ctx, "node", "cam", start, start+span, 900)
+		if err != nil || len(got) != len(want) {
+			t.Fatalf("%s: got %d rows, want %d, error %v", stage, len(got), len(want), err)
+		}
+		for i, row := range got {
+			if row.SrcTSBPDMs != want[i].SrcTSBPDMs || row.DstTSBPDMs != want[i].DstTSBPDMs {
+				t.Errorf("%s row %d: input/output latency = %g/%g, want %g/%g", stage, i,
+					row.SrcTSBPDMs, row.DstTSBPDMs, want[i].SrcTSBPDMs, want[i].DstTSBPDMs)
+			}
+		}
+	}
+	check("raw", 300, rows)
+	check("downsampled", 3600, rows[1:])
+	if err := st.warmHistory(ctx, historyKey{"node", "cam"}, start, start+3, 4, 0); err != nil {
+		t.Fatal(err)
+	}
+	check("cached", 3600, rows[1:])
+}
+
 func TestTimelineUsesCoherentLatestStateAndSeveritySelectedFault(t *testing.T) {
 	ctx := context.Background()
 	st, err := Open(filepath.Join(t.TempDir(), "history.db"))

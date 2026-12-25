@@ -162,6 +162,17 @@ test("a newer cross-route sample cannot advance the history window or leak into 
   }
 });
 
+test("only a route with usable history can advance the rolling range", () => {
+  const primary = { node_id: "vps-1", channel_id: "cam" };
+  const backup = { node_id: "vps-2", channel_id: "cam" };
+  const server = { group: { id: "g" }, from_ts: 1, to_ts: 11,
+    legs: [{ leg: primary, samples: [sample({ ...primary, ts: 1 })] }] };
+  const live = { id: "g", legs: [{ ...backup, ...leg(sample({ ...backup, ts: 15 })) }] };
+  assert.equal(mergeLiveTimeline(server, null, live, 10), server);
+  const failed = { ...server, legs: [...server.legs, { leg: backup, samples: [], error: "timeout" }] };
+  assert.equal(mergeLiveTimeline(failed, null, live, 10), failed);
+});
+
 test("simultaneous disconnects and a connected but idle receiver do not share a verdict", () => {
   const counts = {source_success: 1, destination_success: 2};
   const both = sample({src_connected: false, dst_connected: false, src_mbps: 0, dst_mbps: 0,
