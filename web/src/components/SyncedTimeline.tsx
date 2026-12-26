@@ -1,9 +1,10 @@
 import { useEffect, useImperativeHandle, useRef, forwardRef } from "react";
+import { DataZoomInsideComponent, DataZoomSliderComponent } from "echarts/components";
 import { echarts, type ECharts, type EChartsOption, type SeriesOption } from "@/lib/echarts";
-import type { ChannelSample, GroupTimelineResponse, LegTimeline } from "@/types";
+import type { ChannelSample, GroupTimelineResponse, LegLiveView, LegTimeline } from "@/types";
 import { formatTime } from "@/api";
-import { CLOCK_SKEW_LIMIT_MS, sameRoute } from "@/lib/broadcastTelemetry";
-import { srtDropCount, srtRetransCount } from "@/lib/historicalTelemetry";
+import { CLOCK_SKEW_LIMIT_MS, observedBitrate, observedRTT, sameRoute } from "@/lib/broadcastTelemetry";
+import { srtDropCount, srtRetransCount, usableNative } from "@/lib/historicalTelemetry";
 import {
   CHART_AXIS_COLOR,
   CHART_LABEL_COLOR,
@@ -13,22 +14,34 @@ import {
   createTimeAxis,
 } from "@/lib/chartUtils";
 
+echarts.use([DataZoomInsideComponent, DataZoomSliderComponent]);
+
 export interface SyncedTimelineHandle {
   exportReportPNG: (headerLines: string[]) => void;
 }
 
 interface Props {
   data: GroupTimelineResponse;
+  liveLegs?: LegLiveView[];
   showBackupOverlay: boolean;
   cleanView: boolean;
 }
 
 const SYNC_GROUP = "srt-cam-4layer-sync";
 const LEGEND_COLOR = "#98A1B0";
-const BASE_GRID = { left: 50, right: 48, top: 56, bottom: 24 };
+const BASE_GRID = { left: 50, right: 92, top: 56, bottom: 24 };
 const TOOLTIP_COMMON = createDarkTooltipBase(12);
 
 type SeriesPoint = [number, number | null];
+
+function escapeHtml(text: string): string {
+  return text
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+}
 
 function faultSeverityScore(code: string): number | null {
   switch (code) {
@@ -61,6 +74,7 @@ function legLabel(lt: LegTimeline): string {
 }
 
 function fpsSeriesPoint(s: ChannelSample): number | null {
+  if (!usableNative(s)) return null;
   const fps = s.video_fps ?? 0;
   if (fps > 0) return Number(fps.toFixed(2));
   if (s.src_connected && s.src_mbps >= 0.1) return null;
@@ -131,13 +145,17 @@ function extractPrimarySeries(samples: ChannelSample[], gapThresholdSec: number)
       if (fpsVal < minFps) minFps = fpsVal;
       if (fpsVal > maxFps) maxFps = fpsVal;
     }
-    srcMbps.push([tsMs, Number(s.src_mbps.toFixed(2))]);
-    srcRtt.push([tsMs, Number(s.src_rtt_ms.toFixed(1))]);
+    const inRate = usableNative(s) ? observedBitrate(s, true) : null;
+    const outRate = usableNative(s) ? observedBitrate(s, false) : null;
+    const inRtt = usableNative(s) ? observedRTT(s, true) : null;
+    const outRtt = usableNative(s) ? observedRTT(s, false) : null;
+    srcMbps.push([tsMs, inRate != null ? Number(inRate.toFixed(2)) : null]);
+    srcRtt.push([tsMs, inRtt != null ? Number(inRtt.toFixed(1)) : null]);
     srcRetrans.push([tsMs, srtRetransCount(s, true)]);
     srcDrop.push([tsMs, srtDropCount(s, true)]);
     fps.push([tsMs, fpsVal]);
-    dstMbps.push([tsMs, Number(s.dst_mbps.toFixed(2))]);
-    dstRtt.push([tsMs, Number(s.dst_rtt_ms.toFixed(1))]);
+    dstMbps.push([tsMs, outRate != null ? Number(outRate.toFixed(2)) : null]);
+    dstRtt.push([tsMs, outRtt != null ? Number(outRtt.toFixed(1)) : null]);
     dstRetrans.push([tsMs, srtRetransCount(s, false)]);
     dstDrop.push([tsMs, srtDropCount(s, false)]);
     severity.push([tsMs, faultSeverityScore(s.fault_code)]);
@@ -171,9 +189,11 @@ function extractBackupSeries(samples: ChannelSample[], gapThresholdSec: number):
       if (fpsVal < minFps) minFps = fpsVal;
       if (fpsVal > maxFps) maxFps = fpsVal;
     }
-    srcMbps.push([tsMs, Number(s.src_mbps.toFixed(2))]);
+    const inRate = usableNative(s) ? observedBitrate(s, true) : null;
+    const outRate = usableNative(s) ? observedBitrate(s, false) : null;
+    srcMbps.push([tsMs, inRate != null ? Number(inRate.toFixed(2)) : null]);
     fps.push([tsMs, fpsVal]);
-    dstMbps.push([tsMs, Number(s.dst_mbps.toFixed(2))]);
+    dstMbps.push([tsMs, outRate != null ? Number(outRate.toFixed(2)) : null]);
     severity.push([tsMs, faultSeverityScore(s.fault_code)]);
   }
   return { srcMbps, fps, dstMbps, severity, minFps, maxFps, hasZeroFps };
@@ -197,6 +217,7 @@ function buildDirectionLayerOption(
   commonTimeAxis: ReturnType<typeof createTimeAxis>,
   primaryLabel: string | undefined,
   backupLabel: string | undefined,
+  cleanView: boolean,
   opts: {
     rateSuffix: string;
     retransSuffix: string;
@@ -236,7 +257,7 @@ function buildDirectionLayerOption(
       {
         name: `${primaryLabel} ${opts.retransSuffix}`,
         type: "bar",
-        yAxisIndex: 1,
+        yAxisIndex: 2,
         barMaxWidth: 5,
         itemStyle: { color: opts.retransColor },
         data: opts.primaryRetrans,
@@ -244,7 +265,7 @@ function buildDirectionLayerOption(
       {
         name: `${primaryLabel} ${opts.dropSuffix}`,
         type: "bar",
-        yAxisIndex: 1,
+        yAxisIndex: 2,
         barMaxWidth: 5,
         itemStyle: { color: "#EF4444" },
         data: opts.primaryDrop,
@@ -267,9 +288,11 @@ function buildDirectionLayerOption(
     legend: { top: 2, left: 6, textStyle: { fontSize: 11, color: LEGEND_COLOR } },
     grid: BASE_GRID,
     xAxis: commonTimeAxis,
+    dataZoom: cleanView ? [] : [{ type: "inside", xAxisIndex: 0 }],
     yAxis: [
       { type: "value", name: "Mb/s", min: 0, minInterval: 1, splitLine: { lineStyle: { color: CHART_SPLIT_COLOR } }, axisLabel: { fontSize: 10.5, color: CHART_LABEL_COLOR }, nameTextStyle: { color: CHART_LABEL_COLOR } },
-      { type: "value", name: "ms / 包", min: 0, minInterval: 1, max: (v: { max: number }) => Math.max(v.max, 10), splitLine: { show: false }, axisLabel: { fontSize: 10.5, color: CHART_LABEL_COLOR }, nameTextStyle: { color: CHART_LABEL_COLOR } },
+      { type: "value", name: "ms", position: "right", min: 0, minInterval: 1, max: (v: { max: number }) => Math.max(v.max, 10), splitLine: { show: false }, axisLabel: { fontSize: 10.5, color: CHART_LABEL_COLOR }, nameTextStyle: { color: CHART_LABEL_COLOR } },
+      { type: "value", name: "包", position: "right", offset: 46, min: 0, minInterval: 1, max: (v: { max: number }) => Math.max(v.max, 5), splitLine: { show: false }, axisLabel: { fontSize: 10.5, color: CHART_LABEL_COLOR }, nameTextStyle: { color: CHART_LABEL_COLOR } },
     ],
     series,
   };
@@ -292,7 +315,7 @@ function nearestSample(samples: ChannelSample[], targetSec: number): ChannelSamp
 }
 
 export const SyncedTimeline = forwardRef<SyncedTimelineHandle, Props>(function SyncedTimeline(
-  { data, showBackupOverlay, cleanView },
+  { data, liveLegs, showBackupOverlay, cleanView },
   ref
 ) {
   const layer1Ref = useRef<HTMLDivElement>(null);
@@ -314,16 +337,22 @@ export const SyncedTimeline = forwardRef<SyncedTimelineHandle, Props>(function S
         imgs.map(
           (img) =>
             new Promise<void>((resolve) => {
-              if (img.complete) resolve();
-              else img.onload = () => resolve();
+              if (img.complete) {
+                resolve();
+                return;
+              }
+              img.onload = () => resolve();
+              img.onerror = () => resolve();
             })
         )
       ).then(() => {
-        const width = Math.max(...imgs.map((i) => i.width), 1600);
+        const validImgs = imgs.filter((i) => i.naturalWidth > 0 && i.naturalHeight > 0);
+        if (validImgs.length === 0) return;
+        const width = Math.max(...validImgs.map((i) => i.width), 1600);
         const headerH = 44 + headerLines.length * 32;
         const pad = 24;
         const gap = 14;
-        const totalH = headerH + pad + imgs.reduce((acc, i) => acc + i.height + gap, 0) + pad;
+        const totalH = headerH + pad + validImgs.reduce((acc, i) => acc + i.height + gap, 0) + pad;
 
         const canvas = document.createElement("canvas");
         canvas.width = width;
@@ -343,7 +372,7 @@ export const SyncedTimeline = forwardRef<SyncedTimelineHandle, Props>(function S
         });
 
         let y = headerH + pad;
-        for (const img of imgs) {
+        for (const img of validImgs) {
           ctx.drawImage(img, 0, y);
           y += img.height + gap;
         }
@@ -372,6 +401,7 @@ export const SyncedTimeline = forwardRef<SyncedTimelineHandle, Props>(function S
     els.forEach((el) => el && ro.observe(el));
     return () => {
       ro.disconnect();
+      echarts.disconnect(SYNC_GROUP);
       instances.forEach((c) => c.dispose());
       chartsRef.current = [];
     };
@@ -381,8 +411,9 @@ export const SyncedTimeline = forwardRef<SyncedTimelineHandle, Props>(function S
     const instances = chartsRef.current;
     if (instances.length !== 4) return;
 
+    const skewSource = liveLegs ?? data.live_group?.legs ?? [];
     const timeAligned = (leg: { node_id: string; channel_id: string }) =>
-      Math.abs(data.live_group?.legs.find((live) => sameRoute(live, leg))?.clock_skew_ms ?? 0) < CLOCK_SKEW_LIMIT_MS;
+      Math.abs(skewSource.find((live) => sameRoute(live, leg))?.clock_skew_ms ?? 0) < CLOCK_SKEW_LIMIT_MS;
     const visibleLegs = data.legs.filter(({ leg, error }) => !error && timeAligned(leg));
     const primaryLeg = data.legs.length === 1 ? visibleLegs[0]
       : visibleLegs.find(({ leg }) => leg.role === "primary");
@@ -400,7 +431,7 @@ export const SyncedTimeline = forwardRef<SyncedTimelineHandle, Props>(function S
 
     // Layer 1: Ingest
     instances[0].setOption(
-      buildDirectionLayerOption(commonTimeAxis, pLabel, bLabel, {
+      buildDirectionLayerOption(commonTimeAxis, pLabel, bLabel, cleanView, {
         rateSuffix: "推流 Mb/s",
         retransSuffix: "重传接收",
         dropSuffix: "SRT 接收丢弃",
@@ -475,6 +506,7 @@ export const SyncedTimeline = forwardRef<SyncedTimelineHandle, Props>(function S
         legend: { top: 2, left: 6, textStyle: { fontSize: 11, color: LEGEND_COLOR } },
         grid: BASE_GRID,
         xAxis: commonTimeAxis,
+        dataZoom: cleanView ? [] : [{ type: "inside", xAxisIndex: 0 }],
         yAxis: [
           {
             type: "value",
@@ -501,7 +533,7 @@ export const SyncedTimeline = forwardRef<SyncedTimelineHandle, Props>(function S
 
     // Layer 3: Egress
     instances[2].setOption(
-      buildDirectionLayerOption(commonTimeAxis, pLabel, bLabel, {
+      buildDirectionLayerOption(commonTimeAxis, pLabel, bLabel, cleanView, {
         rateSuffix: "拉流 Mb/s",
         retransSuffix: "重传发送",
         dropSuffix: "SRT 发送丢弃",
@@ -556,7 +588,7 @@ export const SyncedTimeline = forwardRef<SyncedTimelineHandle, Props>(function S
             const ms = first.value?.[0];
             if (!ms) return "";
             const tsSec = Math.floor(ms / 1000);
-            const lines = [`<strong>${formatTime(tsSec)}</strong>`];
+            const lines = [`<strong>${escapeHtml(formatTime(tsSec))}</strong>`];
             if (primaryLeg && pLabel) {
               const pSample = nearestSample(primaryLeg.samples, tsSec);
               if (pSample && Math.abs(pSample.ts - tsSec) <= gapThresholdSec) {
@@ -570,20 +602,20 @@ export const SyncedTimeline = forwardRef<SyncedTimelineHandle, Props>(function S
                   extras.push(`TS CC 峰值 ${pSample.peak_ts_cc_errors}`);
                 }
                 const suffix = extras.length > 0 ? ` [${extras.join(" · ")}]` : "";
-                lines.push(`${pLabel}: ${pSample.fault_summary}${suffix}`);
+                lines.push(`${escapeHtml(pLabel)}: ${escapeHtml(pSample.fault_summary || "")}${escapeHtml(suffix)}`);
               }
             }
             if (backupLeg && bLabel) {
               const bSample = nearestSample(backupLeg.samples, tsSec);
               if (bSample && Math.abs(bSample.ts - tsSec) <= gapThresholdSec) {
-                lines.push(`${bLabel}: ${bSample.fault_summary}`);
+                lines.push(`${escapeHtml(bLabel)}: ${escapeHtml(bSample.fault_summary || "")}`);
               }
             }
             return lines.join("<br/>");
           },
         },
         legend: { top: 4, left: 6, textStyle: { fontSize: 11, color: LEGEND_COLOR } },
-        grid: { left: 50, right: 48, top: 40, bottom: cleanView ? 24 : 46 },
+        grid: { left: 50, right: 92, top: 40, bottom: cleanView ? 24 : 46 },
         xAxis: commonTimeAxis,
         yAxis: {
           type: "value",
@@ -618,7 +650,7 @@ export const SyncedTimeline = forwardRef<SyncedTimelineHandle, Props>(function S
       { notMerge: true }
     );
     instances[3].resize();
-  }, [data, showBackupOverlay, cleanView]);
+  }, [data, liveLegs, showBackupOverlay, cleanView]);
 
   const layers = [
     { ref: layer1Ref, name: "推流段 · 发端 → 中转服务器", meta: "码率 / 往返时延 / 重传与 SRT 丢弃", h: 156 },

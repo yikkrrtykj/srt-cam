@@ -74,32 +74,28 @@ function validateSheetConflicts(sheet: EventSheet): string | null {
       }
       usedChannels.set(chKey, grp.name);
 
-      if (leg.in_port > 0) {
-        if (leg.in_port < 1 || leg.in_port > 65535) {
-          return `信号「${grp.name}」的推流/监听端口 ${leg.in_port} 超出有效范围 (1-65535)`;
-        }
-        const inKey = `${leg.node_id}:${leg.in_port}`;
-        const owner = usedPorts.get(inKey);
-        if (owner) {
-          return `端口冲突：信号「${grp.name}」与「${owner}」不能在同一服务器 (${leg.node_id}) 上共用端口 ${leg.in_port}`;
-        }
-        usedPorts.set(inKey, grp.name);
+      if (!Number.isInteger(leg.in_port) || leg.in_port < 1 || leg.in_port > 65535) {
+        return `信号「${grp.name}」的推流/监听端口 ${leg.in_port} 超出有效范围 (1-65535)`;
       }
+      const inKey = `${leg.node_id}:${leg.in_port}`;
+      const inOwner = usedPorts.get(inKey);
+      if (inOwner) {
+        return `端口冲突：信号「${grp.name}」与「${inOwner}」不能在同一服务器 (${leg.node_id}) 上共用端口 ${leg.in_port}`;
+      }
+      usedPorts.set(inKey, grp.name);
 
-      if (leg.out_port > 0) {
-        if (leg.out_port < 1 || leg.out_port > 65535) {
-          return `信号「${grp.name}」的拉流端口 ${leg.out_port} 超出有效范围 (1-65535)`;
-        }
-        if (leg.out_port === leg.in_port) {
-          return `端口冲突：信号「${grp.name}」的推流与拉流端口不能相同 (${leg.out_port})`;
-        }
-        const outKey = `${leg.node_id}:${leg.out_port}`;
-        const owner = usedPorts.get(outKey);
-        if (owner) {
-          return `端口冲突：信号「${grp.name}」与「${owner}」不能在同一服务器 (${leg.node_id}) 上共用端口 ${leg.out_port}`;
-        }
-        usedPorts.set(outKey, grp.name);
+      if (!Number.isInteger(leg.out_port) || leg.out_port < 1 || leg.out_port > 65535) {
+        return `信号「${grp.name}」的拉流端口 ${leg.out_port} 超出有效范围 (1-65535)`;
       }
+      if (leg.out_port === leg.in_port) {
+        return `端口冲突：信号「${grp.name}」的推流与拉流端口不能相同 (${leg.out_port})`;
+      }
+      const outKey = `${leg.node_id}:${leg.out_port}`;
+      const outOwner = usedPorts.get(outKey);
+      if (outOwner) {
+        return `端口冲突：信号「${grp.name}」与「${outOwner}」不能在同一服务器 (${leg.node_id}) 上共用端口 ${leg.out_port}`;
+      }
+      usedPorts.set(outKey, grp.name);
     }
   }
   return null;
@@ -119,6 +115,7 @@ function liveFlowMbpsOfGroup(nodeById: Map<string, NodeLiveStatus>, grp: SignalG
 
 export function EventSheetPage({ nodes, onSaved }: Props) {
   const [sheet, setSheet] = useState<EventSheet | null>(null);
+  const [loadError, setLoadError] = useState("");
   const [savedGroupIds, setSavedGroupIds] = useState<Set<string>>(new Set());
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -188,7 +185,8 @@ export function EventSheetPage({ nodes, onSaved }: Props) {
 
   const defaultNodeId = nodes[0]?.node_id || "vps-1";
 
-  useEffect(() => {
+  function loadSheet() {
+    setLoadError("");
     api
       .getEventSheet()
       .then((s) => {
@@ -196,8 +194,26 @@ export function EventSheetPage({ nodes, onSaved }: Props) {
         setSavedGroupIds(new Set(s.signal_groups.map((g) => g.id)));
         setDirty(false);
       })
-      .catch((err) => toast.error(err instanceof Error ? err.message : "加载通道配置失败"));
+      .catch((err) => {
+        const msg = err instanceof Error ? err.message : "加载通道配置失败";
+        setLoadError(msg);
+        toast.error(msg);
+      });
+  }
+
+  useEffect(() => {
+    loadSheet();
   }, []);
+
+  useEffect(() => {
+    if (!dirty) return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = "";
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, [dirty]);
 
   async function persistSheet(targetSheet: EventSheet): Promise<EventSheet | null> {
     const errMsg = validateSheetConflicts(targetSheet);
@@ -231,9 +247,8 @@ export function EventSheetPage({ nodes, onSaved }: Props) {
 
   async function handleToggleStreamPower(grp: SignalGroupConfig, nextEnable: boolean) {
     if (!sheet) return;
-    // If there are unsaved changes (or a newly added signal), save first before switching power
-    // so the server has the latest stopped transport configuration before starting the container.
-    if (dirty || !savedGroupIds.has(grp.id)) {
+    // Allow emergency stop immediately even if unrelated unsaved edits have validation errors.
+    if (nextEnable && (dirty || !savedGroupIds.has(grp.id))) {
       const saved = await persistSheet(sheet);
       if (!saved) return;
     }
@@ -325,7 +340,6 @@ export function EventSheetPage({ nodes, onSaved }: Props) {
         mode: preset.mode,
         in_port: preset.in_port,
         out_port: preset.out_port,
-        target_addr: "",
       });
     } else {
       updateLeg(gIdx, lIdx, { channel_id: channelId });
@@ -393,7 +407,6 @@ export function EventSheetPage({ nodes, onSaved }: Props) {
       dst_device: "",
       in_port: freePreset.in_port,
       out_port: freePreset.out_port,
-      target_addr: "",
     };
     const legs = grp.legs.map((l, idx) => (idx === 0 ? { ...l, role: "primary" } : l));
     legs.push(backup);
@@ -430,6 +443,18 @@ export function EventSheetPage({ nodes, onSaved }: Props) {
   }
 
   if (!sheet) {
+    if (loadError) {
+      return (
+        <div className="mx-auto max-w-[1360px] p-5">
+          <div className="rounded-lg border border-[#542228] bg-[#251316] p-4 space-y-2.5 text-[12.5px] text-[#F87171]">
+            <div>加载通道配置失败：{loadError}</div>
+            <Button variant="outline" size="xs" onClick={loadSheet}>
+              重试加载
+            </Button>
+          </div>
+        </div>
+      );
+    }
     return (
       <div className="mx-auto max-w-[1360px] p-5 text-[12.5px] text-[#7C8596]">
         正在加载通道配置...
@@ -521,7 +546,7 @@ export function EventSheetPage({ nodes, onSaved }: Props) {
           const busyPower = powerBusyId === grp.id;
           return (
             <section
-              key={grp.id + gIdx}
+              key={grp.id}
               className={cn(
                 "rounded-lg border bg-[#111316] overflow-hidden transition-colors",
                 locked ? "border-[#232730]" : "border-[#2D3340]"

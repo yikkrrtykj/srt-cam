@@ -15,27 +15,33 @@ interface Props {
 }
 
 const SPORTS_PRESET = {
-  minFlowMbps: 0.5,
-  highRttMs: 200,
-  highLoss: 60,
-  highRetrans: 80,
-  highNak: 60,
-  udpDropTrigger: 10,
+  minFlowMbps: "0.5",
+  highRttMs: "200",
+  highLoss: "60",
+  highRetrans: "80",
+  udpDropTrigger: "10",
 };
 
 const DEFAULT_PRESET = {
-  minFlowMbps: 0.1,
-  highRttMs: 250,
-  highLoss: 20,
-  highRetrans: 30,
-  highNak: 20,
-  udpDropTrigger: 10,
+  minFlowMbps: "0.1",
+  highRttMs: "250",
+  highLoss: "20",
+  highRetrans: "30",
+  udpDropTrigger: "10",
 };
+
+function parseNonNeg(raw: string, fallback: number): number {
+  const trimmed = raw.trim();
+  if (trimmed === "") return fallback;
+  const v = Number(trimmed);
+  return Number.isFinite(v) && v >= 0 ? v : fallback;
+}
 
 export function AlertsPage({ overview, onRefreshOverview }: Props) {
   const [cfg, setCfg] = useState<AlertConfigView | null>(null);
   const [events, setEvents] = useState<FaultEvent[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState("");
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
   const [busySignalId, setBusySignalId] = useState<string | null>(null);
@@ -44,26 +50,28 @@ export function AlertsPage({ overview, onRefreshOverview }: Props) {
   const [webhookInput, setWebhookInput] = useState("");
   const [secretInput, setSecretInput] = useState("");
   const [clearSecret, setClearSecret] = useState(false);
-  const [debounceSec, setDebounceSec] = useState(10);
-  const [cooldownSec, setCooldownSec] = useState(180);
-  const [watchdogSec, setWatchdogSec] = useState(20);
+  const [debounceSec, setDebounceSec] = useState("10");
+  const [cooldownSec, setCooldownSec] = useState("180");
+  const [watchdogSec, setWatchdogSec] = useState("20");
   const [dashboardUrl, setDashboardUrl] = useState("");
 
-  const [minFlowMbps, setMinFlowMbps] = useState(0.1);
-  const [highRttMs, setHighRttMs] = useState(250);
-  const [highLoss, setHighLoss] = useState(20);
-  const [highRetrans, setHighRetrans] = useState(30);
-  const [highNak, setHighNak] = useState(20);
-  const [udpDropTrigger, setUdpDropTrigger] = useState(10);
+  const [minFlowMbps, setMinFlowMbps] = useState("0.1");
+  const [highRttMs, setHighRttMs] = useState("250");
+  const [highLoss, setHighLoss] = useState("20");
+  const [highRetrans, setHighRetrans] = useState("30");
+  const [udpDropTrigger, setUdpDropTrigger] = useState("10");
 
   async function loadAll() {
     setLoading(true);
+    setLoadError("");
     try {
       const [ac, evRes] = await Promise.all([api.getAlertConfig(), api.events()]);
       applyConfigView(ac);
       setEvents(evRes.events);
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "加载告警设置失败");
+      const msg = err instanceof Error ? err.message : "加载告警设置失败";
+      setLoadError(msg);
+      toast.error(msg);
     } finally {
       setLoading(false);
     }
@@ -75,16 +83,15 @@ export function AlertsPage({ overview, onRefreshOverview }: Props) {
     setWebhookInput("");
     setSecretInput("");
     setClearSecret(false);
-    setDebounceSec(ac.feishu.debounce_sec);
-    setCooldownSec(ac.feishu.cooldown_sec);
-    setWatchdogSec(ac.feishu.watchdog_sec);
+    setDebounceSec(String(ac.feishu.debounce_sec));
+    setCooldownSec(String(ac.feishu.cooldown_sec));
+    setWatchdogSec(String(ac.feishu.watchdog_sec));
     setDashboardUrl(ac.feishu.dashboard_base_url || "");
-    setMinFlowMbps(ac.thresholds.min_flow_mbps);
-    setHighRttMs(ac.thresholds.high_rtt_ms);
-    setHighLoss(ac.thresholds.high_loss_per_sample);
-    setHighRetrans(ac.thresholds.high_retrans);
-    setHighNak(ac.thresholds.high_nak_lost);
-    setUdpDropTrigger(ac.thresholds.udp_buf_drop_trigger);
+    setMinFlowMbps(String(ac.thresholds.min_flow_mbps));
+    setHighRttMs(String(ac.thresholds.high_rtt_ms));
+    setHighLoss(String(ac.thresholds.high_loss_per_sample));
+    setHighRetrans(String(ac.thresholds.high_retrans));
+    setUdpDropTrigger(String(ac.thresholds.udp_buf_drop_trigger));
   }
 
   function applyThresholdPreset(preset: typeof SPORTS_PRESET, name: string) {
@@ -92,7 +99,6 @@ export function AlertsPage({ overview, onRefreshOverview }: Props) {
     setHighRttMs(preset.highRttMs);
     setHighLoss(preset.highLoss);
     setHighRetrans(preset.highRetrans);
-    setHighNak(preset.highNak);
     setUdpDropTrigger(preset.udpDropTrigger);
     toast.success(`已填入「${name}」阈值，点击右上角保存配置后生效`);
   }
@@ -103,6 +109,7 @@ export function AlertsPage({ overview, onRefreshOverview }: Props) {
   }, []);
 
   async function handleSave() {
+    if (!cfg) return;
     setSaving(true);
     try {
       const updated = await api.saveAlertConfig({
@@ -111,21 +118,22 @@ export function AlertsPage({ overview, onRefreshOverview }: Props) {
           webhook_url: webhookInput.trim(),
           secret: secretInput.trim(),
           clear_secret: clearSecret,
-          debounce_sec: Number(debounceSec) || 10,
-          cooldown_sec: Number(cooldownSec) || 180,
-          watchdog_sec: Number(watchdogSec) || 20,
+          debounce_sec: Math.max(1, Math.round(parseNonNeg(debounceSec, 10))),
+          cooldown_sec: Math.max(10, Math.round(parseNonNeg(cooldownSec, 180))),
+          watchdog_sec: Math.max(5, Math.round(parseNonNeg(watchdogSec, 20))),
           dashboard_base_url: dashboardUrl.trim(),
         },
         thresholds: {
-          min_flow_mbps: Number(minFlowMbps) || 0.1,
-          high_rtt_ms: Number(highRttMs) || 250,
-          high_loss_per_sample: Math.max(0, Number(highLoss) || 0),
-          high_retrans: Math.max(0, Number(highRetrans) || 0),
-          high_nak_lost: Math.max(0, Number(highNak) || 0),
-          udp_buf_drop_trigger: Math.max(0, Number(udpDropTrigger) || 0),
+          min_flow_mbps: parseNonNeg(minFlowMbps, 0.1),
+          high_rtt_ms: parseNonNeg(highRttMs, 250),
+          high_loss_per_sample: parseNonNeg(highLoss, 0),
+          high_retrans: parseNonNeg(highRetrans, 0),
+          high_nak_lost: cfg.thresholds.high_nak_lost ?? 0,
+          udp_buf_drop_trigger: parseNonNeg(udpDropTrigger, 0),
         },
       });
       applyConfigView(updated);
+      onRefreshOverview();
       toast.success("告警配置已保存并立即生效");
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "保存告警配置失败");
@@ -167,6 +175,20 @@ export function AlertsPage({ overview, onRefreshOverview }: Props) {
     );
   }
 
+  if (!cfg && loadError) {
+    return (
+      <div className="mx-auto max-w-[1280px] p-5">
+        <div className="rounded-lg border border-[#542228] bg-[#251316] p-4 space-y-2.5 text-[12.5px] text-[#F87171]">
+          <div>加载告警配置失败：{loadError}</div>
+          <Button variant="outline" size="xs" onClick={() => void loadAll()}>
+            <RefreshCw className="h-3 w-3" />
+            重试加载
+          </Button>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="mx-auto max-w-[1280px] p-4 lg:p-6 space-y-5">
       {/* Top Action Header */}
@@ -179,16 +201,22 @@ export function AlertsPage({ overview, onRefreshOverview }: Props) {
         </div>
 
         <div className="flex items-center gap-2">
-          <Button variant="secondary" size="sm" onClick={handleTestFeishu} disabled={testing}>
+          <Button variant="secondary" size="sm" onClick={handleTestFeishu} disabled={testing || !cfg}>
             <Send className="h-3.5 w-3.5" />
             {testing ? "发送中..." : "发送测试飞书"}
           </Button>
-          <Button variant="primary" size="sm" onClick={handleSave} disabled={saving}>
+          <Button variant="primary" size="sm" onClick={handleSave} disabled={saving || !cfg}>
             <Save className="h-3.5 w-3.5" />
             {saving ? "保存中..." : "保存配置"}
           </Button>
         </div>
       </div>
+
+      {cfg && cfg.persistent === false && (
+        <div className="rounded-md border border-[#4D3B16] bg-[#241B0B] px-3.5 py-2 text-[12px] text-[#FBBF24]">
+          当前运行环境未绑定持久化配置文件，修改仅在本次进程内生效，重启后可能恢复默认值。
+        </div>
+      )}
 
       {/* Main 2-Column Configuration Grid */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
@@ -287,7 +315,7 @@ export function AlertsPage({ overview, onRefreshOverview }: Props) {
                   max={600}
                   className="tabular"
                   value={debounceSec}
-                  onChange={(e) => setDebounceSec(Number(e.target.value))}
+                  onChange={(e) => setDebounceSec(e.target.value)}
                 />
               </div>
               <div className="space-y-1.5">
@@ -298,7 +326,7 @@ export function AlertsPage({ overview, onRefreshOverview }: Props) {
                   max={86400}
                   className="tabular"
                   value={cooldownSec}
-                  onChange={(e) => setCooldownSec(Number(e.target.value))}
+                  onChange={(e) => setCooldownSec(e.target.value)}
                 />
               </div>
               <div className="space-y-1.5">
@@ -309,7 +337,7 @@ export function AlertsPage({ overview, onRefreshOverview }: Props) {
                   max={600}
                   className="tabular"
                   value={watchdogSec}
-                  onChange={(e) => setWatchdogSec(Number(e.target.value))}
+                  onChange={(e) => setWatchdogSec(e.target.value)}
                 />
               </div>
             </div>
@@ -389,12 +417,6 @@ export function AlertsPage({ overview, onRefreshOverview }: Props) {
                 onChange={setHighRetrans}
               />
               <ThresholdField
-                label="透传模式重发请求线 (包)"
-                hint="仅加密透传生效：解码端 2 秒内请求重发上限"
-                value={highNak}
-                onChange={setHighNak}
-              />
-              <ThresholdField
                 label="服务器过载丢包线 (包)"
                 hint="中转服务器自身收包溢出上限，正常应为 0"
                 value={udpDropTrigger}
@@ -430,7 +452,6 @@ export function AlertsPage({ overview, onRefreshOverview }: Props) {
             <tbody className="divide-y divide-[#1A1E26]">
               {overview.groups.map((g) => {
                 const st = groupStatusMeta(g);
-                const leg = g.legs[0];
                 return (
                   <tr key={g.id} className="hover:bg-white/[0.02]">
                     <td className="px-4 py-2.5 font-medium text-[#F1F3F6]">
@@ -443,10 +464,27 @@ export function AlertsPage({ overview, onRefreshOverview }: Props) {
                       <StatusBadge tone={st.tone}>{st.label}</StatusBadge>
                     </td>
                     <td className="tabular px-3 py-2.5 text-[#98A1B0]">
-                      {leg ? `${leg.node_id} / ${leg.channel_id} (:${leg.in_port})` : "-"}
+                      {g.legs.length > 0 ? (
+                        <div className="space-y-0.5">
+                          {g.legs.map((leg) => (
+                            <div key={`${leg.node_id}/${leg.channel_id}`}>
+                              {g.legs.length > 1 ? `${leg.role === "backup" ? "备" : "主"} · ` : ""}
+                              {leg.node_id} / {leg.channel_id} (:{leg.in_port})
+                            </div>
+                          ))}
+                        </div>
+                      ) : "-"}
                     </td>
                     <td className="tabular px-3 py-2.5 text-[#D3D8E0]">
-                      {leg ? `${leg.sample.src_mbps.toFixed(2)} Mb/s` : "-"}
+                      {g.legs.length > 0 ? (
+                        <div className="space-y-0.5">
+                          {g.legs.map((leg) => (
+                            <div key={`${leg.node_id}/${leg.channel_id}`}>
+                              {leg.node_online ? `${leg.sample.src_mbps.toFixed(2)} Mb/s` : "N/A"}
+                            </div>
+                          ))}
+                        </div>
+                      ) : "-"}
                     </td>
                     <td className="px-4 py-2.5 text-right">
                       <Switch
@@ -538,9 +576,9 @@ function ThresholdField({
 }: {
   label: string;
   hint: string;
-  value: number;
+  value: string;
   step?: string;
-  onChange: (v: number) => void;
+  onChange: (v: string) => void;
 }) {
   return (
     <div className="space-y-1">
@@ -551,7 +589,7 @@ function ThresholdField({
         min={0}
         className="tabular"
         value={value}
-        onChange={(e) => onChange(Number(e.target.value))}
+        onChange={(e) => onChange(e.target.value)}
       />
       <div className="text-[11px] text-[#6B7485]">{hint}</div>
     </div>

@@ -509,7 +509,7 @@ export function channelLossSummary(
   return { text: known ? "0 (0.00%)" : "N/A", tone: known ? "ok" : "idle", detail };
 }
 
-export function resolveNodeHost(nodes: { node_id: string; public_ip: string }[], nodeId: string): string {
+function resolveNodeHost(nodes: { node_id: string; public_ip: string }[], nodeId: string): string {
   const found = nodes.find((n) => n.node_id === nodeId);
   if (found?.public_ip) return found.public_ip;
   if (typeof window !== "undefined" && window.location.hostname) {

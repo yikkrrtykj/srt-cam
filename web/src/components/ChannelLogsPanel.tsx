@@ -32,6 +32,8 @@ export function ChannelLogsPanel({ group, legIdx }: Props) {
   const safeIdx = legIdx < group.legs.length ? legIdx : 0;
   const activeLeg = group.legs[safeIdx];
   const request = useRef<AbortController | null>(null);
+  const logBoxRef = useRef<HTMLDivElement | null>(null);
+  const stickToBottomRef = useRef(true);
   const data = response && response.node_id === activeLeg?.node_id && response.channel_id === activeLeg?.channel_id
     ? response : null;
 
@@ -56,7 +58,7 @@ export function ChannelLogsPanel({ group, legIdx }: Props) {
   }
 
   useEffect(() => {
-    setData(null);
+    stickToBottomRef.current = true;
     void loadLogs();
     return () => request.current?.abort();
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -68,6 +70,13 @@ export function ChannelLogsPanel({ group, legIdx }: Props) {
     if (!kw) return data.lines;
     return data.lines.filter((l) => l.text.toLowerCase().includes(kw) || l.level.includes(kw));
   }, [data, keyword]);
+
+  useEffect(() => {
+    const el = logBoxRef.current;
+    if (el && stickToBottomRef.current) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [filtered.length, data?.fetched_at]);
 
   async function copyLogs() {
     if (filtered.length === 0) return;
@@ -138,7 +147,14 @@ export function ChannelLogsPanel({ group, legIdx }: Props) {
         </div>
       )}
 
-      <div className="max-h-[460px] overflow-y-auto bg-[#0B0D10] p-3 font-mono text-[11.5px] leading-relaxed">
+      <div
+        ref={logBoxRef}
+        onScroll={(e) => {
+          const el = e.currentTarget;
+          stickToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 48;
+        }}
+        className="max-h-[460px] overflow-y-auto bg-[#0B0D10] p-3 font-mono text-[11.5px] leading-relaxed"
+      >
         {loading && !data ? (
           <div className="py-6 text-center text-[#757E8F]">正在读取通道通信记录...</div>
         ) : filtered.length === 0 ? (

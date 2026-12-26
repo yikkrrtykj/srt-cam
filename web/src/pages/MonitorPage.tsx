@@ -28,7 +28,7 @@ import {
 } from "@/api";
 import { RouteThumbnail } from "@/components/RouteThumbnail";
 import { LiveRouteSummary, WallDualTelemetry, wallGroupStatus, wallPreviewLeg, wallRouteTelemetry, wallRoutes, type WallPreview } from "@/components/WallDualTelemetry";
-import { StreamOverview } from "@/components/BroadcastStatistics";
+import { StreamOverview } from "@/components/StreamOverview";
 const TelemetryChartsAndStats = lazy(() => import("@/components/TelemetryChartsAndStats").then((m) => ({ default: m.TelemetryChartsAndStats })));
 const DiagnosisPanel = lazy(() => import("@/components/DiagnosisPanel").then((m) => ({ default: m.DiagnosisPanel })));
 const ChannelLogsPanel = lazy(() => import("@/components/ChannelLogsPanel").then((m) => ({ default: m.ChannelLogsPanel })));
@@ -54,6 +54,7 @@ interface Props {
   selectedGroupId: string;
   onSelectGroupId: (id: string) => void;
   initialSubTab?: SubTab;
+  deepLinkSeq?: number;
   cleanView: boolean;
   onToggleCleanView: (on: boolean) => void;
   wallFullscreen: boolean;
@@ -104,6 +105,7 @@ export function MonitorPage({
   selectedGroupId,
   onSelectGroupId,
   initialSubTab = "realtime",
+  deepLinkSeq = 0,
   cleanView,
   onToggleCleanView,
   wallFullscreen,
@@ -143,6 +145,13 @@ export function MonitorPage({
   }, [initialSubTab]);
 
   useEffect(() => {
+    if (deepLinkSeq > 0) {
+      setViewMode("workbench");
+      setSubTab("diagnosis");
+    }
+  }, [deepLinkSeq]);
+
+  useEffect(() => {
     try {
       localStorage.setItem("srt_cam_monitor_view", viewMode);
     } catch {
@@ -160,9 +169,10 @@ export function MonitorPage({
     const primary = routes && wallRouteTelemetry(routes.primary, group, liveUnavailable, highRttMs);
     const backup = routes && wallRouteTelemetry(routes.backup, group, liveUnavailable, highRttMs);
     const single = !routes && displayLegOf(group);
-    const readings = primary && backup ? [primary, backup] : single ?
-      [wallRouteTelemetry(single, group, liveUnavailable, highRttMs)] : [];
-    const status = wallGroupStatus(group, readings[0], readings[1]);
+    const readings = primary && backup ? [primary, backup] :
+      group.legs.length > 1 ? group.legs.map((l) => wallRouteTelemetry(l, group, liveUnavailable, highRttMs)) :
+      single ? [wallRouteTelemetry(single, group, liveUnavailable, highRttMs)] : [];
+    const status = wallGroupStatus(group, primary ?? readings[0], backup ?? (routes ? readings[1] : undefined));
     return [group.id, { routes, primary, backup, readings, status }] as const;
   })), [overview.groups, liveUnavailable, highRttMs]);
 
@@ -212,9 +222,15 @@ export function MonitorPage({
   }, [overview.groups, filter, search, alertGroups]);
 
   const activeGroup = useMemo(() => {
-    if (filtered.length === 0) return overview.groups[0] ?? null;
+    if (selectedGroupId) {
+      const explicit = overview.groups.find((g) => g.id === selectedGroupId);
+      if (explicit && (filtered.some((g) => g.id === selectedGroupId) || (!search.trim() && filter === "alerts"))) {
+        return explicit;
+      }
+    }
+    if (filtered.length === 0) return null;
     return filtered.find((g) => g.id === selectedGroupId) ?? filtered[0];
-  }, [filtered, overview.groups, selectedGroupId]);
+  }, [filtered, overview.groups, selectedGroupId, search, filter]);
 
   useEffect(() => {
     setLegIdx(0);
@@ -280,30 +296,6 @@ export function MonitorPage({
     setViewMode("workbench");
   }
 
-
-  // Fullscreen evidence snapshot mode
-  if (cleanView && activeGroup) {
-    return (
-      <div className="p-4 max-w-[1600px] mx-auto">
-        <DiagnosisPanel
-          group={activeGroup}
-          liveUnavailable={liveUnavailable}
-          highRttMs={highRttMs}
-          cleanView
-          onToggleCleanView={onToggleCleanView}
-          onRestartLeg={(leg) =>
-            setRestartTarget({
-              nodeId: leg.node_id,
-              nodeName: leg.node_name,
-              channelId: leg.channel_id,
-              signalName: activeGroup.name,
-            })
-          }
-        />
-      </div>
-    );
-  }
-
   const venueName = overview.sites.venue || "现场";
   const hubName = overview.sites.hub || "制作中心";
 
@@ -331,8 +323,8 @@ export function MonitorPage({
   return (
     <div
       className={cn(
-        "flex flex-col overflow-hidden",
-        isTvWall ? "h-screen w-screen bg-[#08090B]" : "h-[calc(100vh-48px)]"
+        "flex flex-col",
+        cleanView ? "min-h-0" : isTvWall ? "h-screen w-screen overflow-hidden bg-[#08090B]" : "flex-1 min-h-0 overflow-hidden"
       )}
     >
       {/* Subtle Hover-Reveal Exit Pill in TV Wall Fullscreen Mode */}
@@ -357,8 +349,8 @@ export function MonitorPage({
         </div>
       )}
 
-      {/* Compact Broadcast Control Toolbar (Hidden in TV Wall Fullscreen) */}
-      {!isTvWall && (
+      {/* Compact Broadcast Control Toolbar (Hidden in TV Wall Fullscreen and Clean Snapshot) */}
+      {!isTvWall && !cleanView && (
         <div
           data-testid="monitor-toolbar"
           className="shrink-0 flex flex-wrap items-center justify-between gap-2.5 border-b border-[#1E222B] bg-[#0E1014] px-4 py-2"
@@ -489,12 +481,13 @@ export function MonitorPage({
             </p>
           </div>
         </div>
-      ) : viewMode === "workbench" ? (
+      ) : viewMode === "workbench" || cleanView ? (
         /* ================================================================
            WORKBENCH: MASTER-DETAIL DIAGNOSTICS & LIVE TELEMETRY
            ================================================================ */
-        <div className="flex min-h-0 flex-1 flex-col overflow-hidden md:flex-row">
+        <div className={cn("flex min-h-0 flex-1 flex-col md:flex-row", cleanView ? "p-4 max-w-[1600px] mx-auto w-full" : "overflow-hidden")}>
           {/* Left Signal List Sidebar */}
+          {!cleanView && (
           <aside className="flex min-h-0 w-full shrink-0 flex-col border-b border-[#1E222B] bg-[#0D0F12] md:w-52 md:border-r md:border-b-0 xl:w-[238px]">
             <div className="flex items-center justify-between px-3 py-2 text-[11px] text-[#6B7485] border-b border-[#191D25]">
               <span>信号列表 ({filtered.length})</span>
@@ -508,9 +501,10 @@ export function MonitorPage({
                   const leg = displayLegOf(g);
                   const st = wallStatus.get(g.id)?.status ?? groupStatusMeta(g);
                   const selected = activeGroup?.id === g.id;
-                  const s = leg?.sample;
-                  const isFlowing = g.enabled && !!leg?.node_online && (s?.src_mbps ?? 0) >= 0.1;
-                  const fps = formatVideoFps(leg);
+                  const mbps = leg && !liveUnavailable ? currentBitrate(leg, true) : null;
+                  const rtt = leg && !liveUnavailable ? currentRTT(leg, true) : null;
+                  const isFlowing = g.enabled && mbps != null && mbps >= 0.1;
+                  const fps = formatVideoFps(liveUnavailable ? undefined : leg);
                   return (
                     <button
                       key={g.id}
@@ -523,7 +517,7 @@ export function MonitorPage({
                           : "border-transparent bg-transparent hover:bg-[#14171D]"
                       )}
                     >
-                      {leg && <RouteThumbnail leg={leg} label={g.name} variant="mini" />}
+                      {leg && <RouteThumbnail leg={leg} label={g.name} variant="mini" liveUnavailable={liveUnavailable} />}
                       <div className="min-w-0 flex-1">
                         <div className="flex items-center gap-1.5">
                           <TallyDot tone={st.tone} />
@@ -538,12 +532,12 @@ export function MonitorPage({
                         </div>
                         <div className="tabular mt-0.5 truncate text-[11px] text-[#7C8596]">
                           {st.tone === "warn" || st.tone === "crit" ? (
-                            <span className="text-amber-300">{st.label}</span>
-                          ) : isFlowing && s ? (
+                            <span className={st.tone === "crit" ? "text-red-400" : "text-amber-300"}>{st.label}</span>
+                          ) : isFlowing && mbps != null ? (
                             <>
-                              {s.src_mbps.toFixed(1)} Mb/s
+                              {mbps.toFixed(1)} Mb/s
                               {fps.text !== "-" && fps.text !== "探测中" ? ` · ${fps.text}` : ""}
-                              {s.src_rtt_ms > 0 ? ` · ${s.src_rtt_ms.toFixed(0)}ms` : ""}
+                              {rtt != null ? ` · ${rtt.toFixed(0)}ms` : ""}
                             </>
                           ) : (
                             <span>{st.label}</span>
@@ -556,16 +550,22 @@ export function MonitorPage({
               )}
             </div>
           </aside>
+          )}
 
           {/* Right Focus Workspace */}
-          <div className="flex-1 min-w-0 overflow-y-auto p-2 lg:p-3 space-y-2 bg-[#0A0B0D]">
-            {activeGroup && activeLeg && activeStatus && (
+          <div className={cn("flex-1 min-w-0 space-y-2 bg-[#0A0B0D]", cleanView ? "" : "overflow-y-auto p-2 lg:p-3")}>
+            {!activeGroup || !activeLeg || !activeStatus ? (
+              <div className="flex h-full min-h-[240px] items-center justify-center rounded-lg border border-[#232730] bg-[#111316] p-8 text-center text-[12.5px] text-[#6B7485]">
+                无匹配信号，请调整搜索关键字或筛选条件
+              </div>
+            ) : (
               <>
                 {/* Signal Focus Header Card */}
+                {!cleanView && (
                 <div className="rounded-lg border border-[#232730] bg-[#111316] overflow-hidden">
                   <div className="p-3 flex flex-col lg:flex-row lg:items-center gap-3">
                     {/* 16:9 Preview Monitor */}
-                    <RouteThumbnail leg={activeLeg} label={activeGroup.name} variant="hero" />
+                    <RouteThumbnail leg={activeLeg} label={activeGroup.name} variant="hero" liveUnavailable={liveUnavailable} />
 
                     {/* Title + Big Tabular KPIs + Copyable URL Chips */}
                     <div className="flex-1 min-w-0 space-y-3">
@@ -741,14 +741,15 @@ export function MonitorPage({
                     </div>
                   </div>
                 </div>
+                )}
 
                 {/* Inline Workspace Body — ZERO Page Jumps */}
-                {subTab === "realtime" && activeReading && (
+                {!cleanView && subTab === "realtime" && activeReading && (
                   <LiveRouteSummary readings={activeReading.readings} selected={activeLeg}
                     onSelect={leg => setLegIdx(activeGroup.legs.indexOf(leg))} />
                 )}
                 <Suspense fallback={<div className="rounded-lg border border-[#232730] bg-[#111316] p-4 text-[12px] text-[#7C8596]">正在加载监看模块...</div>}>
-                  {(subTab === "realtime" || subTab === "technical" || subTab === "compare") && (
+                  {!cleanView && (subTab === "realtime" || subTab === "technical" || subTab === "compare") && (
                     <TelemetryChartsAndStats
                       group={activeGroup}
                       legIdx={legIdx}
@@ -758,12 +759,12 @@ export function MonitorPage({
                       onOpenHistory={() => setSubTab("diagnosis")}
                     />
                   )}
-                  {subTab === "diagnosis" && (
+                  {(subTab === "diagnosis" || cleanView) && (
                     <DiagnosisPanel
                       group={activeGroup}
                       liveUnavailable={liveUnavailable}
                       highRttMs={highRttMs}
-                      cleanView={false}
+                      cleanView={cleanView}
                       onToggleCleanView={onToggleCleanView}
                       onRestartLeg={(leg) =>
                         setRestartTarget({
@@ -775,7 +776,7 @@ export function MonitorPage({
                       }
                     />
                   )}
-                  {subTab === "logs" && (
+                  {!cleanView && subTab === "logs" && (
                     <ChannelLogsPanel group={activeGroup} legIdx={legIdx} />
                   )}
                 </Suspense>
@@ -878,6 +879,7 @@ export function MonitorPage({
                             leg={leg}
                             label={g.name}
                             variant="wall"
+                            liveUnavailable={liveUnavailable}
                             className={wallFitToViewport ? undefined : "md:aspect-video md:h-auto"}
                           />
                         )}

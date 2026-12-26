@@ -53,8 +53,8 @@ export function NodesPage({ nodes, onNodesChanged }: Props) {
       const [auditRes, cfgRes] = await Promise.all([api.auditLogs(), api.getNodesConfig()]);
       setAudits(auditRes.entries);
       setNodesCfg(cfgRes);
-    } catch {
-      // ignore
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "加载服务器配置失败");
     } finally {
       setLoading(false);
     }
@@ -93,7 +93,11 @@ export function NodesPage({ nodes, onNodesChanged }: Props) {
   }
 
   function openAddPeer() {
-    const nextIdx = (nodesCfg?.peers.length ?? 0) + 2;
+    const usedIds = new Set<string>(nodes.map((n) => n.node_id));
+    if (nodesCfg?.local.node_id) usedIds.add(nodesCfg.local.node_id);
+    for (const p of nodesCfg?.peers ?? []) usedIds.add(p.node_id);
+    let nextIdx = 2;
+    while (usedIds.has(`vps-${nextIdx}`)) nextIdx++;
     setEditingPeerId(null);
     setPeerNodeId(`vps-${nextIdx}`);
     setPeerName(`VPS-${nextIdx} (备节点)`);
@@ -139,6 +143,7 @@ export function NodesPage({ nodes, onNodesChanged }: Props) {
   }
 
   async function removePeer(nodeId: string) {
+    if (!window.confirm(`确认移除远端服务器 ${nodeId}？移除后将不再采集该节点遥测。`)) return;
     try {
       const updated = await api.deletePeerNode(nodeId);
       setNodesCfg(updated);
@@ -229,17 +234,21 @@ export function NodesPage({ nodes, onNodesChanged }: Props) {
                       </StatusBadge>
                     </td>
                     <td className="tabular px-3 py-2.5 text-[#D3D8E0]">
-                      {n.host.cpu_percent.toFixed(1)}% / {n.host.mem_percent.toFixed(1)}%
+                      {n.online ? `${n.host.cpu_percent.toFixed(1)}% / ${n.host.mem_percent.toFixed(1)}%` : "N/A"}
                     </td>
                     <td className="tabular px-3 py-2.5 text-[#D3D8E0]">
-                      {n.host.net_rx_mbps.toFixed(1)} / {n.host.net_tx_mbps.toFixed(1)} Mb/s
+                      {n.online ? `${n.host.net_rx_mbps.toFixed(1)} / ${n.host.net_tx_mbps.toFixed(1)} Mb/s` : "N/A"}
                     </td>
                     <td className="tabular px-3 py-2.5">
-                      <span
-                        className={n.host.udp_rcvbuf_errors > 0 ? "text-[#F87171]" : "text-[#4ADE80]"}
-                      >
-                        {n.host.udp_rcvbuf_errors} / {n.host.udp_in_errors}
-                      </span>
+                      {n.online ? (
+                        <span
+                          className={n.host.udp_rcvbuf_errors > 0 ? "text-[#F87171]" : "text-[#4ADE80]"}
+                        >
+                          {n.host.udp_rcvbuf_errors} / {n.host.udp_in_errors}
+                        </span>
+                      ) : (
+                        <span className="text-[#8B94A5]">N/A</span>
+                      )}
                     </td>
                     <td className="tabular px-3 py-2.5 text-[#8B94A5]">{formatTime(n.updated_at)}</td>
                     <td className="px-4 py-2.5 text-right whitespace-nowrap">
@@ -341,7 +350,7 @@ export function NodesPage({ nodes, onNodesChanged }: Props) {
       </section>
 
       {/* Dialog: Edit Local Node */}
-      <Dialog open={localDialogOpen} onOpenChange={setLocalDialogOpen}>
+      <Dialog open={localDialogOpen} onOpenChange={(open) => { if (!savingLocal) setLocalDialogOpen(open); }}>
         <DialogContent>
           <DialogHeader>
             <DialogTitle>编辑本机服务器信息 ({localId})</DialogTitle>
@@ -388,7 +397,7 @@ export function NodesPage({ nodes, onNodesChanged }: Props) {
       </Dialog>
 
       {/* Dialog: Add / Edit Remote Peer Server */}
-      <Dialog open={peerDialogOpen} onOpenChange={setPeerDialogOpen}>
+      <Dialog open={peerDialogOpen} onOpenChange={(open) => { if (!savingPeer) setPeerDialogOpen(open); }}>
         <DialogContent className="max-w-[580px]">
           <DialogHeader>
             <DialogTitle>{editingPeerId ? `编辑服务器 (${editingPeerId})` : "添加中转服务器"}</DialogTitle>
