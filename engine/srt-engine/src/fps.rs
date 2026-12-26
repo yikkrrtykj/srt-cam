@@ -53,7 +53,7 @@ pub struct FpsReader {
 
 impl FpsReader {
     pub fn fps(&self, now_ns: i64) -> f64 {
-        let last = self.shared.last_frame_ns.load(Ordering::Relaxed);
+        let last = self.shared.last_frame_ns.load(Ordering::Acquire);
         if last == 0 || now_ns.saturating_sub(last) > FPS_STALE_NS {
             return 0.0;
         }
@@ -162,6 +162,10 @@ impl TsFpsMeter {
             return;
         }
 
+        // Skip scrambled TS packets (transport_scrambling_control != 0).
+        if (pkt[3] & 0xC0) != 0 {
+            return;
+        }
         // Video PES start code: 00 00 01 E0..EF
         if pay[0] == 0x00 && pay[1] == 0x00 && pay[2] == 0x01 && (0xE0..=0xEF).contains(&pay[3]) {
             if self.video_pid == 0 {
@@ -170,7 +174,11 @@ impl TsFpsMeter {
             if pid == self.video_pid {
                 let mut pts = 0u64;
                 let mut has_pts = false;
-                if pay.len() >= 14 && (pay[7] & 0x80) != 0 {
+                if pay.len() >= 14
+                    && (pay[6] & 0xC0) == 0x80
+                    && (pay[7] & 0x80) != 0
+                    && pay[8] >= 5
+                {
                     pts = parse_pts(&pay[9..14]);
                     has_pts = true;
                     if self.has_last_pts && pts == self.last_pts {
@@ -409,7 +417,7 @@ impl TsFpsMeter {
         self.shared
             .fps_bits
             .store(rounded.to_bits(), Ordering::Relaxed);
-        self.shared.last_frame_ns.store(now_ns, Ordering::Relaxed);
+        self.shared.last_frame_ns.store(now_ns, Ordering::Release);
     }
 }
 

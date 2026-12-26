@@ -2,22 +2,39 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use srt_sys::*;
 
-use crate::config::{BondingMode, EgressMode, EngineConfig};
+use crate::config::{resolve_socket_addr, BondingMode, EgressMode, EngineConfig};
 use crate::fps::TsFpsMeter;
 use crate::http_api::{HttpApiDeps, HttpApiServer};
 use crate::latency::LatencyTracker;
 use crate::preview::PreviewHub;
-use crate::ring::{ReceiverState, RingQueue};
+use crate::ring::{InflightPacket, ReceiverState, RingQueue};
 use crate::srt::{
-    connect_live_caller, create_live_listener, ensure_srt_started, recv_msg_raw, send_msg_raw,
-    srt_version_string, state_raw, SessionMeta, SocketOpts, SrtEpoll, SrtSocket,
+    connect_live_caller_with_stable, connect_missing_group_members, create_live_listener,
+    ensure_srt_started, recv_msg_raw, send_msg_raw, srt_version_string, state_raw, SessionMeta,
+    SocketOpts, SrtEpoll, SrtSocket,
 };
-use crate::telemetry::{monotonic_now_ns, unix_now_sec, EngineTelemetry};
+use crate::telemetry::{collect_raw_leg_sample, monotonic_now_ns, EngineTelemetry};
 use crate::ts_cc::TsCcWriter;
+
+const LATENCY_BATCH_CAP: usize = 32;
+const BONDING_RECONNECT_INTERVAL: Duration = Duration::from_secs(3);
+
+struct WorkerAliveGuard {
+    shutdown: Arc<AtomicBool>,
+    telemetry: Arc<EngineTelemetry>,
+}
+
+impl Drop for WorkerAliveGuard {
+    fn drop(&mut self) {
+        if !self.shutdown.load(Ordering::Acquire) {
+            self.telemetry.set_workers_alive(false);
+        }
+    }
+}
 
 struct ShutdownWait {
     lock: Mutex<bool>,
@@ -80,6 +97,8 @@ fn accept_with_epoll(
         Err(err) => {
             if !err.is_timeout_or_wouldblock() {
                 ring.record_connect_error(format!("{role} accept failed: {err}"));
+                // Prevent 100% CPU busy-spin on level-triggered SRT_EPOLL_ERR.
+                thread::sleep(Duration::from_millis(25));
             }
             None
         }
@@ -97,6 +116,33 @@ fn prepare_session(
     let _ = sock.set_bool(SRTO_SNDSYN, true);
     sock.set_io_timeouts(200, 200);
     sock.inspect_session_meta(is_ingest, peer_hint, rcvbuf, sndbuf)
+}
+
+fn cleanup_partial_start(
+    shutdown: &AtomicBool,
+    shutdown_wait: &ShutdownWait,
+    ring: &RingQueue,
+    api_server: &mut HttpApiServer,
+    workers: &mut Vec<thread::JoinHandle<()>>,
+) {
+    shutdown.store(true, Ordering::Release);
+    shutdown_wait.notify();
+    ring.close();
+    api_server.stop();
+    for h in workers.drain(..) {
+        let _ = h.join();
+    }
+}
+
+fn resolve_caller_addrs(fallback: &[SocketAddr], specs: &[String]) -> Vec<SocketAddr> {
+    if specs.len() != fallback.len() {
+        return fallback.to_vec();
+    }
+    specs
+        .iter()
+        .zip(fallback.iter())
+        .map(|(spec, fb)| resolve_socket_addr(spec, "egress caller address", spec).unwrap_or(*fb))
+        .collect()
 }
 
 /// Running native point-to-point SRT media engine instance (1-in -> 1-out, zero local UDP hops).
@@ -130,27 +176,43 @@ impl EngineHandle {
         let active_ingest: Arc<RwLock<Option<SrtSocket>>> = Arc::new(RwLock::new(None));
         let active_egress: Arc<RwLock<Option<SrtSocket>>> = Arc::new(RwLock::new(None));
 
-        let base_opts = SocketOpts {
+        let ingest_opts = SocketOpts {
             rcvbuf_bytes: cfg.rcvbuf_bytes,
             sndbuf_bytes: cfg.sndbuf_bytes,
-            latency_ms: cfg.latency_ms,
-            passphrase: cfg.passphrase.clone(),
+            latency_ms: cfg.effective_ingest_latency_ms(),
+            passphrase: cfg.effective_ingest_passphrase().map(ToOwned::to_owned),
+            pbkeylen: cfg.pbkeylen,
+            streamid: None,
+            allow_group_connect: cfg.bonding_mode.allow_group_connect(),
+            rcv_timeout_ms: 200,
+            snd_timeout_ms: 200,
+        };
+        let egress_opts = SocketOpts {
+            rcvbuf_bytes: cfg.rcvbuf_bytes,
+            sndbuf_bytes: cfg.sndbuf_bytes,
+            latency_ms: cfg.effective_egress_latency_ms(),
+            passphrase: cfg.effective_egress_passphrase().map(ToOwned::to_owned),
             pbkeylen: cfg.pbkeylen,
             streamid: cfg.streamid.clone(),
             allow_group_connect: cfg.bonding_mode.allow_group_connect(),
             rcv_timeout_ms: 200,
             snd_timeout_ms: 200,
         };
+        let group_min_stable_ms = cfg.effective_group_min_stable_ms();
+
+        if let EgressMode::Caller(ref targets) = cfg.egress {
+            telemetry.set_expected_egress_members(targets.len());
+        }
 
         // 1. Bind ingest listener & register epoll synchronously before returning.
         let (ingest_listener, ingest_epoll, ingest_addr) =
-            bind_listener_with_epoll("ingest", cfg.ingest_listen, &base_opts)?;
+            bind_listener_with_epoll("ingest", cfg.ingest_listen, &ingest_opts)?;
         telemetry.set_src_buf(ingest_listener.inspect_buffers(cfg.rcvbuf_bytes, cfg.sndbuf_bytes));
 
         // 2. Bind egress listener & register epoll synchronously if running in Listener mode.
         let (egress_listener, egress_epoll, egress_listen_addr) = match &cfg.egress {
             EgressMode::Listener(addr) => {
-                let (ln, ep, bound) = bind_listener_with_epoll("egress", *addr, &base_opts)?;
+                let (ln, ep, bound) = bind_listener_with_epoll("egress", *addr, &egress_opts)?;
                 telemetry.set_dst_buf(ln.inspect_buffers(cfg.rcvbuf_bytes, cfg.sndbuf_bytes));
                 (Some(ln), Some(ep), Some(bound))
             }
@@ -158,7 +220,7 @@ impl EngineHandle {
         };
 
         // 3. Start loopback HTTP API server (/v1/stats, /v1/ts, /v1/healthz).
-        let api_server = HttpApiServer::start(
+        let mut api_server = HttpApiServer::start(
             cfg.api_listen,
             HttpApiDeps {
                 telemetry: Arc::clone(&telemetry),
@@ -176,7 +238,7 @@ impl EngineHandle {
         let mut workers = Vec::with_capacity(3);
 
         // 4. Spawn Ingest worker thread
-        {
+        let ingest_spawn = {
             let telemetry = Arc::clone(&telemetry);
             let ring = Arc::clone(&ring);
             let preview_hub = Arc::clone(&preview_hub);
@@ -184,9 +246,13 @@ impl EngineHandle {
             let active_ingest = Arc::clone(&active_ingest);
             let rcvbuf = cfg.rcvbuf_bytes;
             let sndbuf = cfg.sndbuf_bytes;
-            let h = thread::Builder::new()
+            thread::Builder::new()
                 .name("srt-ingest".to_string())
                 .spawn(move || {
+                    let _alive = WorkerAliveGuard {
+                        shutdown: Arc::clone(&shutdown),
+                        telemetry: Arc::clone(&telemetry),
+                    };
                     ingest_loop(
                         ingest_listener,
                         ingest_epoll,
@@ -201,12 +267,17 @@ impl EngineHandle {
                         shutdown,
                     );
                 })
-                .map_err(|e| format!("spawn ingest thread: {e}"))?;
-            workers.push(h);
+        };
+        match ingest_spawn {
+            Ok(h) => workers.push(h),
+            Err(e) => {
+                cleanup_partial_start(&shutdown, &shutdown_wait, &ring, &mut api_server, &mut workers);
+                return Err(format!("spawn ingest thread: {e}"));
+            }
         }
 
         // 5. Spawn Egress worker thread
-        {
+        let egress_spawn = {
             let telemetry = Arc::clone(&telemetry);
             let ring = Arc::clone(&ring);
             let latency = Arc::clone(&latency);
@@ -214,16 +285,23 @@ impl EngineHandle {
             let shutdown_wait = Arc::clone(&shutdown_wait);
             let active_egress = Arc::clone(&active_egress);
             let egress_mode = cfg.egress.clone();
+            let caller_specs = cfg.egress_caller_specs.clone();
             let bonding_mode = cfg.bonding_mode;
-            let opts = base_opts.clone();
-            let h = thread::Builder::new()
+            let opts = egress_opts;
+            thread::Builder::new()
                 .name("srt-egress".to_string())
                 .spawn(move || {
+                    let _alive = WorkerAliveGuard {
+                        shutdown: Arc::clone(&shutdown),
+                        telemetry: Arc::clone(&telemetry),
+                    };
                     egress_loop(
                         egress_listener,
                         egress_epoll,
                         egress_mode,
+                        caller_specs,
                         bonding_mode,
+                        group_min_stable_ms,
                         opts,
                         telemetry,
                         ring,
@@ -234,12 +312,17 @@ impl EngineHandle {
                         shutdown_wait,
                     );
                 })
-                .map_err(|e| format!("spawn egress thread: {e}"))?;
-            workers.push(h);
+        };
+        match egress_spawn {
+            Ok(h) => workers.push(h),
+            Err(e) => {
+                cleanup_partial_start(&shutdown, &shutdown_wait, &ring, &mut api_server, &mut workers);
+                return Err(format!("spawn egress thread: {e}"));
+            }
         }
 
         // 6. Spawn single-owner periodic native libsrt stats sampler thread
-        {
+        let stats_spawn = {
             let telemetry = Arc::clone(&telemetry);
             let ring = Arc::clone(&ring);
             let shutdown = Arc::clone(&shutdown);
@@ -247,9 +330,13 @@ impl EngineHandle {
             let active_ingest = Arc::clone(&active_ingest);
             let active_egress = Arc::clone(&active_egress);
             let interval = Duration::from_millis(cfg.stats_interval_ms.max(100));
-            let h = thread::Builder::new()
+            thread::Builder::new()
                 .name("srt-stats".to_string())
                 .spawn(move || {
+                    let _alive = WorkerAliveGuard {
+                        shutdown: Arc::clone(&shutdown),
+                        telemetry: Arc::clone(&telemetry),
+                    };
                     stats_loop(
                         interval,
                         telemetry,
@@ -260,8 +347,13 @@ impl EngineHandle {
                         shutdown_wait,
                     );
                 })
-                .map_err(|e| format!("spawn stats thread: {e}"))?;
-            workers.push(h);
+        };
+        match stats_spawn {
+            Ok(h) => workers.push(h),
+            Err(e) => {
+                cleanup_partial_start(&shutdown, &shutdown_wait, &ring, &mut api_server, &mut workers);
+                return Err(format!("spawn stats thread: {e}"));
+            }
         }
 
         Ok(Self {
@@ -292,8 +384,12 @@ impl EngineHandle {
         self.telemetry.instance_id()
     }
 
+    pub fn workers_alive(&self) -> bool {
+        !self.workers.is_empty() && self.workers.iter().all(|h| !h.is_finished())
+    }
+
     pub fn stop(&mut self) {
-        self.shutdown.store(true, Ordering::Relaxed);
+        self.shutdown.store(true, Ordering::Release);
         self.shutdown_wait.notify();
         self.ring.close();
         self.api_server.stop();
@@ -325,7 +421,7 @@ fn ingest_loop(
 ) {
     let mut recv_buf = ring.take_buf();
 
-    while !shutdown.load(Ordering::Relaxed) {
+    while !shutdown.load(Ordering::Acquire) {
         let Some((sock, peer_opt)) = accept_with_epoll(&listener, &epoll, "ingest", &ring) else {
             continue;
         };
@@ -369,7 +465,7 @@ fn ingest_loop(
         ingest_ts.reset_session();
         let mut last_activity_ns: i64 = 0;
 
-        while !shutdown.load(Ordering::Relaxed) {
+        while !shutdown.load(Ordering::Acquire) {
             match recv_msg_raw(raw_fd, &mut recv_buf) {
                 Ok(0) => continue,
                 Ok(n) => {
@@ -377,7 +473,7 @@ fn ingest_loop(
                     let payload = &recv_buf[..n];
                     ingest_ts.observe_with(payload, |pkt| fps_meter.observe_ts_packet(pkt, rx_ns));
                     if last_activity_ns == 0 || rx_ns.saturating_sub(last_activity_ns) >= 250_000_000 {
-                        telemetry.mark_ingest_activity(unix_now_sec());
+                        telemetry.mark_ingest_activity_mono(rx_ns);
                         last_activity_ns = rx_ns;
                     }
 
@@ -402,8 +498,9 @@ fn ingest_loop(
         }
 
         let finished_sock = active_ingest.write().unwrap().take();
+        let final_raw = finished_sock.as_ref().map(collect_raw_leg_sample);
         let (app_rx_bytes, _) = ring.rx_tx_bytes();
-        telemetry.on_ingest_disconnected(finished_sock.as_ref(), app_rx_bytes);
+        telemetry.on_ingest_disconnected(final_raw.as_ref(), app_rx_bytes);
         drop(finished_sock);
         fps_meter.reset();
         ingest_ts.reset_session();
@@ -416,7 +513,9 @@ fn egress_loop(
     listener_opt: Option<SrtSocket>,
     epoll_opt: Option<SrtEpoll>,
     mode: EgressMode,
+    caller_specs: Vec<String>,
     bonding_mode: BondingMode,
+    group_min_stable_ms: i32,
     opts: SocketOpts,
     telemetry: Arc<EngineTelemetry>,
     ring: Arc<RingQueue>,
@@ -432,7 +531,7 @@ fn egress_loop(
                 return;
             };
 
-            while !shutdown.load(Ordering::Relaxed) {
+            while !shutdown.load(Ordering::Acquire) {
                 let Some((sock, peer_opt)) = accept_with_epoll(&listener, &epoll, "egress", &ring)
                 else {
                     continue;
@@ -440,6 +539,7 @@ fn egress_loop(
                 run_egress_session(
                     sock,
                     peer_opt.map(|a| a.ip().to_string()),
+                    None,
                     &opts,
                     &telemetry,
                     &ring,
@@ -452,14 +552,26 @@ fn egress_loop(
         }
         EgressMode::Caller(targets) => {
             let mut backoff_ms = 300u64;
-            while !shutdown.load(Ordering::Relaxed) {
-                match connect_live_caller(&targets, bonding_mode, &opts) {
+            while !shutdown.load(Ordering::Acquire) {
+                let resolved = resolve_caller_addrs(&targets, &caller_specs);
+                match connect_live_caller_with_stable(
+                    &resolved,
+                    bonding_mode,
+                    &opts,
+                    group_min_stable_ms,
+                ) {
                     Ok(sock) => {
                         backoff_ms = 300;
-                        let peer_hint = targets.first().map(|a| a.ip().to_string());
+                        let peer_hint = resolved.first().map(|a| a.ip().to_string());
+                        let reconnect_ctx = if sock.is_group() && targets.len() > 1 {
+                            Some((targets.as_slice(), caller_specs.as_slice()))
+                        } else {
+                            None
+                        };
                         run_egress_session(
                             sock,
                             peer_hint,
+                            reconnect_ctx,
                             &opts,
                             &telemetry,
                             &ring,
@@ -483,10 +595,90 @@ fn egress_loop(
     }
 }
 
+fn try_reconnect_missing_members(
+    active_egress: &Arc<RwLock<Option<SrtSocket>>>,
+    fallback: &[SocketAddr],
+    specs: &[String],
+    opts: &SocketOpts,
+    in_flight: &Arc<AtomicBool>,
+    shutdown: &Arc<AtomicBool>,
+) {
+    if in_flight.load(Ordering::Acquire) || shutdown.load(Ordering::Acquire) {
+        return;
+    }
+    let missing = {
+        let guard = active_egress.read().unwrap();
+        let Some(sock) = guard.as_ref() else {
+            return;
+        };
+        if !sock.is_group() {
+            return;
+        }
+        let Ok(members) = sock.group_data() else {
+            return;
+        };
+        let resolved = resolve_caller_addrs(fallback, specs);
+        let mut missing: Vec<(SocketAddr, u16)> = Vec::new();
+        for (idx, addr) in resolved.iter().enumerate() {
+            let present = members.iter().any(|m| {
+                m.peer_addr == Some(*addr)
+                    && matches!(
+                        m.member_state,
+                        SRT_GST_RUNNING | SRT_GST_IDLE | SRT_GST_PENDING
+                    )
+            });
+            if !present {
+                missing.push((*addr, (resolved.len() - idx) as u16));
+            }
+        }
+        missing
+    };
+    if missing.is_empty() || in_flight.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let active_egress = Arc::clone(active_egress);
+    let opts = opts.clone();
+    let thread_in_flight = Arc::clone(in_flight);
+    let thread_shutdown = Arc::clone(shutdown);
+    if thread::Builder::new()
+        .name("srt-bond-reconn".to_string())
+        .spawn(move || {
+            if !thread_shutdown.load(Ordering::Acquire) {
+                let guard = active_egress.read().unwrap();
+                if !thread_shutdown.load(Ordering::Acquire) {
+                    if let Some(sock) = guard.as_ref() {
+                        if sock.is_group() {
+                            if let Err(err) =
+                                connect_missing_group_members(sock.raw(), &missing, &opts)
+                            {
+                                eprintln!(
+                                    "[srt-engine] bonding egress member reconnect failed ({} missing): {err}",
+                                    missing.len()
+                                );
+                            } else {
+                                eprintln!(
+                                    "[srt-engine] bonding egress initiated reconnect for {} missing member(s)",
+                                    missing.len()
+                                );
+                            }
+                        }
+                    }
+                }
+                drop(guard);
+            }
+            thread_in_flight.store(false, Ordering::Release);
+        })
+        .is_err()
+    {
+        in_flight.store(false, Ordering::Release);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_egress_session(
     sock: SrtSocket,
     peer_hint: Option<String>,
+    reconnect_ctx: Option<(&[SocketAddr], &[String])>,
     opts: &SocketOpts,
     telemetry: &Arc<EngineTelemetry>,
     ring: &Arc<RingQueue>,
@@ -534,13 +726,42 @@ fn run_egress_session(
     }
     ring.set_receiver_state(ReceiverState::Connected);
 
+    let mut lat_batch: Vec<(i64, i64, i64, Option<i64>)> = Vec::with_capacity(LATENCY_BATCH_CAP);
+    let mut last_send_err_log: Option<Instant> = None;
+    let mut last_member_check = Instant::now();
+    let reconnect_in_flight = Arc::new(AtomicBool::new(false));
+
     if state_raw(raw_fd) < SRTS_BROKEN {
-        while !shutdown.load(Ordering::Relaxed) {
-            let Some(inflight) = ring.pop_for_send(Duration::from_millis(150)) else {
-                if state_raw(raw_fd) >= SRTS_BROKEN {
-                    break;
+        let mut pending_inflight: Option<InflightPacket<'_>> = None;
+        while !shutdown.load(Ordering::Acquire) {
+            if let Some((fallback, specs)) = reconnect_ctx {
+                if last_member_check.elapsed() >= BONDING_RECONNECT_INTERVAL {
+                    try_reconnect_missing_members(
+                        active_egress,
+                        fallback,
+                        specs,
+                        opts,
+                        &reconnect_in_flight,
+                        shutdown,
+                    );
+                    last_member_check = Instant::now();
                 }
-                continue;
+            }
+            let inflight = match pending_inflight.take() {
+                Some(p) => p,
+                None => match ring.pop_for_send(Duration::from_millis(150)) {
+                    Some(p) => p,
+                    None => {
+                        if !lat_batch.is_empty() {
+                            latency.record_batch(&lat_batch);
+                            lat_batch.clear();
+                        }
+                        if state_raw(raw_fd) >= SRTS_BROKEN {
+                            break;
+                        }
+                        continue;
+                    }
+                },
             };
             let send_start_ns = monotonic_now_ns();
             let queue_wait_ns = send_start_ns.saturating_sub(inflight.enqueued_ns());
@@ -552,13 +773,27 @@ fn run_egress_session(
                     let send_done_ns = monotonic_now_ns();
                     // Inspect MPEG-TS continuity only on messages successfully submitted to egress libsrt.
                     egress_ts.observe(inflight.payload());
-                    inflight.complete_tx_ok();
-                    latency.record_tx_ok_at(
+                    lat_batch.push((
                         send_done_ns,
                         queue_wait_ns,
                         send_done_ns.saturating_sub(send_start_ns),
-                        send_done_ns.saturating_sub(rx_ns),
-                    );
+                        Some(send_done_ns.saturating_sub(rx_ns)),
+                    ));
+                    if lat_batch.len() >= LATENCY_BATCH_CAP {
+                        latency.record_batch(&lat_batch);
+                        lat_batch.clear();
+                    }
+                    // Single-lock settle + recycle + pop next packet.
+                    pending_inflight = ring.settle_ok_and_pop_next(inflight, Duration::from_millis(150));
+                    if pending_inflight.is_none() {
+                        if !lat_batch.is_empty() {
+                            latency.record_batch(&lat_batch);
+                            lat_batch.clear();
+                        }
+                        if state_raw(raw_fd) >= SRTS_BROKEN {
+                            break;
+                        }
+                    }
                 }
                 Err(err) => {
                     let send_done_ns = monotonic_now_ns();
@@ -566,13 +801,24 @@ fn run_egress_session(
                     let err_str = err.to_string();
                     if fatal {
                         eprintln!("[srt-engine] egress session ended: {err_str}");
+                    } else if last_send_err_log
+                        .map(|t| t.elapsed() >= Duration::from_secs(5))
+                        .unwrap_or(true)
+                    {
+                        eprintln!("[srt-engine] egress send error: {err_str}");
+                        last_send_err_log = Some(Instant::now());
                     }
                     inflight.complete_tx_failed(err_str);
-                    latency.record_tx_attempt_at(
+                    lat_batch.push((
                         send_done_ns,
                         queue_wait_ns,
                         send_done_ns.saturating_sub(send_start_ns),
-                    );
+                        None,
+                    ));
+                    if fatal || lat_batch.len() >= LATENCY_BATCH_CAP {
+                        latency.record_batch(&lat_batch);
+                        lat_batch.clear();
+                    }
                     if fatal {
                         break;
                     }
@@ -581,10 +827,16 @@ fn run_egress_session(
         }
     }
 
+    if !lat_batch.is_empty() {
+        latency.record_batch(&lat_batch);
+        lat_batch.clear();
+    }
+
     ring.set_receiver_state(ReceiverState::Waiting);
     let finished_sock = active_egress.write().unwrap().take();
+    let final_raw = finished_sock.as_ref().map(collect_raw_leg_sample);
     let (_, app_tx_bytes) = ring.rx_tx_bytes();
-    telemetry.on_egress_disconnected(finished_sock.as_ref(), app_tx_bytes);
+    telemetry.on_egress_disconnected(final_raw.as_ref(), app_tx_bytes);
     drop(finished_sock);
     egress_ts.reset_session();
     eprintln!("[srt-engine] egress disconnected");
@@ -599,16 +851,23 @@ fn stats_loop(
     shutdown: Arc<AtomicBool>,
     shutdown_wait: Arc<ShutdownWait>,
 ) {
-    while !shutdown.load(Ordering::Relaxed) {
-        if shutdown_wait.wait_timeout(interval) || shutdown.load(Ordering::Relaxed) {
+    while !shutdown.load(Ordering::Acquire) {
+        if shutdown_wait.wait_timeout(interval) || shutdown.load(Ordering::Acquire) {
             break;
         }
         let (app_rx_bytes, app_tx_bytes) = ring.rx_tx_bytes();
-        let in_guard = active_ingest.read().unwrap();
-        let out_guard = active_egress.read().unwrap();
-        telemetry.sample_tick(
-            in_guard.as_ref(),
-            out_guard.as_ref(),
+        // Collect native libsrt FFI stats outside telemetry.inner so /v1/stats never blocks behind FFI locks.
+        let ingest_raw = {
+            let in_guard = active_ingest.read().unwrap();
+            in_guard.as_ref().map(collect_raw_leg_sample)
+        };
+        let egress_raw = {
+            let out_guard = active_egress.read().unwrap();
+            out_guard.as_ref().map(collect_raw_leg_sample)
+        };
+        telemetry.apply_tick(
+            ingest_raw.as_ref(),
+            egress_raw.as_ref(),
             app_rx_bytes,
             app_tx_bytes,
         );
