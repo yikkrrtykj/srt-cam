@@ -57,7 +57,7 @@ func (h *HostCollector) Sample() model.HostSample {
 		if dt < 0.1 {
 			dt = 1.0
 		}
-		if total > h.lastCPUTot {
+		if total > h.lastCPUTot && idle >= h.lastCPUIdle {
 			dTotal := float64(total - h.lastCPUTot)
 			dIdle := float64(idle - h.lastCPUIdle)
 			pct := (1.0 - dIdle/dTotal) * 100.0
@@ -187,7 +187,13 @@ func readNetDevBytes() (rxTotal, txTotal uint64) {
 			continue
 		}
 		iface := strings.TrimSpace(line[:colon])
-		if iface == "lo" || strings.HasPrefix(iface, "docker") || strings.HasPrefix(iface, "veth") || strings.HasPrefix(iface, "br-") {
+		if iface == "lo" ||
+			strings.HasPrefix(iface, "docker") ||
+			strings.HasPrefix(iface, "veth") ||
+			strings.HasPrefix(iface, "br-") ||
+			strings.HasPrefix(iface, "tun") ||
+			strings.HasPrefix(iface, "wg") ||
+			strings.HasPrefix(iface, "tailscale") {
 			continue
 		}
 		fields := strings.Fields(line[colon+1:])

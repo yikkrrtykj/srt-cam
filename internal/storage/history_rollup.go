@@ -495,8 +495,10 @@ func (s *Store) writeHistoryBatch(ctx context.Context, key historyKey, first, la
 		return err
 	}
 	defer tx.Rollback()
-	var revision int64
-	if err := tx.QueryRowContext(ctx, historyRevisionSQL).Scan(&revision); err != nil {
+	const scopedStateSQL = `SELECT COUNT(*), COALESCE(MAX(rowid), 0) FROM channel_samples WHERE node_id = ? AND channel_id = ? AND ts BETWEEN ? AND ?`
+	var origFirst, origLast = first, last
+	var readCount, readMaxRowID int64
+	if err := tx.QueryRowContext(ctx, scopedStateSQL, key.node, key.channel, origFirst, origLast+bucket-1).Scan(&readCount, &readMaxRowID); err != nil {
 		return err
 	}
 	var existing []int64
@@ -561,11 +563,11 @@ func (s *Store) writeHistoryBatch(ctx context.Context, key historyKey, first, la
 		return err
 	}
 	defer w.Rollback()
-	var current int64
-	if err := w.QueryRowContext(ctx, historyRevisionSQL).Scan(&current); err != nil {
+	var curCount, curMaxRowID int64
+	if err := w.QueryRowContext(ctx, scopedStateSQL, key.node, key.channel, origFirst, origLast+bucket-1).Scan(&curCount, &curMaxRowID); err != nil {
 		return err
 	}
-	if current != revision {
+	if curCount != readCount || curMaxRowID != readMaxRowID {
 		return errHistoryChanged
 	}
 	stmt, err := w.PrepareContext(ctx, `INSERT OR REPLACE INTO history_rollup_v1

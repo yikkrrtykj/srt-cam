@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net"
 	"net/http"
 	"net/url"
 	"path"
@@ -112,6 +113,16 @@ type AlertConfigView struct {
 	Persistent bool                   `json:"persistent"`
 }
 
+// ThresholdConfigUpdate allows partial threshold updates while distinguishing omitted fields from explicit zeros.
+type ThresholdConfigUpdate struct {
+	MinFlowMbps       *float64 `json:"min_flow_mbps,omitempty"`
+	HighRTTMs         *float64 `json:"high_rtt_ms,omitempty"`
+	HighLossPerSample *int64   `json:"high_loss_per_sample,omitempty"`
+	HighRetrans       *int64   `json:"high_retrans,omitempty"`
+	HighNAKLost       *int64   `json:"high_nak_lost,omitempty"`
+	UDPBufDropTrigger *int64   `json:"udp_buf_drop_trigger,omitempty"`
+}
+
 // AlertConfigUpdate is the payload accepted by PUT /api/v1/alerts/config.
 type AlertConfigUpdate struct {
 	Feishu struct {
@@ -125,7 +136,7 @@ type AlertConfigUpdate struct {
 		WatchdogSec      int    `json:"watchdog_sec"`
 		DashboardBaseURL string `json:"dashboard_base_url"`
 	} `json:"feishu"`
-	Thresholds config.ThresholdConfig `json:"thresholds"`
+	Thresholds ThresholdConfigUpdate `json:"thresholds"`
 }
 
 // AlertConfigUpdateFunc persists and hot-reloads updated Feishu & threshold settings.
@@ -187,11 +198,12 @@ type Server struct {
 	refreshFn       func()
 	logsFn          LogsFunc
 	thumbnailFn     ThumbnailFunc
-	testFeishu      func(ctx context.Context) error
-	alertPersist    bool
-	onAlertConfigFn AlertConfigUpdateFunc
-	onNodesConfigFn NodesConfigUpdateFunc
-	staticFS        fs.FS
+	testFeishu               func(ctx context.Context) error
+	alertPersist             bool
+	allowLocalWebhookForTest bool
+	onAlertConfigFn          AlertConfigUpdateFunc
+	onNodesConfigFn          NodesConfigUpdateFunc
+	staticFS                 fs.FS
 
 	configMu      sync.Mutex
 	history       timelineReads[timelineKey, cluster.PeerTimelinePayload]
@@ -440,35 +452,39 @@ func BuildSignalGroupViews(sheet config.EventSheet, allNodes map[string]model.No
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 
-	// Health & Auth
+	// Health
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "node_id": s.cfg.NodeID})
 	})
-	mux.HandleFunc("GET /api/v1/auth/status", s.handleAuthStatus)
-	mux.HandleFunc("POST /api/v1/auth/login", s.handleLogin)
-	mux.HandleFunc("POST /api/v1/auth/logout", s.handleLogout)
+
+	// Browser / Operator APIs protected by Go stdlib CrossOriginProtection against cross-origin CSRF
+	apiMux := http.NewServeMux()
+	apiMux.HandleFunc("GET /api/v1/auth/status", s.handleAuthStatus)
+	apiMux.HandleFunc("POST /api/v1/auth/login", s.handleLogin)
+	apiMux.HandleFunc("POST /api/v1/auth/logout", s.handleLogout)
 
 	// Authenticated UI APIs
-	mux.HandleFunc("GET /api/v1/overview", s.withAuth(s.handleOverview))
-	mux.HandleFunc("GET /api/v1/stream", s.withAuth(s.handleSSE))
-	mux.HandleFunc("GET /api/v1/timeline/{groupID}", s.withAuth(s.handleTimeline))
-	mux.HandleFunc("GET /api/v1/events", s.withAuth(s.handleEvents))
-	mux.HandleFunc("GET /api/v1/event-sheet", s.withAuth(s.handleGetEventSheet))
-	mux.HandleFunc("PUT /api/v1/event-sheet", s.withAuth(s.handlePutEventSheet))
-	mux.HandleFunc("PATCH /api/v1/signal-groups/{groupID}/expected-active", s.withAuth(s.handleToggleExpectedActive))
-	mux.HandleFunc("PATCH /api/v1/signal-groups/{groupID}/enabled", s.withAuth(s.handleSetGroupEnabled))
-	mux.HandleFunc("POST /api/v1/signal-groups/{groupID}/stats-reset", s.withAuth(s.handleResetSignalStats))
-	mux.HandleFunc("POST /api/v1/channels/{nodeID}/{channelID}/restart", s.withAuth(s.handleRestartChannel))
-	mux.HandleFunc("GET /api/v1/channels/{nodeID}/{channelID}/logs", s.withAuth(s.handleChannelLogs))
-	mux.HandleFunc("GET /api/v1/channels/{nodeID}/{channelID}/thumbnail", s.withAuth(s.handleChannelThumbnail))
-	mux.HandleFunc("GET /api/v1/audit", s.withAuth(s.handleAudit))
-	mux.HandleFunc("GET /api/v1/alerts/config", s.withAuth(s.handleGetAlertConfig))
-	mux.HandleFunc("PUT /api/v1/alerts/config", s.withAuth(s.handlePutAlertConfig))
-	mux.HandleFunc("POST /api/v1/alerts/test", s.withAuth(s.handleTestAlert))
-	mux.HandleFunc("GET /api/v1/nodes/config", s.withAuth(s.handleGetNodesConfig))
-	mux.HandleFunc("PUT /api/v1/nodes/local", s.withAuth(s.handlePutLocalNode))
-	mux.HandleFunc("POST /api/v1/nodes/peers", s.withAuth(s.handleUpsertPeer))
-	mux.HandleFunc("DELETE /api/v1/nodes/peers/{nodeID}", s.withAuth(s.handleDeletePeer))
+	apiMux.HandleFunc("GET /api/v1/overview", s.withAuth(s.handleOverview))
+	apiMux.HandleFunc("GET /api/v1/stream", s.withAuth(s.handleSSE))
+	apiMux.HandleFunc("GET /api/v1/timeline/{groupID}", s.withAuth(s.handleTimeline))
+	apiMux.HandleFunc("GET /api/v1/events", s.withAuth(s.handleEvents))
+	apiMux.HandleFunc("GET /api/v1/event-sheet", s.withAuth(s.handleGetEventSheet))
+	apiMux.HandleFunc("PUT /api/v1/event-sheet", s.withAuth(s.handlePutEventSheet))
+	apiMux.HandleFunc("PATCH /api/v1/signal-groups/{groupID}/expected-active", s.withAuth(s.handleToggleExpectedActive))
+	apiMux.HandleFunc("PATCH /api/v1/signal-groups/{groupID}/enabled", s.withAuth(s.handleSetGroupEnabled))
+	apiMux.HandleFunc("POST /api/v1/signal-groups/{groupID}/stats-reset", s.withAuth(s.handleResetSignalStats))
+	apiMux.HandleFunc("POST /api/v1/channels/{nodeID}/{channelID}/restart", s.withAuth(s.handleRestartChannel))
+	apiMux.HandleFunc("GET /api/v1/channels/{nodeID}/{channelID}/logs", s.withAuth(s.handleChannelLogs))
+	apiMux.HandleFunc("GET /api/v1/channels/{nodeID}/{channelID}/thumbnail", s.withAuth(s.handleChannelThumbnail))
+	apiMux.HandleFunc("GET /api/v1/audit", s.withAuth(s.handleAudit))
+	apiMux.HandleFunc("GET /api/v1/alerts/config", s.withAuth(s.handleGetAlertConfig))
+	apiMux.HandleFunc("PUT /api/v1/alerts/config", s.withAuth(s.handlePutAlertConfig))
+	apiMux.HandleFunc("POST /api/v1/alerts/test", s.withAuth(s.handleTestAlert))
+	apiMux.HandleFunc("GET /api/v1/nodes/config", s.withAuth(s.handleGetNodesConfig))
+	apiMux.HandleFunc("PUT /api/v1/nodes/local", s.withAuth(s.handlePutLocalNode))
+	apiMux.HandleFunc("POST /api/v1/nodes/peers", s.withAuth(s.handleUpsertPeer))
+	apiMux.HandleFunc("DELETE /api/v1/nodes/peers/{nodeID}", s.withAuth(s.handleDeletePeer))
+	mux.Handle("/api/v1/", http.NewCrossOriginProtection().Handler(apiMux))
 
 	// Peer VPS Cluster APIs (Bearer cluster_token)
 	mux.HandleFunc("GET /api/peer/healthz", s.withClusterAuth(func(w http.ResponseWriter, r *http.Request) {
@@ -561,7 +577,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
-	s.authMgr.Logout(w)
+	s.authMgr.Logout(w, r)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -592,6 +608,7 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request, _ string) {
 		writeError(w, http.StatusInternalServerError, "streaming unsupported")
 		return
 	}
+	rc := http.NewResponseController(w)
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
@@ -609,6 +626,7 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request, _ string) {
 
 	// Send current snapshot immediately
 	initPayload, _ := s.overviewSnapshotJSON()
+	_ = rc.SetWriteDeadline(time.Now().Add(5 * time.Second))
 	if _, err := fmt.Fprintf(w, "event: overview\ndata: %s\n\n", initPayload); err != nil {
 		return
 	}
@@ -622,11 +640,13 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request, _ string) {
 		case <-r.Context().Done():
 			return
 		case data := <-ch:
+			_ = rc.SetWriteDeadline(time.Now().Add(5 * time.Second))
 			if _, err := fmt.Fprintf(w, "event: overview\ndata: %s\n\n", data); err != nil {
 				return
 			}
 			flusher.Flush()
 		case <-keepalive.C:
+			_ = rc.SetWriteDeadline(time.Now().Add(5 * time.Second))
 			if _, err := fmt.Fprint(w, ": ping\n\n"); err != nil {
 				return
 			}
@@ -646,6 +666,31 @@ func (s *Server) broadcastSSE(payload []byte) {
 	}
 }
 
+func (s *Server) clampTimelineWindow(fromTS, toTS int64) (int64, int64) {
+	if toTS < 0 {
+		toTS = 0
+	}
+	if fromTS < 0 {
+		fromTS = 0
+	}
+	if fromTS > toTS {
+		if toTS > 300 {
+			fromTS = toTS - 300
+		} else {
+			fromTS = 0
+		}
+	}
+	maxDays := s.cfg.RetentionDays + 2
+	if maxDays < 31 {
+		maxDays = 31
+	}
+	maxSpan := int64(maxDays) * 86400
+	if uint64(toTS)-uint64(fromTS) > uint64(maxSpan) {
+		fromTS = toTS - maxSpan
+	}
+	return fromTS, toTS
+}
+
 func (s *Server) handleTimeline(w http.ResponseWriter, r *http.Request, _ string) {
 	start := time.Now()
 	groupID := r.PathValue("groupID")
@@ -653,9 +698,7 @@ func (s *Server) handleTimeline(w http.ResponseWriter, r *http.Request, _ string
 	now := time.Now().Unix()
 	toTS := parseInt64Param(q, "to", now)
 	fromTS := parseInt64Param(q, "from", toTS-300) // default last 5 min
-	if fromTS > toTS {
-		fromTS = toTS - 300
-	}
+	fromTS, toTS = s.clampTimelineWindow(fromTS, toTS)
 
 	sheet := s.events.Get()
 	target := findSignalGroup(&sheet, groupID)
@@ -813,12 +856,21 @@ func (s *Server) handlePutEventSheet(w http.ResponseWriter, r *http.Request, use
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	cur := s.events.Get()
-	if err := config.ValidateEditLock(cur, next); err != nil {
-		writeError(w, http.StatusConflict, err.Error())
+	s.configMu.Lock()
+	var conflictErr error
+	_, err := s.events.Update(func(cur config.EventSheet) (config.EventSheet, error) {
+		if lerr := config.ValidateEditLock(cur, next); lerr != nil {
+			conflictErr = lerr
+			return cur, lerr
+		}
+		return next, nil
+	})
+	s.configMu.Unlock()
+	if conflictErr != nil {
+		writeError(w, http.StatusConflict, conflictErr.Error())
 		return
 	}
-	if err := s.events.Save(next); err != nil {
+	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -837,7 +889,17 @@ func (s *Server) handleToggleExpectedActive(w http.ResponseWriter, r *http.Reque
 		writeError(w, http.StatusBadRequest, "invalid json")
 		return
 	}
-	sheet, err := s.events.SetExpectedActive(groupID, body.ExpectedActive)
+	s.configMu.Lock()
+	sheet, err := s.events.Update(func(cur config.EventSheet) (config.EventSheet, error) {
+		for i := range cur.SignalGroups {
+			if cur.SignalGroups[i].ID == groupID {
+				cur.SignalGroups[i].ExpectedActive = body.ExpectedActive
+				return cur, nil
+			}
+		}
+		return cur, fmt.Errorf("signal group %q not found", groupID)
+	})
+	s.configMu.Unlock()
 	if err != nil {
 		writeError(w, http.StatusNotFound, err.Error())
 		return
@@ -858,6 +920,9 @@ func (s *Server) handleSetGroupEnabled(w http.ResponseWriter, r *http.Request, u
 		writeError(w, http.StatusBadRequest, "invalid json")
 		return
 	}
+
+	s.configMu.Lock()
+	defer s.configMu.Unlock()
 
 	cur := s.events.Get()
 	target := findSignalGroup(&cur, groupID)
@@ -910,7 +975,15 @@ func (s *Server) handleSetGroupEnabled(w http.ResponseWriter, r *http.Request, u
 		}
 	}
 
-	sheet, err := s.events.SetEnabled(groupID, body.Enabled)
+	sheet, err := s.events.Update(func(current config.EventSheet) (config.EventSheet, error) {
+		for i := range current.SignalGroups {
+			if current.SignalGroups[i].ID == groupID {
+				current.SignalGroups[i].Enabled = config.BoolPtr(body.Enabled)
+				return current, nil
+			}
+		}
+		return current, fmt.Errorf("signal group %q not found", groupID)
+	})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -933,18 +1006,21 @@ func (s *Server) handleSetGroupEnabled(w http.ResponseWriter, r *http.Request, u
 
 func (s *Server) handleResetSignalStats(w http.ResponseWriter, r *http.Request, user string) {
 	groupID := r.PathValue("groupID")
-	cur := s.events.Get()
-	target := findSignalGroup(&cur, groupID)
-	if target == nil {
-		writeError(w, http.StatusNotFound, "未找到该信号通道")
-		return
-	}
-
 	var body struct {
 		Clear bool `json:"clear"`
 	}
 	if err := decodeJSONBody(w, r, 1024, &body); err != nil && !errors.Is(err, io.EOF) {
 		writeError(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+
+	s.configMu.Lock()
+	defer s.configMu.Unlock()
+
+	cur := s.events.Get()
+	target := findSignalGroup(&cur, groupID)
+	if target == nil {
+		writeError(w, http.StatusNotFound, "未找到该信号通道")
 		return
 	}
 
@@ -962,7 +1038,9 @@ func (s *Server) handleResetSignalStats(w http.ResponseWriter, r *http.Request, 
 		const maxClockSkewMs int64 = 5000
 		const maxFutureLeadSec int64 = 2
 		s.mu.RLock()
-		for _, g := range s.overview.Groups {
+		groups := slices.Clone(s.overview.Groups)
+		s.mu.RUnlock()
+		for _, g := range groups {
 			if g.ID == groupID {
 				for _, leg := range g.Legs {
 					if leg.ClockSkewMs != nil && (*leg.ClockSkewMs >= maxClockSkewMs || *leg.ClockSkewMs <= -maxClockSkewMs) {
@@ -975,7 +1053,6 @@ func (s *Server) handleResetSignalStats(w http.ResponseWriter, r *http.Request, 
 				break
 			}
 		}
-		s.mu.RUnlock()
 		if s.store != nil {
 			if err := s.store.SetStatsReset(r.Context(), groupID, resetTS, user); err != nil {
 				writeError(w, http.StatusInternalServerError, err.Error())
@@ -995,10 +1072,14 @@ func (s *Server) handleResetSignalStats(w http.ResponseWriter, r *http.Request, 
 	} else {
 		s.statsResets[groupID] = resetTS
 	}
-	for i := range s.overview.Groups {
-		if s.overview.Groups[i].ID == groupID {
-			s.overview.Groups[i].StatsResetTS = resetTS
+	if len(s.overview.Groups) > 0 {
+		nextGroups := slices.Clone(s.overview.Groups)
+		for i := range nextGroups {
+			if nextGroups[i].ID == groupID {
+				nextGroups[i].StatsResetTS = resetTS
+			}
 		}
+		s.overview.Groups = nextGroups
 	}
 	if len(s.overview.Groups) > 0 || s.overview.UpdatedAt > 0 {
 		payload, marshalErr = json.Marshal(s.overview)
@@ -1029,9 +1110,30 @@ func (s *Server) handleResetSignalStats(w http.ResponseWriter, r *http.Request, 
 	})
 }
 
+func (s *Server) isConfiguredChannel(nodeID, channelID string) bool {
+	if nodeID == "" {
+		nodeID = s.cfg.NodeID
+	}
+	if channelID == "" {
+		return false
+	}
+	for _, group := range s.events.Get().SignalGroups {
+		for _, leg := range group.Legs {
+			if leg.NodeID == nodeID && leg.ChannelID == channelID {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (s *Server) handleRestartChannel(w http.ResponseWriter, r *http.Request, user string) {
 	nodeID := r.PathValue("nodeID")
 	channelID := r.PathValue("channelID")
+	if !s.isConfiguredChannel(nodeID, channelID) {
+		writeError(w, http.StatusNotFound, "未找到该已配置通道")
+		return
+	}
 	var body struct {
 		ConfirmChannelID string `json:"confirm_channel_id"`
 	}
@@ -1121,6 +1223,49 @@ func (s *Server) handleGetAlertConfig(w http.ResponseWriter, r *http.Request, _ 
 	writeJSON(w, http.StatusOK, view)
 }
 
+func isPublicIP(ip net.IP) bool {
+	if ip == nil || ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
+		return false
+	}
+	return true
+}
+
+func validateWebhookURL(raw string, allowLocal bool) error {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return errors.New("飞书 Webhook 地址格式无效")
+	}
+	if allowLocal {
+		if u.Scheme != "https" && u.Scheme != "http" {
+			return errors.New("飞书 Webhook 地址必须以 https:// 或 http:// 开头")
+		}
+		return nil
+	}
+	if u.Scheme != "https" {
+		return errors.New("飞书 Webhook 地址必须以 https:// 开头")
+	}
+	host := u.Hostname()
+	if host == "" {
+		return errors.New("飞书 Webhook 主机名无效")
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if !isPublicIP(ip) {
+			return errors.New("飞书 Webhook 地址不能指向内网、回环或保留 IP")
+		}
+		return nil
+	}
+	addrs, err := net.LookupIP(host)
+	if err != nil || len(addrs) == 0 {
+		return errors.New("飞书 Webhook 域名解析失败")
+	}
+	for _, ip := range addrs {
+		if !isPublicIP(ip) {
+			return errors.New("飞书 Webhook 域名解析结果包含内网或保留 IP")
+		}
+	}
+	return nil
+}
+
 func (s *Server) handlePutAlertConfig(w http.ResponseWriter, r *http.Request, user string) {
 	var body AlertConfigUpdate
 	if err := decodeJSONBody(w, r, 64<<10, &body); err != nil {
@@ -1134,14 +1279,15 @@ func (s *Server) handlePutAlertConfig(w http.ResponseWriter, r *http.Request, us
 	nextFeishu := s.cfg.Feishu
 	nextTh := s.cfg.Thresholds
 	onUpdate := s.onAlertConfigFn
+	allowLocal := s.allowLocalWebhookForTest
 	s.mu.RUnlock()
 
 	nextFeishu.Enabled = body.Feishu.Enabled
 	if body.Feishu.ClearWebhook {
 		nextFeishu.WebhookURL = ""
 	} else if u := strings.TrimSpace(body.Feishu.WebhookURL); u != "" {
-		if !strings.HasPrefix(u, "https://") && !strings.HasPrefix(u, "http://") {
-			writeError(w, http.StatusBadRequest, "飞书 Webhook 地址必须以 https:// 或 http:// 开头")
+		if err := validateWebhookURL(u, allowLocal); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
 		nextFeishu.WebhookURL = u
@@ -1179,23 +1325,47 @@ func (s *Server) handlePutAlertConfig(w http.ResponseWriter, r *http.Request, us
 		return
 	}
 
-	if body.Thresholds.MinFlowMbps > 0 {
-		nextTh.MinFlowMbps = body.Thresholds.MinFlowMbps
+	if body.Thresholds.MinFlowMbps != nil {
+		if *body.Thresholds.MinFlowMbps < 0 {
+			writeError(w, http.StatusBadRequest, "最小通流阈值不能为负数")
+			return
+		}
+		nextTh.MinFlowMbps = *body.Thresholds.MinFlowMbps
 	}
-	if body.Thresholds.HighRTTMs > 0 {
-		nextTh.HighRTTMs = body.Thresholds.HighRTTMs
+	if body.Thresholds.HighRTTMs != nil {
+		if *body.Thresholds.HighRTTMs < 0 {
+			writeError(w, http.StatusBadRequest, "高时延阈值不能为负数")
+			return
+		}
+		nextTh.HighRTTMs = *body.Thresholds.HighRTTMs
 	}
-	if body.Thresholds.HighLossPerSample >= 0 {
-		nextTh.HighLossPerSample = body.Thresholds.HighLossPerSample
+	if body.Thresholds.HighLossPerSample != nil {
+		if *body.Thresholds.HighLossPerSample < 0 {
+			writeError(w, http.StatusBadRequest, "丢包阈值不能为负数")
+			return
+		}
+		nextTh.HighLossPerSample = *body.Thresholds.HighLossPerSample
 	}
-	if body.Thresholds.HighRetrans >= 0 {
-		nextTh.HighRetrans = body.Thresholds.HighRetrans
+	if body.Thresholds.HighRetrans != nil {
+		if *body.Thresholds.HighRetrans < 0 {
+			writeError(w, http.StatusBadRequest, "重传阈值不能为负数")
+			return
+		}
+		nextTh.HighRetrans = *body.Thresholds.HighRetrans
 	}
-	if body.Thresholds.HighNAKLost >= 0 {
-		nextTh.HighNAKLost = body.Thresholds.HighNAKLost
+	if body.Thresholds.HighNAKLost != nil {
+		if *body.Thresholds.HighNAKLost < 0 {
+			writeError(w, http.StatusBadRequest, "NAK 阈值不能为负数")
+			return
+		}
+		nextTh.HighNAKLost = *body.Thresholds.HighNAKLost
 	}
-	if body.Thresholds.UDPBufDropTrigger >= 0 {
-		nextTh.UDPBufDropTrigger = body.Thresholds.UDPBufDropTrigger
+	if body.Thresholds.UDPBufDropTrigger != nil {
+		if *body.Thresholds.UDPBufDropTrigger < 0 {
+			writeError(w, http.StatusBadRequest, "UDP 缓冲溢出阈值不能为负数")
+			return
+		}
+		nextTh.UDPBufDropTrigger = *body.Thresholds.UDPBufDropTrigger
 	}
 
 	if onUpdate != nil {
@@ -1314,8 +1484,10 @@ func (s *Server) handlePutLocalNode(w http.ResponseWriter, r *http.Request, user
 		s.overview.Nodes = nodes
 	}
 	s.overviewJSON = nil
+	s.testFeishu = NewFeishuTestFunc(s.cfg)
 	view := s.buildNodesConfigViewLocked()
 	s.mu.Unlock()
+	s.triggerRefresh()
 
 	s.recordAudit(r.Context(), user, s.cfg.NodeID, "update_local_node", s.cfg.NodeID,
 		fmt.Sprintf("更新本机信息（名称=%s，机房=%s，IP=%s）", displayName, region, publicIP))
@@ -1398,8 +1570,10 @@ func (s *Server) handleUpsertPeer(w http.ResponseWriter, r *http.Request, user s
 
 	s.mu.Lock()
 	s.cfg.Peers = peers
+	s.overviewJSON = nil
 	view := s.buildNodesConfigViewLocked()
 	s.mu.Unlock()
+	s.triggerRefresh()
 
 	s.recordAudit(r.Context(), user, s.cfg.NodeID, "upsert_peer_node", nodeID,
 		fmt.Sprintf("保存远端服务器 %s (%s)", nodeID, apiURL))
@@ -1445,8 +1619,10 @@ func (s *Server) handleDeletePeer(w http.ResponseWriter, r *http.Request, user s
 
 	s.mu.Lock()
 	s.cfg.Peers = nextPeers
+	s.overviewJSON = nil
 	view := s.buildNodesConfigViewLocked()
 	s.mu.Unlock()
+	s.triggerRefresh()
 
 	s.recordAudit(r.Context(), user, s.cfg.NodeID, "delete_peer_node", nodeID,
 		fmt.Sprintf("移除远端服务器 %s", nodeID))
@@ -1467,6 +1643,7 @@ func (s *Server) handlePeerTimeline(w http.ResponseWriter, r *http.Request) {
 	now := time.Now().Unix()
 	toTS := parseInt64Param(q, "to", now)
 	fromTS := parseInt64Param(q, "from", toTS-300)
+	fromTS, toTS = s.clampTimelineWindow(fromTS, toTS)
 
 	data, err := s.readTimeline(r.Context(), timelineKey{s.cfg.NodeID, channelID, fromTS, toTS, 0})
 	if err != nil {
@@ -1547,12 +1724,8 @@ func (s *Server) allowPeerMediaControl(w http.ResponseWriter, r *http.Request, c
 		writeError(w, http.StatusBadRequest, "peer target node ID required")
 		return false
 	}
-	for _, group := range s.events.Get().SignalGroups {
-		for _, leg := range group.Legs {
-			if leg.NodeID == s.cfg.NodeID && leg.ChannelID == channelID {
-				return true
-			}
-		}
+	if s.isConfiguredChannel(s.cfg.NodeID, channelID) {
+		return true
 	}
 	writeError(w, http.StatusNotFound, "media channel not configured on this node")
 	return false
@@ -1561,6 +1734,10 @@ func (s *Server) allowPeerMediaControl(w http.ResponseWriter, r *http.Request, c
 func (s *Server) handleChannelLogs(w http.ResponseWriter, r *http.Request, _ string) {
 	nodeID := r.PathValue("nodeID")
 	channelID := r.PathValue("channelID")
+	if !s.isConfiguredChannel(nodeID, channelID) {
+		writeError(w, http.StatusNotFound, "未找到该已配置通道")
+		return
+	}
 	q := r.URL.Query()
 	sinceSec := int(parseInt64Param(q, "since", 1800))
 	tail := int(parseInt64Param(q, "tail", 300))
@@ -1615,6 +1792,9 @@ func (s *Server) handlePeerLogs(w http.ResponseWriter, r *http.Request) {
 	channelID := q.Get("channel_id")
 	if channelID == "" {
 		writeError(w, http.StatusBadRequest, "channel_id required")
+		return
+	}
+	if !s.allowPeerMediaControl(w, r, channelID) {
 		return
 	}
 	if s.logsFn == nil {

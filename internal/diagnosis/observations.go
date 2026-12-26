@@ -46,7 +46,11 @@ func DiagnoseSample(s *model.ChannelSample, host model.HostSample, cctx ChannelC
 	if s.AppSendErrs > 0 || s.AppConnectErrors > 0 || s.AppRxErrors > 0 {
 		mark("relay_io")
 	}
-	if s.QueueDropClasses != nil && s.QueueDropClasses.ConnectedPkts > 0 {
+	if s.QueueDropClasses != nil {
+		if s.QueueDropClasses.ConnectedPkts > 0 || s.QueueDropClasses.UnknownPkts > 0 {
+			mark("relay_queue")
+		}
+	} else if s.AppQueueDrops > 0 {
 		mark("relay_queue")
 	}
 	srcSeen, dstSeen := int64(0), int64(0)

@@ -93,19 +93,6 @@ func diagnoseChannel(
 		return model.FaultNoNativeStats, "none", tag + "出站协议统计暂不可用 · 媒体状态待确认"
 	}
 
-	// Host-level UDP buffer errors require channel-level evidence
-	// without corroborating channel-level evidence (loss, drop, buffer cap, or TS discontinuity).
-	channelHasUDPEvidence := sample.SrcLost > 0 ||
-		sample.SrcDropped > 0 ||
-		sample.DstDropped > 0 ||
-		sample.BufCapped ||
-		(sample.IngestTS != nil && sample.IngestTS.CCErrors > 0)
-	if hostUDPBufferExceeded(host, th) && channelHasUDPEvidence {
-		return model.FaultCloudUDPBufDrop, "cloud",
-			fmt.Sprintf("%s宿主机 UDP 缓冲溢出 (+%d) 且本通道出现丢包/限幅 · %s",
-				tag, host.UDPRcvbufErrors, sample.NodeID)
-	}
-
 	minFlow := th.MinFlowMbps
 	if minFlow <= 0 {
 		minFlow = 0.10
@@ -120,6 +107,19 @@ func diagnoseChannel(
 		}
 		return model.FaultUpstreamOffline, "upstream",
 			fmt.Sprintf("%s推流端无信号 (0.00 Mb/s) · 中转正常 · 请检查 %s", tag, srcName)
+	}
+
+	// Host-level UDP buffer errors require corroborating channel-level evidence
+	// on an active (non-idle) channel (loss, drop, buffer cap, or TS discontinuity).
+	channelHasUDPEvidence := sample.SrcLost > 0 ||
+		sample.SrcDropped > 0 ||
+		sample.DstDropped > 0 ||
+		sample.BufCapped ||
+		(sample.IngestTS != nil && sample.IngestTS.CCErrors > 0)
+	if hostUDPBufferExceeded(host, th) && channelHasUDPEvidence {
+		return model.FaultCloudUDPBufDrop, "cloud",
+			fmt.Sprintf("%s宿主机 UDP 缓冲溢出 (+%d) 且本通道出现丢包/限幅 · %s",
+				tag, host.UDPRcvbufErrors, sample.NodeID)
 	}
 
 	if upFlow && !downFlow && !sample.DstConnected {
@@ -167,21 +167,19 @@ func diagnoseChannel(
 	}
 
 	// 3b. SRT protocol / group-level degradation (under Bonding, SrcDropped/DstDropped are native group-level drops)
+	upRTTBad := th.HighRTTMs > 0 && sample.SrcRTTMs >= th.HighRTTMs
+	upLossBad := th.HighLossPerSample > 0 && sample.SrcLost >= th.HighLossPerSample
+	upRetransBad := th.HighRetrans > 0 && sample.SrcRetrans >= th.HighRetrans
 	upBufferExhausted := sample.SrcTSBPDMs > 0 && sample.SrcRTTMs*4 > sample.SrcTSBPDMs
-	upDegraded := sample.SrcRTTMs >= th.HighRTTMs ||
-		sample.SrcDropped > 0 ||
-		sample.SrcLost >= th.HighLossPerSample ||
-		sample.SrcRetrans >= th.HighRetrans ||
-		upBufferExhausted
+	upDegraded := upRTTBad || sample.SrcDropped > 0 || upLossBad || upRetransBad || upBufferExhausted
 
-	downDegraded := sample.DstRTTMs >= th.HighRTTMs ||
-		sample.DstDropped > 0 ||
-		sample.DstLost >= th.HighLossPerSample ||
-		sample.DstRetrans >= th.HighRetrans
+	downRTTBad := th.HighRTTMs > 0 && sample.DstRTTMs >= th.HighRTTMs
+	downLossBad := th.HighLossPerSample > 0 && sample.DstLost >= th.HighLossPerSample
+	downRetransBad := th.HighRetrans > 0 && sample.DstRetrans >= th.HighRetrans
+	downDegraded := downRTTBad || sample.DstDropped > 0 || downLossBad || downRetransBad
 
 	if upDegraded && !downDegraded {
-		if upBufferExhausted && sample.SrcDropped == 0 && sample.SrcRTTMs < th.HighRTTMs &&
-			sample.SrcLost < th.HighLossPerSample && sample.SrcRetrans < th.HighRetrans {
+		if upBufferExhausted && sample.SrcDropped == 0 && !upRTTBad && !upLossBad && !upRetransBad {
 			return model.FaultUpstreamDegraded, "upstream",
 				fmt.Sprintf("%s推流段延迟设置低于经验参考（4×RTT %.0fms 超过设定缓冲 %.0fms）· 出站未发现该类异常",
 					tag, sample.SrcRTTMs*4, sample.SrcTSBPDMs)
@@ -335,6 +333,9 @@ func EvaluateSignalGroup(
 			observations = append(observations, shortLegTag(leg)+" "+shortFault(leg))
 		}
 		for _, leg := range outageLegs {
+			observations = append(observations, shortLegTag(leg)+" "+shortFault(leg))
+		}
+		for _, leg := range degradedLegs {
 			observations = append(observations, shortLegTag(leg)+" "+shortFault(leg))
 		}
 		for _, leg := range healthyLegs {

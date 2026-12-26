@@ -10,7 +10,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"time"
 
@@ -199,8 +198,8 @@ func openStore(path string, warmHistory bool) (*Store, error) {
 			uriPath = "/" + uriPath
 		}
 		base := (&url.URL{Scheme: "file", Path: uriPath}).String()
-		writerDSN = base + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)"
-		readDSN = base + "?mode=ro&_pragma=busy_timeout(5000)"
+		writerDSN = base + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=journal_size_limit(67108864)&_pragma=cache_size(-16000)&_pragma=temp_store(MEMORY)"
+		readDSN = base + "?mode=ro&_pragma=busy_timeout(5000)&_pragma=cache_size(-16000)&_pragma=temp_store(MEMORY)"
 	}
 	db, err := sql.Open("sqlite", writerDSN)
 	if err != nil {
@@ -531,18 +530,25 @@ func timelineBucketWidth(fromTS, toTS int64, maxPoints int) int64 {
 	if maxPoints <= 0 {
 		maxPoints = 900
 	}
-	span := toTS - fromTS
+	if toTS <= fromTS {
+		return 1
+	}
+	span := uint64(toTS) - uint64(fromTS)
 	if span < 1 {
 		span = 1
 	}
-	bucket := int64(1)
-	if span > int64(maxPoints)*2 {
-		bucket = span / int64(maxPoints)
+	limit := uint64(maxPoints)
+	bucket := uint64(1)
+	if span > limit*2 {
+		bucket = span / limit
 		if bucket < 1 {
 			bucket = 1
 		}
 	}
-	return bucket
+	if bucket > math.MaxInt64 {
+		return math.MaxInt64
+	}
+	return int64(bucket)
 }
 
 type timelineReader interface {
@@ -740,6 +746,21 @@ func (s *Store) CloseFaultEvent(ctx context.Context, id, endTS int64) error {
 	return err
 }
 
+// UpdateFaultEventSeverity persists severity escalations on an open incident.
+func (s *Store) UpdateFaultEventSeverity(ctx context.Context, id int64, sev model.GroupSeverity, summary string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE fault_events SET severity = ?, summary = ? WHERE id = ? AND end_ts = 0`, string(sev), summary, id)
+	return err
+}
+
+// CloseOrphanFaultEvents closes any unclosed incidents left over from a previous daemon run.
+func (s *Store) CloseOrphanFaultEvents(ctx context.Context, endTS int64) (int64, error) {
+	res, err := s.db.ExecContext(ctx, `UPDATE fault_events SET end_ts = ? WHERE end_ts = 0`, endTS)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
 // QueryFaultEvents lists fault events overlapping [fromTS, toTS], optionally filtered by signalGroupID.
 func (s *Store) QueryFaultEvents(ctx context.Context, signalGroupID string, fromTS, toTS int64, limit int) ([]model.FaultEvent, error) {
 	if limit <= 0 {
@@ -840,14 +861,20 @@ func (s *Store) pruneBatched(ctx context.Context, query string, cutoffTS int64) 
 		if n < pruneBatchLimit {
 			return deleted, nil
 		}
-		// Yield between bounded batches so concurrent 2s InsertSamples writers can interleave.
-		runtime.Gosched()
+		// Yield briefly between bounded batches so concurrent 2s InsertSamples writers can interleave.
+		timer := time.NewTimer(10 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return deleted, ctx.Err()
+		case <-timer.C:
+		}
 	}
 }
 
 // PruneOlderThan deletes telemetry and closed events older than cutoffTS (e.g., 7 days ago)
 // in bounded batches so bulk cleanup never starves concurrent writes, cleans expired orphaned
-// rollup buckets on file-backed stores, and performs passive WAL/planner maintenance.
+// rollup buckets on file-backed stores, and performs WAL/planner maintenance.
 func (s *Store) PruneOlderThan(ctx context.Context, cutoffTS int64) (int64, error) {
 	var total int64
 	queries := []string{
@@ -876,7 +903,7 @@ func (s *Store) PruneOlderThan(ctx context.Context, cutoffTS int64) (int64, erro
 		}
 	}
 	if s.reader != s.db && (total > 0 || rollupsDeleted > 0) {
-		_, _ = s.db.ExecContext(ctx, "PRAGMA wal_checkpoint(PASSIVE)")
+		_, _ = s.db.ExecContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)")
 		_, _ = s.db.ExecContext(ctx, "PRAGMA optimize")
 	}
 	return total, nil

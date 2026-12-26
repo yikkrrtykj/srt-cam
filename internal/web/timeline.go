@@ -84,15 +84,17 @@ func (q *timelineReads[K, V]) read(ctx context.Context, key K, load func(context
 		q.active[key] = work
 		q.running++
 		go func() {
-			defer cancel()
+			defer func() {
+				cancel()
+				q.mu.Lock()
+				q.running--
+				if q.active[key] == work {
+					delete(q.active, key)
+				}
+				close(work.done)
+				q.mu.Unlock()
+			}()
 			work.data, work.err = load(shared)
-			q.mu.Lock()
-			q.running--
-			if q.active[key] == work {
-				delete(q.active, key)
-			}
-			close(work.done)
-			q.mu.Unlock()
 		}()
 	}
 	work.waiters++

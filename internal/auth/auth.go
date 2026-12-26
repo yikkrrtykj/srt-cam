@@ -26,6 +26,7 @@ const (
 	sessionTTL        = 24 * time.Hour
 	maxFailedAttempts = 5
 	lockoutDuration   = 5 * time.Minute
+	maxAttemptEntries = 4096
 )
 
 type attemptWindow struct {
@@ -40,6 +41,8 @@ type Manager struct {
 	cfg          config.AuthConfig
 	clusterToken string
 	secret       []byte
+	trustedNets  []net.IPNet
+	trustedIPs   []net.IP
 
 	mu       sync.Mutex
 	attempts map[string]*attemptWindow
@@ -53,10 +56,25 @@ func NewManager(cfg config.AuthConfig, clusterToken string) *Manager {
 		_, _ = rand.Read(buf)
 		sec = buf
 	}
+	var trustedNets []net.IPNet
+	var trustedIPs []net.IP
+	for _, entry := range cfg.TrustedProxies {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		if _, ipNet, err := net.ParseCIDR(entry); err == nil {
+			trustedNets = append(trustedNets, *ipNet)
+		} else if ip := net.ParseIP(entry); ip != nil {
+			trustedIPs = append(trustedIPs, ip)
+		}
+	}
 	return &Manager{
 		cfg:          cfg,
 		clusterToken: clusterToken,
 		secret:       sec,
+		trustedNets:  trustedNets,
+		trustedIPs:   trustedIPs,
 		attempts:     make(map[string]*attemptWindow),
 	}
 }
@@ -83,7 +101,7 @@ func (m *Manager) Login(w http.ResponseWriter, r *http.Request, username, passwo
 	if !m.IsAuthEnabled() {
 		return http.StatusOK, nil
 	}
-	ip := clientIP(r)
+	ip := m.clientIP(r)
 	if m.isLocked(ip) {
 		return http.StatusTooManyRequests, errors.New("登录失败次数过多，请 5 分钟后再试")
 	}
@@ -97,27 +115,26 @@ func (m *Manager) Login(w http.ResponseWriter, r *http.Request, username, passwo
 
 	m.clearFailures(ip)
 	token := m.signToken(username, time.Now().Add(sessionTTL).Unix())
-	isHTTPS := r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
 	http.SetCookie(w, &http.Cookie{
 		Name:     sessionCookieName,
 		Value:    token,
 		Path:     "/",
 		HttpOnly: true,
-		Secure:   m.cfg.CookieSecure && isHTTPS,
+		Secure:   m.cfg.CookieSecure && m.isHTTPS(r),
 		SameSite: http.SameSiteLaxMode,
 		MaxAge:   int(sessionTTL.Seconds()),
 	})
 	return http.StatusOK, nil
 }
 
-// Logout clears the session cookie.
-func (m *Manager) Logout(w http.ResponseWriter) {
+// Logout clears the session cookie, matching the request's transport security when behind HTTP/HTTPS.
+func (m *Manager) Logout(w http.ResponseWriter, r *http.Request) {
 	http.SetCookie(w, &http.Cookie{
 		Name:     sessionCookieName,
 		Value:    "",
 		Path:     "/",
 		HttpOnly: true,
-		Secure:   m.cfg.CookieSecure,
+		Secure:   m.cfg.CookieSecure && m.isHTTPS(r),
 		SameSite: http.SameSiteLaxMode,
 		MaxAge:   -1,
 	})
@@ -220,6 +237,19 @@ func (m *Manager) recordFailure(ip string) {
 	}
 	w, ok := m.attempts[ip]
 	if !ok || w.isExpired(now) {
+		if !ok && len(m.attempts) >= maxAttemptEntries {
+			var oldestKey string
+			var oldestTime time.Time
+			for k, v := range m.attempts {
+				if oldestKey == "" || v.lastFail.Before(oldestTime) {
+					oldestKey = k
+					oldestTime = v.lastFail
+				}
+			}
+			if oldestKey != "" {
+				delete(m.attempts, oldestKey)
+			}
+		}
 		w = &attemptWindow{}
 		m.attempts[ip] = w
 	}
@@ -236,16 +266,53 @@ func (m *Manager) clearFailures(ip string) {
 	delete(m.attempts, ip)
 }
 
-func clientIP(r *http.Request) string {
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		first := strings.TrimSpace(strings.Split(xff, ",")[0])
-		if first != "" {
-			return first
-		}
-	}
+func remoteHostIP(r *http.Request) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
 		return r.RemoteAddr
 	}
 	return host
+}
+
+func (m *Manager) isTrustedProxy(r *http.Request) bool {
+	ip := net.ParseIP(remoteHostIP(r))
+	if ip == nil {
+		return false
+	}
+	if ip.IsLoopback() {
+		return true
+	}
+	for _, tip := range m.trustedIPs {
+		if tip.Equal(ip) {
+			return true
+		}
+	}
+	for _, ipNet := range m.trustedNets {
+		if ipNet.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Manager) isHTTPS(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	if r.TLS != nil {
+		return true
+	}
+	return m.isTrustedProxy(r) && strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
+}
+
+func (m *Manager) clientIP(r *http.Request) string {
+	if m.isTrustedProxy(r) {
+		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+			first := strings.TrimSpace(strings.Split(xff, ",")[0])
+			if first != "" {
+				return first
+			}
+		}
+	}
+	return remoteHostIP(r)
 }
