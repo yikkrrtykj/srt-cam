@@ -38,11 +38,10 @@ type PeerTimelinePayload struct {
 
 // Manager polls arbitrary N peer VPS nodes and proxies timeline/restart calls cleanly.
 type Manager struct {
-	cfg            config.NodeConfig
-	httpClient     *http.Client
-	controlClient  *http.Client
-	timelineClient *http.Client
-	startedAt      time.Time
+	cfg           config.NodeConfig
+	httpClient    *http.Client
+	controlClient *http.Client
+	startedAt     time.Time
 
 	mu           sync.RWMutex
 	peerRevision uint64
@@ -56,14 +55,13 @@ func NewManager(cfg config.NodeConfig) *Manager {
 	tr.MaxIdleConnsPerHost = 16
 	noRedirect := func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	m := &Manager{
-		cfg:            cfg,
-		httpClient:     &http.Client{Timeout: 3 * time.Second, Transport: tr, CheckRedirect: noRedirect},
-		controlClient:  &http.Client{Timeout: 12 * time.Second, Transport: tr, CheckRedirect: noRedirect},
-		timelineClient: &http.Client{Timeout: 10 * time.Second, Transport: tr, CheckRedirect: noRedirect},
-		startedAt:      time.Now(),
-		peerRevision:   uint64(time.Now().UnixMilli()),
-		peers:          make(map[string]model.NodeLiveStatus),
-		demoStopped:    make(map[string]bool),
+		cfg:           cfg,
+		httpClient:    &http.Client{Timeout: 3 * time.Second, Transport: tr, CheckRedirect: noRedirect},
+		controlClient: &http.Client{Timeout: 12 * time.Second, Transport: tr, CheckRedirect: noRedirect},
+		startedAt:     time.Now(),
+		peerRevision:  uint64(time.Now().UnixMilli()),
+		peers:         make(map[string]model.NodeLiveStatus),
+		demoStopped:   make(map[string]bool),
 	}
 	for _, p := range cfg.Peers {
 		m.peers[p.NodeID] = model.NodeLiveStatus{
@@ -287,7 +285,7 @@ func (m *Manager) QueryPeerTimeline(ctx context.Context, nodeID, channelID strin
 	q.Set("from", strconv.FormatInt(fromTS, 10))
 	q.Set("to", strconv.FormatInt(toTS, 10))
 
-	resp, err := m.doPeerRequestWithClient(ctx, m.timelineClient, peer, http.MethodGet, "/api/peer/timeline?"+q.Encode(), nil)
+	resp, err := m.doPeerRequestWithClient(ctx, m.httpClient, peer, http.MethodGet, "/api/peer/timeline?"+q.Encode(), nil)
 	if err != nil {
 		return PeerTimelinePayload{}, err
 	}
