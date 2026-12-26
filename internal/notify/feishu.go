@@ -46,7 +46,12 @@ func NewWebhookSender(webhookURL, secret string) *WebhookSender {
 	return &WebhookSender{
 		webhookURL: webhookURL,
 		secret:     secret,
-		client:     &http.Client{Timeout: 5 * time.Second},
+		client: &http.Client{
+			Timeout: 5 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
 	}
 }
 
@@ -116,8 +121,26 @@ func (w *WebhookSender) Send(ctx context.Context, card FeishuCard) error {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		_ = resp.Body.Close()
 	}()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 16<<10))
 	if resp.StatusCode >= 300 {
 		return fmt.Errorf("feishu webhook HTTP %d", resp.StatusCode)
+	}
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) > 0 {
+		var apiResp struct {
+			Code       int    `json:"code"`
+			Msg        string `json:"msg"`
+			StatusCode int    `json:"StatusCode"`
+			StatusMsg  string `json:"StatusMessage"`
+		}
+		if err := json.Unmarshal(trimmed, &apiResp); err == nil {
+			if apiResp.Code != 0 {
+				return fmt.Errorf("feishu webhook code %d: %s", apiResp.Code, apiResp.Msg)
+			}
+			if apiResp.StatusCode != 0 {
+				return fmt.Errorf("feishu webhook StatusCode %d: %s", apiResp.StatusCode, apiResp.StatusMsg)
+			}
+		}
 	}
 	return nil
 }
@@ -137,14 +160,30 @@ type groupAlertState struct {
 	incidentStart time.Time
 }
 
+type alertJob struct {
+	sender Sender
+	card   FeishuCard
+}
+
+const (
+	alertQueueCap   = 64
+	alertWorkerNums = 2
+)
+
 // AlertManager enforces debouncing, severity escalation, cooldowns, recovery notifications,
-// SQLite fault_event persistence, and backup-node watchdog failover.
+// SQLite fault_event persistence, bounded async webhook dispatch, and backup-node watchdog failover.
 type AlertManager struct {
-	cfg        config.FeishuConfig
-	nodeID     string
-	isPrimary  bool
-	sender     Sender
-	store      *storage.Store
+	cfg       config.FeishuConfig
+	nodeID    string
+	isPrimary bool
+	sender    Sender
+	store     *storage.Store
+
+	dispatchCh chan alertJob
+	wg         sync.WaitGroup
+	inFlightWG sync.WaitGroup
+	closeOnce  sync.Once
+	closed     bool
 
 	mu             sync.Mutex
 	states         map[string]*groupAlertState
@@ -157,14 +196,81 @@ func NewAlertManager(nodeID string, isPrimary bool, cfg config.FeishuConfig, sto
 	if sender == nil && cfg.Enabled && cfg.WebhookURL != "" {
 		sender = NewWebhookSender(cfg.WebhookURL, cfg.Secret)
 	}
-	return &AlertManager{
-		cfg:       cfg,
-		nodeID:    nodeID,
-		isPrimary: isPrimary,
-		sender:    sender,
-		store:     store,
-		states:    make(map[string]*groupAlertState),
+	a := &AlertManager{
+		cfg:        cfg,
+		nodeID:     nodeID,
+		isPrimary:  isPrimary,
+		sender:     sender,
+		store:      store,
+		dispatchCh: make(chan alertJob, alertQueueCap),
+		states:     make(map[string]*groupAlertState),
 	}
+	for i := 0; i < alertWorkerNums; i++ {
+		a.wg.Add(1)
+		go a.worker()
+	}
+	return a
+}
+
+func (a *AlertManager) worker() {
+	defer a.wg.Done()
+	for job := range a.dispatchCh {
+		func() {
+			defer a.inFlightWG.Done()
+			if job.sender != nil {
+				sendCtx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+				_ = job.sender.Send(sendCtx, job.card)
+				cancel()
+			}
+		}()
+	}
+}
+
+func (a *AlertManager) enqueue(sender Sender, card FeishuCard) bool {
+	if sender == nil {
+		return false
+	}
+	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		return false
+	}
+	a.inFlightWG.Add(1)
+	select {
+	case a.dispatchCh <- alertJob{sender: sender, card: card}:
+		a.mu.Unlock()
+		return true
+	default:
+		a.inFlightWG.Done()
+		a.mu.Unlock()
+		return false
+	}
+}
+
+// Flush waits until all previously queued alert cards have finished sending.
+func (a *AlertManager) Flush(ctx context.Context) error {
+	done := make(chan struct{})
+	go func() {
+		a.inFlightWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// Close drains queued alert jobs and stops dispatcher workers.
+func (a *AlertManager) Close() {
+	a.closeOnce.Do(func() {
+		a.mu.Lock()
+		a.closed = true
+		close(a.dispatchCh)
+		a.mu.Unlock()
+		a.wg.Wait()
+	})
 }
 
 // UpdateConfig hot-reloads Feishu settings and refreshes the webhook sender safely.
@@ -200,9 +306,28 @@ func (a *AlertManager) UpdateWatchdog(now time.Time, primaryHealthy bool) bool {
 	return a.watchdogActive
 }
 
+func (a *AlertManager) isWatchdogLeader(onlineNodeIDs []string) bool {
+	if a.isPrimary || len(onlineNodeIDs) == 0 {
+		return true
+	}
+	lowest := a.nodeID
+	for _, id := range onlineNodeIDs {
+		if id != "" && id < lowest {
+			lowest = id
+		}
+	}
+	return a.nodeID == lowest
+}
+
 // Evaluate processes live SignalGroup views, persists debounced fault_events, and sends tiered Feishu cards.
 func (a *AlertManager) Evaluate(ctx context.Context, now time.Time, eventName string, groups []model.SignalGroupLiveView, primaryHealthy bool) {
-	shouldNotify := a.UpdateWatchdog(now, primaryHealthy)
+	a.EvaluateWithOnlineNodes(ctx, now, eventName, groups, primaryHealthy, nil)
+}
+
+// EvaluateWithOnlineNodes is like Evaluate but enforces deterministic backup-watchdog failover
+// (lowest online node_id leads when primary is unreachable).
+func (a *AlertManager) EvaluateWithOnlineNodes(ctx context.Context, now time.Time, eventName string, groups []model.SignalGroupLiveView, primaryHealthy bool, onlineNodeIDs []string) {
+	shouldNotify := a.UpdateWatchdog(now, primaryHealthy) && a.isWatchdogLeader(onlineNodeIDs)
 	a.mu.Lock()
 	cfg := a.cfg
 	sender := a.sender
@@ -250,7 +375,7 @@ func (a *AlertManager) Evaluate(ctx context.Context, now time.Time, eventName st
 				}
 				if shouldNotify && cfg.Enabled && sender != nil {
 					dur := now.Sub(startTS).Round(time.Second)
-					_ = sender.Send(ctx, FeishuCard{
+					a.enqueue(sender, FeishuCard{
 						Title:    fmt.Sprintf("[恢复] %s · %s", grp.Name, grp.DirectionLabel),
 						Template: "green",
 						Lines: []string{
@@ -281,18 +406,21 @@ func (a *AlertManager) Evaluate(ctx context.Context, now time.Time, eventName st
 
 		// Debounce passed -> trigger on initial opening, severity escalation, or cooldown repeat
 		isNew := st.activeSev == ""
-		escalated := severityRank(grp.Severity) > severityRank(st.activeSev)
+		escalated := !isNew && severityRank(grp.Severity) > severityRank(st.activeSev)
 		cooldownReady := !st.lastAlertAt.IsZero() && now.Sub(st.lastAlertAt) >= cooldown
 
 		var needOpenEvent bool
+		var activeEventID int64
 		if isNew {
 			st.incidentStart = st.firstBadAt
 			needOpenEvent = true
+		} else {
+			activeEventID = st.activeEventID
 		}
-		shouldSendCard := isNew || escalated || cooldownReady
-		if shouldSendCard {
+		// Also send when an active incident has never been enqueued yet (e.g. watchdog takeover or prior full queue).
+		shouldSendCard := isNew || escalated || st.lastAlertAt.IsZero() || cooldownReady
+		if isNew || escalated {
 			st.activeSev = grp.Severity
-			st.lastAlertAt = now
 		}
 		incidentStart := st.incidentStart
 		a.mu.Unlock()
@@ -317,6 +445,8 @@ func (a *AlertManager) Evaluate(ctx context.Context, now time.Time, eventName st
 				st.activeEventID = evID
 				a.mu.Unlock()
 			}
+		} else if escalated && a.store != nil && activeEventID > 0 {
+			_ = a.store.UpdateFaultEventSeverity(ctx, activeEventID, grp.Severity, grp.Summary)
 		}
 
 		if shouldSendCard && shouldNotify && cfg.Enabled && sender != nil {
@@ -334,12 +464,16 @@ func (a *AlertManager) Evaluate(ctx context.Context, now time.Time, eventName st
 				lines = append(lines, fmt.Sprintf("**观测到通流的转发路径**：%s", grp.ProtectedBy))
 			}
 			lines = append(lines, "**制作端切换与最终画面连续性**：未知")
-			_ = sender.Send(ctx, FeishuCard{
+			if a.enqueue(sender, FeishuCard{
 				Title:    fmt.Sprintf("[%s] %s", severityLabel(grp.Severity), grp.Name),
 				Template: tpl,
 				Lines:    lines,
 				LinkURL:  timelineLinkFor(cfg.DashboardBaseURL, grp.ID),
-			})
+			}) {
+				a.mu.Lock()
+				st.lastAlertAt = now
+				a.mu.Unlock()
+			}
 		}
 	}
 }

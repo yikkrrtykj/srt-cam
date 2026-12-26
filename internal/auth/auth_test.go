@@ -74,3 +74,50 @@ func TestHashPasswordMinLength(t *testing.T) {
 		t.Fatalf("expected 8-character password to succeed, got hash=%q err=%v", hash, err)
 	}
 }
+
+func TestLogoutTrustedProxyAndAttemptCap(t *testing.T) {
+	mgr := NewManager(config.AuthConfig{
+		Username:       "admin",
+		SessionSecret:  "0123456789abcdef0123456789abcdef",
+		CookieSecure:   true,
+		TrustedProxies: []string{"10.0.0.2"},
+	}, "")
+
+	// Plain HTTP Logout must not set Secure cookie
+	reqHTTP := httptest.NewRequest(http.MethodPost, "/api/v1/auth/logout", nil)
+	reqHTTP.RemoteAddr = "198.51.100.9:1234"
+	reqHTTP.Header.Set("X-Forwarded-Proto", "https")
+	recHTTP := httptest.NewRecorder()
+	mgr.Logout(recHTTP, reqHTTP)
+	if cookies := recHTTP.Result().Cookies(); len(cookies) != 1 || cookies[0].Secure {
+		t.Fatalf("untrusted proxy X-Forwarded-Proto should not force Secure cookie: %+v", cookies)
+	}
+
+	// Trusted proxy Logout over HTTPS must set Secure cookie
+	reqTrusted := httptest.NewRequest(http.MethodPost, "/api/v1/auth/logout", nil)
+	reqTrusted.RemoteAddr = "10.0.0.2:443"
+	reqTrusted.Header.Set("X-Forwarded-Proto", "https")
+	reqTrusted.Header.Set("X-Forwarded-For", "203.0.113.7, 10.0.0.2")
+	recTrusted := httptest.NewRecorder()
+	mgr.Logout(recTrusted, reqTrusted)
+	if cookies := recTrusted.Result().Cookies(); len(cookies) != 1 || !cookies[0].Secure {
+		t.Fatalf("trusted proxy HTTPS should set Secure cookie: %+v", cookies)
+	}
+	if got := mgr.clientIP(reqTrusted); got != "203.0.113.7" {
+		t.Fatalf("trusted proxy clientIP = %q, want 203.0.113.7", got)
+	}
+	if got := mgr.clientIP(reqHTTP); got != "198.51.100.9" {
+		t.Fatalf("untrusted proxy clientIP = %q, want remote IP", got)
+	}
+
+	// Attempts map stays bounded at maxAttemptEntries
+	for i := 0; i < maxAttemptEntries+50; i++ {
+		mgr.recordFailure(string(rune('a'+(i%26))) + "-" + httptest.NewRequest(http.MethodGet, "/", nil).RemoteAddr + string(rune(i)))
+	}
+	mgr.mu.Lock()
+	count := len(mgr.attempts)
+	mgr.mu.Unlock()
+	if count > maxAttemptEntries {
+		t.Fatalf("attempts map exceeded cap: got %d > %d", count, maxAttemptEntries)
+	}
+}

@@ -54,7 +54,7 @@ func (g *gzipResponseWriter) WriteHeader(code int) {
 
 	// Never compress bodyless or already-compressed responses
 	ct := strings.ToLower(g.Header().Get("Content-Type"))
-	if code < 200 || code == http.StatusNoContent || code == http.StatusNotModified ||
+	if code < 200 || code == http.StatusNoContent || code == http.StatusPartialContent || code == http.StatusNotModified ||
 		g.Header().Get("Content-Encoding") != "" ||
 		strings.HasPrefix(ct, "image/jpeg") ||
 		strings.HasPrefix(ct, "image/png") ||

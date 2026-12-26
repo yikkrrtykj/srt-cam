@@ -634,3 +634,40 @@ func TestStatsResetPersistence(t *testing.T) {
 		t.Fatalf("expected cam1 reset cleared, got %+v", resets)
 	}
 }
+
+func TestTimelineBucketWidthOverflowAndOrphanClose(t *testing.T) {
+	// Extreme negative/positive bounds must never wrap signed int64.
+	if b := timelineBucketWidth(-1<<62, 1<<62, 900); b <= 0 {
+		t.Fatalf("timelineBucketWidth overflowed: %d", b)
+	}
+	if b := timelineBucketWidth(100, 50, 900); b != 1 {
+		t.Fatalf("reversed range bucket = %d, want 1", b)
+	}
+
+	st, err := openStore(filepath.Join(t.TempDir(), "scoped.db"), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+
+	id, err := st.OpenFaultEvent(ctx, model.FaultEvent{StartTS: 100, NodeID: "vps-1", SignalGroupID: "cam1", ChannelID: "srt-cam1", Severity: model.SeverityCriticalOutage})
+	if err != nil || id <= 0 {
+		t.Fatalf("OpenFaultEvent err=%v id=%d", err, id)
+	}
+	closed, err := st.CloseOrphanFaultEvents(ctx, 200)
+	if err != nil || closed != 1 {
+		t.Fatalf("CloseOrphanFaultEvents = (%d, %v), want (1, nil)", closed, err)
+	}
+
+	// Verify writeHistoryBatch succeeds when unrelated channels/timestamps exist.
+	ts := int64(1700000001) // divisible by 3
+	if err := st.InsertSamples(ctx, model.HostSample{Timestamp: ts, NodeID: "vps-1"}, []model.ChannelSample{
+		{Timestamp: ts, NodeID: "vps-1", ChannelID: "srt-cam1", SrcMbps: 5, DstMbps: 5, HasNativeStats: true},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.writeHistoryBatch(ctx, historyKey{node: "vps-1", channel: "srt-cam1"}, ts-3, ts, 3, false); err != nil {
+		t.Fatalf("writeHistoryBatch failed: %v", err)
+	}
+}

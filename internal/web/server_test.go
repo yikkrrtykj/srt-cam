@@ -185,7 +185,58 @@ func TestAPIAuthOverviewRestartAndEventSheet(t *testing.T) {
 		t.Fatalf("PUT alerts/config without webhook = %d, want 400", recBadAC.Code)
 	}
 
+	// Reject insecure http:// and loopback/private webhook URLs by default (SSRF protection)
+	for _, badURL := range []string{"http://open.feishu.cn/open-apis/bot/v2/hook/abc", "https://127.0.0.1/hook", "https://10.0.0.1/hook"} {
+		body, _ := json.Marshal(map[string]any{"feishu": map[string]any{"enabled": true, "webhook_url": badURL}})
+		reqSSRF := httptest.NewRequest(http.MethodPut, "/api/v1/alerts/config", bytes.NewReader(body))
+		reqSSRF.AddCookie(cookie)
+		recSSRF := httptest.NewRecorder()
+		handler.ServeHTTP(recSSRF, reqSSRF)
+		if recSSRF.Code != http.StatusBadRequest {
+			t.Fatalf("PUT alerts/config SSRF URL %q = %d, want 400", badURL, recSSRF.Code)
+		}
+	}
+
+	// Reject negative thresholds
+	negBody := bytes.NewBufferString(`{"feishu":{"enabled":false},"thresholds":{"high_rtt_ms":-5}}`)
+	reqNeg := httptest.NewRequest(http.MethodPut, "/api/v1/alerts/config", negBody)
+	reqNeg.AddCookie(cookie)
+	recNeg := httptest.NewRecorder()
+	handler.ServeHTTP(recNeg, reqNeg)
+	if recNeg.Code != http.StatusBadRequest {
+		t.Fatalf("PUT alerts/config negative threshold = %d, want 400", recNeg.Code)
+	}
+
+	// Block cross-origin browser state mutations (CSRF protection)
+	reqCSRF := httptest.NewRequest(http.MethodPost, "/api/v1/alerts/test", nil)
+	reqCSRF.Host = "cam.example.com"
+	reqCSRF.Header.Set("Origin", "https://evil.example")
+	reqCSRF.Header.Set("Sec-Fetch-Site", "cross-site")
+	reqCSRF.AddCookie(cookie)
+	recCSRF := httptest.NewRecorder()
+	handler.ServeHTTP(recCSRF, reqCSRF)
+	if recCSRF.Code != http.StatusForbidden {
+		t.Fatalf("cross-origin POST alerts/test = %d, want 403", recCSRF.Code)
+	}
+
+	// Reject restart/logs on unconfigured container names
+	reqUnconfRestart := httptest.NewRequest(http.MethodPost, "/api/v1/channels/vps-1/srt-camd/restart", bytes.NewBufferString(`{"confirm_channel_id":"srt-camd"}`))
+	reqUnconfRestart.AddCookie(cookie)
+	recUnconfRestart := httptest.NewRecorder()
+	handler.ServeHTTP(recUnconfRestart, reqUnconfRestart)
+	if recUnconfRestart.Code != http.StatusNotFound {
+		t.Fatalf("restart unconfigured container srt-camd = %d, want 404", recUnconfRestart.Code)
+	}
+	reqUnconfLogs := httptest.NewRequest(http.MethodGet, "/api/v1/channels/vps-1/caddy/logs", nil)
+	reqUnconfLogs.AddCookie(cookie)
+	recUnconfLogs := httptest.NewRecorder()
+	handler.ServeHTTP(recUnconfLogs, reqUnconfLogs)
+	if recUnconfLogs.Code != http.StatusNotFound {
+		t.Fatalf("logs unconfigured container caddy = %d, want 404", recUnconfLogs.Code)
+	}
+
 	// Local mock Feishu webhook server verifies live hot-reload + secret masking
+	srv.allowLocalWebhookForTest = true
 	feishuHits := 0
 	mockFeishu := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		feishuHits++

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"math"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -92,6 +93,12 @@ func main() {
 	}
 	defer store.Close()
 
+	if closed, err := store.CloseOrphanFaultEvents(context.Background(), time.Now().Unix()); err != nil {
+		log.Printf("[srt-camd] close orphan fault events error: %v", err)
+	} else if closed > 0 {
+		log.Printf("[srt-camd] closed %d orphan fault events from previous run", closed)
+	}
+
 	if cfg.DemoMode {
 		seedDemoHistory(context.Background(), store, cfg, evStore.Get())
 	}
@@ -100,6 +107,7 @@ func main() {
 	clusterMgr := cluster.NewManager(cfg)
 	authMgr := auth.NewManager(cfg.Auth, cfg.ClusterToken)
 	alertMgr := notify.NewAlertManager(cfg.NodeID, cfg.IsPrimaryMonitor, cfg.Feishu, store, nil)
+	defer alertMgr.Close()
 	previewMgr := preview.NewManager(cfg.Previews)
 
 	srv := web.NewServer(
@@ -164,12 +172,13 @@ func main() {
 	// Run initial sample immediately so first page load has complete live data
 	runCycle(ctx, cfg, evStore, &lastEventRev, col, clusterMgr, store, alertMgr, previewMgr, srv)
 
+	var bgWG sync.WaitGroup
 	// Background telemetry & alert loop
+	bgWG.Add(1)
 	go func() {
+		defer bgWG.Done()
 		ticker := time.NewTicker(time.Duration(cfg.SampleIntervalSec) * time.Second)
 		defer ticker.Stop()
-		pruneTicker := time.NewTicker(1 * time.Hour)
-		defer pruneTicker.Stop()
 
 		for {
 			select {
@@ -179,9 +188,27 @@ func main() {
 				runCycle(ctx, cfg, evStore, &lastEventRev, col, clusterMgr, store, alertMgr, previewMgr, srv)
 			case <-ticker.C:
 				runCycle(ctx, cfg, evStore, &lastEventRev, col, clusterMgr, store, alertMgr, previewMgr, srv)
+			}
+		}
+	}()
+
+	// Decoupled retention pruning goroutine so slow cleanup never stalls 2s telemetry collection.
+	bgWG.Add(1)
+	go func() {
+		defer bgWG.Done()
+		pruneTicker := time.NewTicker(1 * time.Hour)
+		defer pruneTicker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
 			case <-pruneTicker.C:
 				cutoff := time.Now().Add(-time.Duration(cfg.RetentionDays) * 24 * time.Hour).Unix()
-				if n, err := store.PruneOlderThan(ctx, cutoff); err == nil && n > 0 {
+				if n, err := store.PruneOlderThan(ctx, cutoff); err != nil {
+					if ctx.Err() == nil {
+						log.Printf("[srt-camd] prune error: %v", err)
+					}
+				} else if n > 0 {
 					log.Printf("[srt-camd] pruned %d telemetry rows older than %d days", n, cfg.RetentionDays)
 				}
 			}
@@ -192,6 +219,8 @@ func main() {
 		Addr:              cfg.ListenAddr,
 		Handler:           srv.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		BaseContext:       func(net.Listener) context.Context { return ctx },
 	}
 
 	log.Printf("[srt-camd] node=%s listen=http://%s demo=%v auth=%v feishu=%v peers=%d",
@@ -208,6 +237,8 @@ func main() {
 	shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_ = httpSrv.Shutdown(shutCtx)
+	bgWG.Wait()
+	alertMgr.Close()
 }
 
 func runCycle(
@@ -257,7 +288,9 @@ func runCycle(
 				}
 			}
 		}
-		_ = store.InsertSamples(ctx, localStatus.Host, samples)
+		if err := store.InsertSamples(ctx, localStatus.Host, samples); err != nil && ctx.Err() == nil {
+			log.Printf("[srt-camd] InsertSamples error: %v", err)
+		}
 	}()
 	go func() {
 		defer wg.Done()
@@ -267,8 +300,14 @@ func runCycle(
 
 	ov := srv.UpdateSnapshot(localStatus, sheet)
 
+	var onlineNodeIDs []string
+	for _, n := range ov.Nodes {
+		if n.Online && n.NodeID != "" {
+			onlineNodeIDs = append(onlineNodeIDs, n.NodeID)
+		}
+	}
 	primaryHealthy := clusterMgr.CheckPrimaryHealthy(ctx)
-	alertMgr.Evaluate(ctx, time.Now(), sheet.EventName, ov.Groups, primaryHealthy)
+	alertMgr.EvaluateWithOnlineNodes(ctx, time.Now(), sheet.EventName, ov.Groups, primaryHealthy, onlineNodeIDs)
 }
 
 func runHashPassword(args []string) {

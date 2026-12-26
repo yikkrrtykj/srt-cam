@@ -229,3 +229,13 @@ func TestBackupConfigFilePreservesRapidCopies(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateChannelIDAllowlist(t *testing.T) {
+	for _, bad := range []string{"srt-camd", "caddy", "../etc/passwd", "bad space", "-leading"} {
+		sheet := DefaultEventSheet("vps-1")
+		sheet.SignalGroups[0].Legs[0].ChannelID = bad
+		if err := ValidateEventSheet(sheet); err == nil {
+			t.Fatalf("expected invalid/reserved channel_id %q to fail validation", bad)
+		}
+	}
+}

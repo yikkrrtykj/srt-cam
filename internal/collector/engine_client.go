@@ -304,6 +304,10 @@ func (t *EngineDeltaTracker) Apply(channelID string, cur EngineStats, sample *mo
 		if curVal == nil || !hasPrev {
 			return nil
 		}
+		if !restarted && prevVal == nil {
+			zero := int64(0)
+			return &zero
+		}
 		var pv uint64
 		if prevVal != nil {
 			pv = *prevVal
@@ -318,6 +322,12 @@ func (t *EngineDeltaTracker) Apply(channelID string, cur EngineStats, sample *mo
 	sample.FetchedAtMs = fetchedMs
 	if cur.SampledAtMs > 0 {
 		age := fetchedMs - cur.SampledAtMs
+		if age < -5000 {
+			sample.StatsAgeMs = age
+			sample.StatsStale = true
+			sample.StatsStatus = "stale"
+			return
+		}
 		if age < 0 {
 			age = 0
 		}

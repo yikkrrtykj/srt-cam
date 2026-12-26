@@ -463,3 +463,25 @@ func TestRestartedRelayWithFlowDoesNotReportOutage(t *testing.T) {
 		t.Fatalf("running relay restart with missing data reported as %s", code)
 	}
 }
+
+func TestZeroThresholdsAndIdleBufCapped(t *testing.T) {
+	// Zero thresholds must NOT trigger false degradation storms.
+	active := model.ChannelSample{
+		ProcessState: "running", HasNativeStats: true, SrcConnected: true, DstConnected: true,
+		SrcMbps: 8, DstMbps: 8, SrcRTTMs: 120, DstRTTMs: 120, SrcLost: 10, DstLost: 10, SrcRetrans: 5, DstRetrans: 5,
+	}
+	code, _, _ := DiagnoseChannel(active, model.HostSample{}, ChannelContext{ExpectedActive: true}, config.ThresholdConfig{MinFlowMbps: 0.1})
+	if code != model.FaultHealthy {
+		t.Fatalf("zero thresholds caused false alert: %s", code)
+	}
+
+	// Idle channel with BufCapped + host UDP errors must report IDLE, not CLOUD_UDP_BUF_DROP.
+	idle := model.ChannelSample{
+		ProcessState: "running", HasNativeStats: true, BufCapped: true,
+	}
+	th := config.ThresholdConfig{MinFlowMbps: 0.1, UDPBufDropTrigger: 1}
+	code2, _, _ := DiagnoseChannel(idle, model.HostSample{UDPRcvbufErrors: 5}, ChannelContext{ExpectedActive: false}, th)
+	if code2 != model.FaultIdleExpectedOff {
+		t.Fatalf("idle channel blamed host UDP overflow: %s", code2)
+	}
+}

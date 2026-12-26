@@ -476,3 +476,48 @@ func TestV402TelemetryClassesConnectionsAndBounds(t *testing.T) {
 		t.Fatalf("legacy process or restart fabricated telemetry: %+v", mixed)
 	}
 }
+
+func TestDeltaOptNilToNonNilAndForwardClockSkew(t *testing.T) {
+	now := int64(1_700_000_000_000)
+	tracker := NewEngineDeltaTracker()
+	tracker.nowMs = func() int64 { return now }
+
+	base := EngineStats{
+		EngineVersion: "srt-engine/4.0.2",
+		InstanceID:    "inst-1",
+		SampleSeq:     1,
+		SampledAtMs:   now,
+		UptimeSec:     10,
+	}
+	var s1 model.ChannelSample
+	tracker.Apply("cam1", base, &s1)
+
+	// Same instance, nil -> non-nil optional counter must yield 0 delta (not replay total).
+	now += 1000
+	v := uint64(42)
+	next := base
+	next.SampleSeq = 2
+	next.SampledAtMs = now
+	next.UptimeSec = 11
+	next.Ingest.RemoteRcvDropPkts = &v
+	var s2 model.ChannelSample
+	tracker.Apply("cam1", next, &s2)
+	if s2.StatsStale {
+		t.Fatalf("unexpected stale state for fresh sample: %+v", s2)
+	}
+	if s2.SrcDropped != 0 {
+		t.Fatalf("expected 0 drop delta on nil->non-nil, got %d", s2.SrcDropped)
+	}
+
+	// Severe forward clock skew (> 5s in the future) must be flagged stale.
+	now += 1000
+	skew := next
+	skew.SampleSeq = 3
+	skew.SampledAtMs = now + 8000
+	skew.UptimeSec = 12
+	var s3 model.ChannelSample
+	tracker.Apply("cam1", skew, &s3)
+	if !s3.StatsStale || s3.StatsStatus != "stale" {
+		t.Fatalf("expected severe forward skew to be stale, got stale=%v status=%q", s3.StatsStale, s3.StatsStatus)
+	}
+}

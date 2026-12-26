@@ -240,8 +240,16 @@ func (c *Collector) CollectOnce(ctx context.Context, sheet config.EventSheet) (m
 	c.mu.Lock()
 	prevRestarts := make([]int, len(entries))
 	for i, entry := range entries {
-		rc := collected[i].RestartCount
 		prevR, seen := c.prevRestarts[entry.cid]
+		if inspected[i].err != nil {
+			if seen {
+				prevRestarts[i] = prevR
+			} else {
+				prevRestarts[i] = -1
+			}
+			continue
+		}
+		rc := collected[i].RestartCount
 		if !seen {
 			prevR = rc
 		}

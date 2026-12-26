@@ -57,9 +57,30 @@ type Manager struct {
 	cache      map[string]Snapshot
 	metaCache  map[string]VideoMeta
 	lastViewed map[string]time.Time
+	failUntil  map[string]time.Time
 	inFlight   map[string]bool
 	rootCtx    context.Context
 }
+
+type limitedBuffer struct {
+	buf bytes.Buffer
+	max int
+}
+
+func (l *limitedBuffer) Write(p []byte) (int, error) {
+	rem := l.max - l.buf.Len()
+	if rem > 0 {
+		if len(p) > rem {
+			_, _ = l.buf.Write(p[:rem])
+		} else {
+			_, _ = l.buf.Write(p)
+		}
+	}
+	return len(p), nil
+}
+
+func (l *limitedBuffer) Bytes() []byte  { return l.buf.Bytes() }
+func (l *limitedBuffer) String() string { return l.buf.String() }
 
 // NewManager initializes a preview thumbnail manager for the configured PreviewTargets.
 func NewManager(targets []config.PreviewTarget) *Manager {
@@ -77,16 +98,18 @@ func NewManager(targets []config.PreviewTarget) *Manager {
 		exp[cid] = t
 		all[cid] = t
 	}
+	noRedirect := func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	return &Manager{
 		explicit:    exp,
-		httpClient:  &http.Client{Timeout: 3 * time.Second},
-		probeClient: &http.Client{Timeout: 350 * time.Millisecond},
+		httpClient:  &http.Client{Timeout: 3 * time.Second, CheckRedirect: noRedirect},
+		probeClient: &http.Client{Timeout: 350 * time.Millisecond, CheckRedirect: noRedirect},
 		ffmpegPath:  ffPath,
 		sem:         make(chan struct{}, 2),
 		targets:     all,
 		cache:       make(map[string]Snapshot),
 		metaCache:   make(map[string]VideoMeta),
 		lastViewed:  make(map[string]time.Time),
+		failUntil:   make(map[string]time.Time),
 		inFlight:    make(map[string]bool),
 		rootCtx:     context.Background(),
 	}
@@ -118,6 +141,26 @@ func (m *Manager) SyncEventSheet(localNodeID string, sheet config.EventSheet) {
 	}
 	m.mu.Lock()
 	m.targets = next
+	for cid := range m.cache {
+		if _, ok := next[cid]; !ok {
+			delete(m.cache, cid)
+		}
+	}
+	for cid := range m.metaCache {
+		if _, ok := next[cid]; !ok {
+			delete(m.metaCache, cid)
+		}
+	}
+	for cid := range m.lastViewed {
+		if _, ok := next[cid]; !ok {
+			delete(m.lastViewed, cid)
+		}
+	}
+	for cid := range m.failUntil {
+		if _, ok := next[cid]; !ok {
+			delete(m.failUntil, cid)
+		}
+	}
 	m.mu.Unlock()
 }
 
@@ -147,13 +190,21 @@ func (m *Manager) Start(ctx context.Context) {
 func (m *Manager) Touch(channelID string) {
 	now := time.Now()
 	m.mu.Lock()
-	m.lastViewed[channelID] = now
 	target, hasTarget := m.targets[channelID]
+	if !hasTarget {
+		m.mu.Unlock()
+		return
+	}
+	m.lastViewed[channelID] = now
+	if until, ok := m.failUntil[channelID]; ok && now.Before(until) {
+		m.mu.Unlock()
+		return
+	}
 	snap, hasSnap := m.cache[channelID]
 	busy := m.inFlight[channelID]
 	ctx := m.rootCtx
 	stale := !hasSnap || now.Sub(snap.UpdatedAt) >= time.Duration(target.IntervalSec)*time.Second
-	if hasTarget && stale && !busy {
+	if stale && !busy {
 		m.inFlight[channelID] = true
 		m.mu.Unlock()
 		go m.captureAsync(ctx, target)
@@ -200,6 +251,9 @@ func (m *Manager) scheduleDue(ctx context.Context, now time.Time) {
 			continue
 		}
 		if m.inFlight[cid] {
+			continue
+		}
+		if until, ok := m.failUntil[cid]; ok && now.Before(until) {
 			continue
 		}
 		interval := time.Duration(target.IntervalSec) * time.Second
@@ -253,10 +307,14 @@ func (m *Manager) captureOnce(ctx context.Context, t config.PreviewTarget) {
 	}
 
 	if err != nil || len(data) == 0 {
+		m.mu.Lock()
+		m.failUntil[t.ChannelID] = time.Now().Add(15 * time.Second)
+		m.mu.Unlock()
 		return
 	}
 	now := time.Now()
 	m.mu.Lock()
+	delete(m.failUntil, t.ChannelID)
 	m.cache[t.ChannelID] = Snapshot{
 		Data:        data,
 		ContentType: ct,
@@ -323,6 +381,11 @@ func (m *Manager) isLocalTapFlowing(ctx context.Context, tsURL string) bool {
 	return payload.Flowing
 }
 
+func isAllowedRasterImageType(ct string) bool {
+	base := strings.TrimSpace(strings.ToLower(strings.Split(ct, ";")[0]))
+	return base == "image/jpeg" || base == "image/png" || base == "image/webp"
+}
+
 func (m *Manager) fetchHTTPSnapshot(ctx context.Context, urlStr string) ([]byte, string, VideoMeta, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, urlStr, nil)
 	if err != nil {
@@ -351,7 +414,7 @@ func (m *Manager) fetchHTTPSnapshot(ctx context.Context, urlStr string) ([]byte,
 	if ct == "" {
 		ct = http.DetectContentType(data)
 	}
-	if !strings.HasPrefix(ct, "image/") {
+	if !isAllowedRasterImageType(ct) {
 		return nil, "", VideoMeta{}, fmt.Errorf("unexpected content-type %q", ct)
 	}
 	return data, ct, VideoMeta{}, nil
@@ -400,8 +463,9 @@ func (m *Manager) grabFFmpegKeyframe(ctx context.Context, inputURL string, force
 	)
 
 	cmd := exec.CommandContext(cctx, m.ffmpegPath, args...)
-	var out bytes.Buffer
-	var stderr bytes.Buffer
+	cmd.WaitDelay = 2 * time.Second
+	out := limitedBuffer{max: 2 << 20}
+	stderr := limitedBuffer{max: 256 << 10}
 	cmd.Stdout = &out
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {

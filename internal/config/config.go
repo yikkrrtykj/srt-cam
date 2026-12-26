@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sync"
 	"time"
 
@@ -38,10 +39,11 @@ type NodeConfig struct {
 
 // AuthConfig configures browser login credentials and session security.
 type AuthConfig struct {
-	Username      string `json:"username"`
-	PasswordHash  string `json:"password_hash"` // bcrypt hash
-	SessionSecret string `json:"session_secret"`
-	CookieSecure  bool   `json:"cookie_secure"`
+	Username       string   `json:"username"`
+	PasswordHash   string   `json:"password_hash"` // bcrypt hash
+	SessionSecret  string   `json:"session_secret"`
+	CookieSecure   bool     `json:"cookie_secure"`
+	TrustedProxies []string `json:"trusted_proxies,omitempty"`
 }
 
 // FeishuConfig configures Feishu custom bot webhook notifications.
@@ -277,8 +279,9 @@ func writeFileAtomic(path string, raw []byte, perm os.FileMode) error {
 	}()
 	chmodErr := tmp.Chmod(perm)
 	_, writeErr := tmp.Write(raw)
+	syncErr := tmp.Sync()
 	closeErr := tmp.Close()
-	if err := errors.Join(chmodErr, writeErr, closeErr); err != nil {
+	if err := errors.Join(chmodErr, writeErr, syncErr, closeErr); err != nil {
 		return err
 	}
 	if err := os.Rename(tmpName, path); err != nil {
@@ -391,6 +394,12 @@ func ValidateEventSheet(sheet EventSheet) error {
 	return nil
 }
 
+var channelIDRegexp = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
+
+func isForbiddenContainerName(channelID string) bool {
+	return channelID == "srt-camd" || channelID == "caddy"
+}
+
 func validateEventSheetStructure(sheet EventSheet) error {
 	seenGroups := make(map[string]bool)
 	for idx, g := range sheet.SignalGroups {
@@ -414,6 +423,9 @@ func validateEventSheetStructure(sheet EventSheet) error {
 		for lidx, leg := range g.Legs {
 			if leg.NodeID == "" || leg.ChannelID == "" {
 				return fmt.Errorf("signal_group %q leg[%d]: node_id and channel_id are required", g.ID, lidx)
+			}
+			if !channelIDRegexp.MatchString(leg.ChannelID) || isForbiddenContainerName(leg.ChannelID) {
+				return fmt.Errorf("signal_group %q leg[%d]: invalid or reserved channel_id %q", g.ID, lidx, leg.ChannelID)
 			}
 			if leg.Mode != model.ModeSRTRelay {
 				return fmt.Errorf(
@@ -612,6 +624,24 @@ func (s *EventStore) updateGroup(groupID string, mutate func(*SignalGroupConfig)
 	}
 	if err := s.writeSheetLocked(next); err != nil {
 		return next, err
+	}
+	return cloneEventSheet(s.sheet), nil
+}
+
+// Update holds the store lock across read, mutation, validation, and atomic persistence.
+func (s *EventStore) Update(fn func(current EventSheet) (EventSheet, error)) (EventSheet, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cur := cloneEventSheet(s.sheet)
+	next, err := fn(cur)
+	if err != nil {
+		return cur, err
+	}
+	if err := ValidateEventSheet(next); err != nil {
+		return cur, err
+	}
+	if err := s.writeSheetLocked(cloneEventSheet(next)); err != nil {
+		return cur, err
 	}
 	return cloneEventSheet(s.sheet), nil
 }
