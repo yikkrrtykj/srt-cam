@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use srt_engine::config::{EgressMode, EngineConfig};
 use srt_engine::pipeline::EngineHandle;
-use srt_engine::srt::srt_version_string;
+use srt_engine::srt::{cleanup_srt, srt_version_string};
 use srt_engine::telemetry::ENGINE_VERSION;
 
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
@@ -66,14 +66,25 @@ fn main() -> ExitCode {
         cfg.bonding_mode,
         engine.api_addr(),
         cfg.queue_cap,
-        cfg.passphrase.is_some()
+        cfg.effective_ingest_passphrase().is_some() || cfg.effective_egress_passphrase().is_some()
     );
 
+    let mut failed = false;
     while !STOP_REQUESTED.load(Ordering::Relaxed) {
+        if !engine.workers_alive() {
+            eprintln!("[srt-engine] fatal: worker thread exited unexpectedly");
+            failed = true;
+            break;
+        }
         thread::sleep(Duration::from_millis(100));
     }
 
     eprintln!("[srt-engine] shutting down cleanly...");
     engine.stop();
-    ExitCode::SUCCESS
+    cleanup_srt();
+    if failed {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
+    }
 }

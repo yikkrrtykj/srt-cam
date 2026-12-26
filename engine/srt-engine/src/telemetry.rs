@@ -1,6 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -9,7 +9,7 @@ use srt_sys::*;
 
 use crate::latency::EngineLatencySnapshot;
 use crate::ring::AppAccountingSnapshot;
-use crate::srt::{bistats_raw, SocketBufInspect, SrtSocket};
+use crate::srt::{bistats_raw, GroupMemberInfo, SocketBufInspect, SrtSocket};
 use crate::ts_cc::TsCcSnapshot;
 
 pub const ENGINE_VERSION: &str = concat!("srt-engine/", env!("CARGO_PKG_VERSION"));
@@ -85,6 +85,9 @@ pub struct LegStatsSnapshot {
     pub pkt_dropped_total: u64,
     pub pkt_belated_total: u64,
     pub pkt_nak_total: u64,
+    /// Packets received that failed SRT AES decryption (e.g. key rotation mismatch).
+    #[serde(default)]
+    pub pkt_rcv_undecrypt_total: u64,
     /// Explicit semantic availability of remote receiver stats ("local_receiver" on ingest, "unsupported" on egress).
     pub remote_rcv_stats_status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -236,6 +239,7 @@ struct SocketTotalBaseline {
     pkt_retrans_total: u64,
     pkt_dropped_total: u64,
     pkt_nak_total: u64,
+    pkt_undecrypt_total: u64,
 }
 
 impl SocketTotalBaseline {
@@ -264,7 +268,7 @@ impl SocketTotalBaseline {
     fn extract_deltas(&mut self, st: &SRT_TRACEBSTATS, is_ingest: bool) -> SocketDeltas {
         let init = self.initialized;
         self.initialized = true;
-        let (raw_pkts, raw_uniq_pkts, raw_bytes, raw_uniq_bytes, raw_lost, raw_dropped, raw_nak) =
+        let (raw_pkts, raw_uniq_pkts, raw_bytes, raw_uniq_bytes, raw_lost, raw_dropped, raw_nak, raw_undecrypt) =
             if is_ingest {
                 (
                     st.pktRecvTotal.max(0) as u64,
@@ -274,6 +278,7 @@ impl SocketTotalBaseline {
                     st.pktRcvLossTotal,
                     st.pktRcvDropTotal,
                     st.pktSentNAKTotal,
+                    st.pktRcvUndecryptTotal,
                 )
             } else {
                 (
@@ -284,6 +289,7 @@ impl SocketTotalBaseline {
                     st.pktSndLossTotal,
                     st.pktSndDropTotal,
                     st.pktRecvNAKTotal,
+                    0,
                 )
             };
         // libsrt 1.5.4 only provides receiver retransmissions & belated in local interval fields.
@@ -305,6 +311,11 @@ impl SocketTotalBaseline {
             dropped: Self::delta_counter32(raw_dropped, &mut self.pkt_dropped_total, init),
             belated,
             nak: Self::delta_counter32(raw_nak, &mut self.pkt_nak_total, init),
+            undecrypt: if is_ingest {
+                Self::delta_counter32(raw_undecrypt, &mut self.pkt_undecrypt_total, init)
+            } else {
+                0
+            },
         }
     }
 }
@@ -319,6 +330,7 @@ struct SocketDeltas {
     dropped: u64,
     belated: u64,
     nak: u64,
+    undecrypt: u64,
 }
 
 #[derive(Default)]
@@ -351,11 +363,20 @@ fn set_str_if_changed(dst: &mut String, val: &str) {
 }
 
 #[inline]
+fn clean_nonneg_f64(v: f64) -> f64 {
+    if v.is_finite() && v > 0.0 {
+        v
+    } else {
+        0.0
+    }
+}
+
+#[inline]
 fn effective_rate_mbps(win_rate: f64, instant_rate: f64) -> f64 {
-    if win_rate > 0.0 {
+    if win_rate > 0.0 && win_rate.is_finite() {
         win_rate
     } else {
-        round2(instant_rate.max(0.0))
+        round2(clean_nonneg_f64(instant_rate))
     }
 }
 
@@ -444,6 +465,9 @@ impl LegAccumulator {
 
     fn on_disconnected(&mut self, now_ms: i64) {
         self.snap.connected = false;
+        self.snap.stats_valid = false;
+        self.snap.peer_ip.clear();
+        self.snap.encrypted = false;
         self.snap.is_bonding = false;
         self.snap.bonding_mode.clear();
         self.snap.mbps = 0.0;
@@ -453,6 +477,7 @@ impl LegAccumulator {
         self.snap.buf_ms = 0.0;
         self.snap.tsbpd_ms = 0.0;
         self.snap.link_bw_mbps = 0.0;
+        self.snap.max_bw_mbps = 0.0;
         self.logical_rate_win.clear();
         self.group_unique_rate_win.clear();
         self.path_rate_win.clear();
@@ -482,20 +507,38 @@ impl LegAccumulator {
         self.snap.logical_mbps = self.logical_rate_win.record(now, app_logical_bytes);
     }
 
-    fn sample_socket(&mut self, sock: &SrtSocket, now: Instant, now_ms: i64) {
-        if sock.is_group() {
-            self.sample_group(sock, now, now_ms);
-            return;
+    fn apply_raw_sample(
+        &mut self,
+        raw: &RawLegSample,
+        now: Instant,
+        now_ms: i64,
+        expected_members: usize,
+    ) {
+        match raw {
+            RawLegSample::Single(st_opt) => self.apply_single(st_opt.as_ref(), now, now_ms),
+            RawLegSample::Group {
+                group_fd,
+                group_type,
+                group_stats,
+                members,
+            } => self.apply_group(
+                *group_fd,
+                group_type,
+                group_stats.as_ref(),
+                members.as_deref(),
+                now,
+                now_ms,
+                expected_members,
+            ),
         }
-        self.sample_single(sock, now, now_ms);
     }
 
-    fn sample_single(&mut self, sock: &SrtSocket, now: Instant, now_ms: i64) {
-        let Ok(st) = bistats_raw(sock.raw(), true, true) else {
+    fn apply_single(&mut self, st_opt: Option<&SRT_TRACEBSTATS>, now: Instant, now_ms: i64) {
+        let Some(st) = st_opt else {
             self.snap.stats_valid = false;
             return;
         };
-        let d = self.single_baseline.extract_deltas(&st, self.is_ingest);
+        let d = self.single_baseline.extract_deltas(st, self.is_ingest);
         self.snap.pkt_total += d.pkts;
         self.snap.pkt_unique_total += d.unique_pkts;
         self.snap.byte_total += d.bytes;
@@ -505,19 +548,18 @@ impl LegAccumulator {
         self.snap.pkt_dropped_total += d.dropped;
         self.snap.pkt_belated_total += d.belated;
         self.snap.pkt_nak_total += d.nak;
+        self.snap.pkt_rcv_undecrypt_total += d.undecrypt;
 
-        self.snap.rtt_ms = round1(st.msRTT.max(0.0));
-        self.snap.link_bw_mbps = round2(st.mbpsBandwidth.max(0.0));
-        self.snap.max_bw_mbps = round2(st.mbpsMaxBW.max(0.0));
+        self.snap.rtt_ms = round1(clean_nonneg_f64(st.msRTT));
+        self.snap.link_bw_mbps = round2(clean_nonneg_f64(st.mbpsBandwidth));
+        self.snap.max_bw_mbps = round2(clean_nonneg_f64(st.mbpsMaxBW));
         if self.is_ingest {
             self.snap.buf_ms = round1(f64::from(st.msRcvBuf.max(0)));
             self.snap.tsbpd_ms = f64::from(st.msRcvTsbPdDelay.max(0));
-            self.snap.remote_rcv_drop_pkts = Some(self.snap.pkt_dropped_total);
             self.snap.remote_rcv_loss_pkts = Some(self.snap.pkt_lost_total);
         } else {
             self.snap.buf_ms = round1(f64::from(st.msSndBuf.max(0)));
             self.snap.tsbpd_ms = f64::from(st.msSndTsbPdDelay.max(0));
-            self.snap.remote_rcv_drop_pkts = None;
             self.snap.remote_rcv_loss_pkts = None;
         }
 
@@ -543,12 +585,21 @@ impl LegAccumulator {
         self.bonding.members.clear();
     }
 
-    fn sample_group(&mut self, sock: &SrtSocket, now: Instant, now_ms: i64) {
-        // 1. Native SRT group-level deduplicated stats via srt_bistats(group_id, clear=0, instantaneous=1).
-        // Calling with clear=0 guarantees zero destructive clearing / zero conflict with member stats.
+    #[allow(clippy::too_many_arguments)]
+    fn apply_group(
+        &mut self,
+        group_fd: SRTSOCKET,
+        group_type: &str,
+        gst_opt: Option<&SRT_TRACEBSTATS>,
+        members_opt: Option<&[(GroupMemberInfo, Option<SRT_TRACEBSTATS>)]>,
+        now: Instant,
+        now_ms: i64,
+        expected_members: usize,
+    ) {
+        // 1. Native SRT group-level deduplicated stats collected with clear=0, instantaneous=1.
         self.bonding.native_group.valid = false;
         self.bonding.native_group.unique_mbps = 0.0;
-        if let Ok(gst) = bistats_raw(sock.raw(), false, true) {
+        if let Some(gst) = gst_opt {
             self.bonding.native_group.valid = true;
             self.bonding.native_group.sampled_at_ms = now_ms;
             let init = self.group_baseline.initialized;
@@ -612,8 +663,8 @@ impl LegAccumulator {
             self.snap.sampled_at_ms = now_ms;
         }
 
-        // 2. Per-member physical path stats via srt_group_data() + srt_bistats(member_id).
-        let Ok(members) = sock.group_data() else {
+        // 2. Per-member physical path stats collected off-lock via srt_group_data() + srt_bistats(member_id).
+        let Some(members) = members_opt else {
             self.bonding.valid = false;
             set_str_if_changed(&mut self.bonding.group_state, "unknown");
             self.bonding.path_total_mbps = 0.0;
@@ -639,7 +690,7 @@ impl LegAccumulator {
         let mut running_members = 0usize;
         let mut broken_members = 0usize;
 
-        for (idx, m) in members.iter().enumerate() {
+        for (idx, (m, mst_opt)) in members.iter().enumerate() {
             let identity = (m.socket_id, m.token);
             let track = self.member_tracks.entry(identity).or_insert_with(|| MemberTrack {
                 joined_at_ms: now_ms,
@@ -681,65 +732,64 @@ impl LegAccumulator {
                 pkt_belated_total: None,
             };
 
-            if matches!(m.sock_state, SRTS_CONNECTED | SRTS_CLOSING | SRTS_BROKEN) {
-                if let Ok(st) = bistats_raw(m.socket_id, true, true) {
-                    let d = track.baseline.extract_deltas(&st, self.is_ingest);
-                    track.cum_pkts += d.pkts;
-                    track.cum_bytes += d.bytes;
-                    track.cum_lost += d.lost;
-                    track.cum_retrans += d.retrans;
-                    track.cum_dropped += d.dropped;
-                    track.cum_belated += d.belated;
+            if let Some(st) = mst_opt {
+                let d = track.baseline.extract_deltas(st, self.is_ingest);
+                track.cum_pkts += d.pkts;
+                track.cum_bytes += d.bytes;
+                track.cum_lost += d.lost;
+                track.cum_retrans += d.retrans;
+                track.cum_dropped += d.dropped;
+                track.cum_belated += d.belated;
 
-                    // Accumulate physical network totals across all member paths (including departed members)
-                    self.bonding.path_total_pkts += d.pkts;
-                    self.bonding.path_total_bytes += d.bytes;
-                    self.bonding.path_total_lost += d.lost;
-                    self.bonding.path_total_retrans += d.retrans;
-                    self.bonding.path_total_dropped += d.dropped;
+                // Accumulate physical network totals across all member paths (including departed members)
+                self.bonding.path_total_pkts += d.pkts;
+                self.bonding.path_total_bytes += d.bytes;
+                self.bonding.path_total_lost += d.lost;
+                self.bonding.path_total_retrans += d.retrans;
+                self.bonding.path_total_dropped += d.dropped;
+                self.snap.pkt_rcv_undecrypt_total += d.undecrypt;
 
-                    m_snap.valid = true;
-                    m_snap.rtt_ms = if st.msRTT >= 0.0 && st.msRTT.is_finite() {
-                        Some(round1(st.msRTT))
-                    } else {
-                        None
-                    };
-                    m_snap.pkt_total = track.cum_pkts;
-                    m_snap.byte_total = track.cum_bytes;
-                    m_snap.pkt_lost_total = track.cum_lost;
-                    m_snap.pkt_retrans_total = track.cum_retrans;
-                    m_snap.pkt_dropped_total = track.cum_dropped;
-                    m_snap.pkt_belated_total = if self.is_ingest {
-                        Some(track.cum_belated)
-                    } else {
-                        None // unsupported on sender side
-                    };
+                m_snap.valid = true;
+                m_snap.rtt_ms = if st.msRTT >= 0.0 && st.msRTT.is_finite() {
+                    Some(round1(st.msRTT))
+                } else {
+                    None
+                };
+                m_snap.pkt_total = track.cum_pkts;
+                m_snap.byte_total = track.cum_bytes;
+                m_snap.pkt_lost_total = track.cum_lost;
+                m_snap.pkt_retrans_total = track.cum_retrans;
+                m_snap.pkt_dropped_total = track.cum_dropped;
+                m_snap.pkt_belated_total = if self.is_ingest {
+                    Some(track.cum_belated)
+                } else {
+                    None // unsupported on sender side
+                };
 
-                    let win_rate = track.rate_win.record(now, m_snap.byte_total);
-                    let instant_rate = if self.is_ingest {
-                        st.mbpsRecvRate
-                    } else {
-                        st.mbpsSendRate
-                    };
-                    m_snap.mbps = effective_rate_mbps(win_rate, instant_rate);
-                    sum_member_mbps += m_snap.mbps;
-                    max_member_mbps = max_member_mbps.max(m_snap.mbps);
+                let win_rate = track.rate_win.record(now, m_snap.byte_total);
+                let instant_rate = if self.is_ingest {
+                    st.mbpsRecvRate
+                } else {
+                    st.mbpsSendRate
+                };
+                m_snap.mbps = effective_rate_mbps(win_rate, instant_rate);
+                sum_member_mbps += m_snap.mbps;
+                max_member_mbps = max_member_mbps.max(m_snap.mbps);
 
-                    if m.member_state == SRT_GST_RUNNING {
-                        if st.msRTT > 0.0 && st.msRTT < best_rtt {
-                            best_rtt = st.msRTT;
-                        }
-                        if self.is_ingest {
-                            sum_buf_ms += f64::from(st.msRcvBuf.max(0));
-                            max_tsbpd = max_tsbpd.max(f64::from(st.msRcvTsbPdDelay.max(0)));
-                        } else {
-                            sum_buf_ms += f64::from(st.msSndBuf.max(0));
-                            max_tsbpd = max_tsbpd.max(f64::from(st.msSndTsbPdDelay.max(0)));
-                        }
-                        buf_count += 1;
-                        sum_link_bw += st.mbpsBandwidth.max(0.0);
-                        max_bw = max_bw.max(st.mbpsMaxBW.max(0.0));
+                if m.member_state == SRT_GST_RUNNING {
+                    if st.msRTT > 0.0 && st.msRTT.is_finite() && st.msRTT < best_rtt {
+                        best_rtt = st.msRTT;
                     }
+                    if self.is_ingest {
+                        sum_buf_ms += f64::from(st.msRcvBuf.max(0));
+                        max_tsbpd = max_tsbpd.max(f64::from(st.msRcvTsbPdDelay.max(0)));
+                    } else {
+                        sum_buf_ms += f64::from(st.msSndBuf.max(0));
+                        max_tsbpd = max_tsbpd.max(f64::from(st.msSndTsbPdDelay.max(0)));
+                    }
+                    buf_count += 1;
+                    sum_link_bw += clean_nonneg_f64(st.mbpsBandwidth);
+                    max_bw = max_bw.max(clean_nonneg_f64(st.mbpsMaxBW));
                 }
             }
             self.bonding.members.push(m_snap);
@@ -747,17 +797,17 @@ impl LegAccumulator {
 
         // Prune departed member sockets cleanly (N <= 16; zero-alloc linear scan).
         self.member_tracks
-            .retain(|id, _| members.iter().any(|m| (m.socket_id, m.token) == *id));
+            .retain(|id, _| members.iter().any(|(m, _)| (m.socket_id, m.token) == *id));
 
         let path_win_mbps = self.path_rate_win.record(now, self.bonding.path_total_bytes);
         let eff_path_mbps = effective_rate_mbps(path_win_mbps, sum_member_mbps);
 
         if let Some(idx) = active_peer_idx {
-            set_str_if_changed(&mut self.snap.peer_ip, &members[idx].peer_ip);
+            set_str_if_changed(&mut self.snap.peer_ip, &members[idx].0.peer_ip);
         }
         self.snap.is_bonding = true;
         if self.snap.bonding_mode.is_empty() {
-            self.snap.bonding_mode.push_str(sock.group_type_str());
+            self.snap.bonding_mode.push_str(group_type);
         }
         self.snap.rtt_ms = if best_rtt.is_finite() {
             round1(best_rtt)
@@ -786,24 +836,15 @@ impl LegAccumulator {
 
         // Do NOT copy physical member sum of lost/retrans into group media loss/drop; keep top-level
         // pkt_lost_total / pkt_retrans_total at 0 unless single-link, while exposing member totals under bonding.
-        if self.is_ingest {
-            self.snap.remote_rcv_drop_pkts = if self.bonding.native_group.valid {
-                self.bonding.native_group.group_drop_pkts_total
-            } else {
-                None
-            };
-            self.snap.remote_rcv_loss_pkts = None;
-        } else {
-            self.snap.remote_rcv_drop_pkts = None;
-            self.snap.remote_rcv_loss_pkts = None;
-        }
+        self.snap.remote_rcv_loss_pkts = None;
 
         self.bonding.enabled = true;
         set_str_if_changed(&mut self.bonding.mode, &self.snap.bonding_mode);
-        self.bonding.group_id = sock.raw();
+        self.bonding.group_id = group_fd;
+        let missing_expected = expected_members > 1 && running_members < expected_members;
         let next_state = if running_members == 0 {
             "disconnected"
-        } else if broken_members > 0 {
+        } else if broken_members > 0 || missing_expected {
             "degraded"
         } else {
             "connected"
@@ -813,6 +854,7 @@ impl LegAccumulator {
         self.bonding.valid = true;
         self.bonding.path_total_mbps = eff_path_mbps;
     }
+
     // The compatibility totals combine only counter sources with the same units.
     fn snapshot(&self) -> LegStatsSnapshot {
         let mut snap = self.snap.clone();
@@ -823,7 +865,54 @@ impl LegAccumulator {
         snap.pkt_total = snap.pkt_unique_total;
         snap.byte_total = snap.byte_unique_total;
         snap.pkt_dropped_total += self.bonding.native_group.group_drop_pkts_total.unwrap_or(0);
+        // Keep ingest remote_rcv_drop_pkts monotonic across single <-> bonding transitions.
+        snap.remote_rcv_drop_pkts = if self.is_ingest {
+            if self.snap.stats_valid {
+                Some(snap.pkt_dropped_total)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         snap
+    }
+}
+
+/// Raw native libsrt readings collected outside `EngineTelemetry`'s mutex so HTTP `/v1/stats`
+/// never stalls behind libsrt FFI locks.
+pub enum RawLegSample {
+    Single(Option<SRT_TRACEBSTATS>),
+    Group {
+        group_fd: SRTSOCKET,
+        group_type: &'static str,
+        group_stats: Option<SRT_TRACEBSTATS>,
+        members: Option<Vec<(GroupMemberInfo, Option<SRT_TRACEBSTATS>)>>,
+    },
+}
+
+pub fn collect_raw_leg_sample(sock: &SrtSocket) -> RawLegSample {
+    if !sock.is_group() {
+        return RawLegSample::Single(bistats_raw(sock.raw(), true, true).ok());
+    }
+    let group_stats = bistats_raw(sock.raw(), false, true).ok();
+    let members = sock.group_data().ok().map(|list| {
+        list.into_iter()
+            .map(|m| {
+                let st = if matches!(m.sock_state, SRTS_CONNECTED | SRTS_CLOSING | SRTS_BROKEN) {
+                    bistats_raw(m.socket_id, true, true).ok()
+                } else {
+                    None
+                };
+                (m, st)
+            })
+            .collect()
+    });
+    RawLegSample::Group {
+        group_fd: sock.raw(),
+        group_type: sock.group_type_str(),
+        group_stats,
+        members,
     }
 }
 
@@ -834,15 +923,17 @@ pub struct EngineTelemetry {
     srt_version: String,
     instance_id: String,
     started_at: Instant,
-    sample_seq: AtomicU64,
-    sampled_at_ms: AtomicI64,
-    last_ingest_unix: AtomicU64,
+    last_ingest_mono_ns: AtomicI64,
+    workers_alive: AtomicBool,
+    expected_egress_members: AtomicU64,
 
-    // Coarse-grained protocol stats state protected by a short-lived Mutex (also serializes srt_bistats).
+    // Coarse-grained protocol stats state protected by a short-lived Mutex.
     inner: Mutex<TelemetryState>,
 }
 
 struct TelemetryState {
+    sample_seq: u64,
+    sampled_at_ms: i64,
     ingest: LegAccumulator,
     egress: LegAccumulator,
     src_buf: SocketBufInspect,
@@ -857,10 +948,12 @@ impl EngineTelemetry {
             srt_version,
             instance_id: generate_instance_id(),
             started_at: Instant::now(),
-            sample_seq: AtomicU64::new(1),
-            sampled_at_ms: AtomicI64::new(now_ms),
-            last_ingest_unix: AtomicU64::new(0),
+            last_ingest_mono_ns: AtomicI64::new(0),
+            workers_alive: AtomicBool::new(true),
+            expected_egress_members: AtomicU64::new(0),
             inner: Mutex::new(TelemetryState {
+                sample_seq: 1,
+                sampled_at_ms: now_ms,
                 ingest: LegAccumulator::new(true),
                 egress: LegAccumulator::new(false),
                 src_buf: SocketBufInspect::default(),
@@ -873,9 +966,17 @@ impl EngineTelemetry {
         &self.instance_id
     }
 
+    pub fn set_expected_egress_members(&self, n: usize) {
+        self.expected_egress_members.store(n as u64, Ordering::Relaxed);
+    }
+
+    pub fn set_workers_alive(&self, alive: bool) {
+        self.workers_alive.store(alive, Ordering::Release);
+    }
+
     #[inline]
-    pub fn mark_ingest_activity(&self, now_unix: u64) {
-        self.last_ingest_unix.store(now_unix, Ordering::Relaxed);
+    pub fn mark_ingest_activity_mono(&self, now_mono_ns: i64) {
+        self.last_ingest_mono_ns.store(now_mono_ns, Ordering::Relaxed);
     }
 
     pub fn set_src_buf(&self, buf: SocketBufInspect) {
@@ -918,11 +1019,12 @@ impl EngineTelemetry {
     fn on_leg_disconnected(
         &self,
         is_ingest: bool,
-        final_sock: Option<&SrtSocket>,
+        final_raw: Option<&RawLegSample>,
         app_logical_bytes: u64,
     ) {
         let now = Instant::now();
         let now_ms = unix_now_ms();
+        let expected_egress = self.expected_egress_members.load(Ordering::Relaxed) as usize;
         let mut guard = self.inner.lock().unwrap();
         let leg = if is_ingest {
             &mut guard.ingest
@@ -930,8 +1032,13 @@ impl EngineTelemetry {
             &mut guard.egress
         };
         leg.update_logical_app_rate(now, app_logical_bytes);
-        if let Some(sock) = final_sock {
-            leg.sample_socket(sock, now, now_ms);
+        if let Some(raw) = final_raw {
+            leg.apply_raw_sample(
+                raw,
+                now,
+                now_ms,
+                if is_ingest { 0 } else { expected_egress },
+            );
         }
         leg.on_disconnected(now_ms);
     }
@@ -948,8 +1055,8 @@ impl EngineTelemetry {
         self.on_leg_connected(true, group_id, peer_ip, encrypted, is_bonding, bonding_mode, buf);
     }
 
-    pub fn on_ingest_disconnected(&self, final_sock: Option<&SrtSocket>, app_rx_bytes: u64) {
-        self.on_leg_disconnected(true, final_sock, app_rx_bytes);
+    pub fn on_ingest_disconnected(&self, final_raw: Option<&RawLegSample>, app_rx_bytes: u64) {
+        self.on_leg_disconnected(true, final_raw, app_rx_bytes);
     }
 
     pub fn on_egress_connected(
@@ -964,41 +1071,42 @@ impl EngineTelemetry {
         self.on_leg_connected(false, group_id, peer_ip, encrypted, is_bonding, bonding_mode, buf);
     }
 
-    pub fn on_egress_disconnected(&self, final_sock: Option<&SrtSocket>, app_tx_bytes: u64) {
-        self.on_leg_disconnected(false, final_sock, app_tx_bytes);
+    pub fn on_egress_disconnected(&self, final_raw: Option<&RawLegSample>, app_tx_bytes: u64) {
+        self.on_leg_disconnected(false, final_raw, app_tx_bytes);
     }
 
-    /// Invoked ONLY by the single periodic `stats_loop` worker thread.
-    pub fn sample_tick(
+    /// Invoked ONLY by the single periodic `stats_loop` worker thread using pre-collected FFI samples.
+    pub fn apply_tick(
         &self,
-        ingest_sock: Option<&SrtSocket>,
-        egress_sock: Option<&SrtSocket>,
+        ingest_raw: Option<&RawLegSample>,
+        egress_raw: Option<&RawLegSample>,
         app_rx_bytes: u64,
         app_tx_bytes: u64,
     ) {
         let now = Instant::now();
         let now_ms = unix_now_ms();
-        {
-            let mut guard = self.inner.lock().unwrap();
-            guard.ingest.update_logical_app_rate(now, app_rx_bytes);
-            if let Some(sock) = ingest_sock {
-                guard.ingest.sample_socket(sock, now, now_ms);
-            }
-            guard.egress.update_logical_app_rate(now, app_tx_bytes);
-            if let Some(sock) = egress_sock {
-                guard.egress.sample_socket(sock, now, now_ms);
-            }
-            self.sampled_at_ms.store(now_ms, Ordering::Relaxed);
-            self.sample_seq.fetch_add(1, Ordering::Relaxed);
+        let expected_egress = self.expected_egress_members.load(Ordering::Relaxed) as usize;
+        let mut guard = self.inner.lock().unwrap();
+        guard.ingest.update_logical_app_rate(now, app_rx_bytes);
+        if let Some(raw) = ingest_raw {
+            guard.ingest.apply_raw_sample(raw, now, now_ms, 0);
         }
+        guard.egress.update_logical_app_rate(now, app_tx_bytes);
+        if let Some(raw) = egress_raw {
+            guard
+                .egress
+                .apply_raw_sample(raw, now, now_ms, expected_egress);
+        }
+        guard.sampled_at_ms = now_ms;
+        guard.sample_seq += 1;
     }
 
     pub fn is_flowing(&self) -> bool {
-        let last = self.last_ingest_unix.load(Ordering::Relaxed);
+        let last = self.last_ingest_mono_ns.load(Ordering::Relaxed);
         if last == 0 {
             return false;
         }
-        unix_now_sec().saturating_sub(last) <= 3
+        monotonic_now_ns().saturating_sub(last) <= 3_000_000_000
     }
 
     pub fn health_snapshot(
@@ -1009,7 +1117,7 @@ impl EngineTelemetry {
         rx_ok_bytes: u64,
     ) -> HealthSnapshot {
         HealthSnapshot {
-            ok: true,
+            ok: self.workers_alive.load(Ordering::Acquire),
             flowing: self.is_flowing(),
             packets: rx_ok_pkts,
             bytes: rx_ok_bytes,
@@ -1031,9 +1139,11 @@ impl EngineTelemetry {
         egress_ts: TsCcSnapshot,
         latency: EngineLatencySnapshot,
     ) -> StatsSnapshot {
-        let (ingest, egress, ingest_bonding, egress_bonding, src_buf, dst_buf) = {
+        let (sampled_at_ms, sample_seq, ingest, egress, ingest_bonding, egress_bonding, src_buf, dst_buf) = {
             let guard = self.inner.lock().unwrap();
             (
+                guard.sampled_at_ms,
+                guard.sample_seq,
                 guard.ingest.snapshot(),
                 guard.egress.snapshot(),
                 guard.ingest.bonding.clone(),
@@ -1048,10 +1158,10 @@ impl EngineTelemetry {
             instance_id: self.instance_id.clone(),
             channel_id: self.channel_id.clone(),
             ts_unix: unix_now_sec() as i64,
-            sampled_at_ms: self.sampled_at_ms.load(Ordering::Relaxed),
+            sampled_at_ms,
             protocol_counters_version: 1,
             uptime_sec: self.started_at.elapsed().as_secs() as i64,
-            sample_seq: self.sample_seq.load(Ordering::Relaxed),
+            sample_seq,
             video_fps,
             preview_viewers: viewers,
             ingest,
@@ -1163,5 +1273,62 @@ mod counter_tests {
         assert_eq!(SocketTotalBaseline::delta_counter32(3, &mut prior, true), 5);
         prior = 150;
         assert_eq!(SocketTotalBaseline::delta_counter32(4, &mut prior, true), 4);
+    }
+
+    #[test]
+    fn disconnect_clears_stats_valid_and_session_metadata() {
+        let mut leg = LegAccumulator::new(true);
+        leg.on_connected(1, "1.2.3.4".to_string(), true, false, String::new(), 1000);
+        leg.snap.stats_valid = true;
+        leg.snap.max_bw_mbps = 50.0;
+        leg.on_disconnected(2000);
+        assert!(!leg.snap.connected);
+        assert!(!leg.snap.stats_valid);
+        assert!(leg.snap.peer_ip.is_empty());
+        assert!(!leg.snap.encrypted);
+        assert_eq!(leg.snap.max_bw_mbps, 0.0);
+        assert!(leg.snapshot().remote_rcv_drop_pkts.is_none());
+    }
+
+    #[test]
+    fn remote_rcv_drop_pkts_stays_monotonic_across_single_and_group() {
+        let mut leg = LegAccumulator::new(true);
+        leg.snap.stats_valid = true;
+        leg.snap.pkt_dropped_total = 7;
+        assert_eq!(leg.snapshot().remote_rcv_drop_pkts, Some(7));
+        leg.bonding.native_group.group_drop_pkts_total = Some(3);
+        assert_eq!(leg.snapshot().remote_rcv_drop_pkts, Some(10));
+        // Switching back to single-link keeps cumulative drop total >= 10.
+        leg.snap.pkt_dropped_total = 9;
+        assert_eq!(leg.snapshot().remote_rcv_drop_pkts, Some(12));
+    }
+
+    #[test]
+    fn clean_nonneg_f64_filters_nan_and_inf() {
+        assert_eq!(super::clean_nonneg_f64(f64::NAN), 0.0);
+        assert_eq!(super::clean_nonneg_f64(f64::INFINITY), 0.0);
+        assert_eq!(super::clean_nonneg_f64(-5.0), 0.0);
+        assert_eq!(super::clean_nonneg_f64(12.5), 12.5);
+    }
+
+    #[test]
+    fn group_state_degraded_when_running_members_below_expected() {
+        use crate::srt::GroupMemberInfo;
+        use srt_sys::{SRT_GST_RUNNING, SRTS_CONNECTED};
+        let mut leg = LegAccumulator::new(false);
+        let member = GroupMemberInfo {
+            socket_id: 1,
+            token: 10,
+            peer_ip: "127.0.0.1".to_string(),
+            peer_addr: None,
+            sock_state: SRTS_CONNECTED,
+            member_state: SRT_GST_RUNNING,
+            weight: 1,
+        };
+        let members = vec![(member, None)];
+        leg.apply_group(99, "broadcast", None, Some(&members), std::time::Instant::now(), 1000, 2);
+        assert_eq!(leg.bonding.group_state, "degraded");
+        leg.apply_group(99, "broadcast", None, Some(&members), std::time::Instant::now(), 1500, 1);
+        assert_eq!(leg.bonding.group_state, "connected");
     }
 }

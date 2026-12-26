@@ -38,6 +38,9 @@ pub struct TsCcSnapshot {
     pub active_pids: usize,
     /// True once at least one valid 188-byte TS packet has been observed in the current session.
     pub has_ts_lock: bool,
+    /// Number of packets for untracked PIDs skipped because the PID table reached MAX_TRACKED_PIDS.
+    #[serde(default)]
+    pub pid_table_overflows_total: u64,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -169,9 +172,9 @@ impl TsCcState {
                 }
             }
 
-            // Before accepting the very first TS lock on an unknown payload, require either
-            // exact 188-byte multiple with 0x47 at every boundary (when >= 2 packets) or valid header.
-            if !self.snap.has_ts_lock && !parsed_any && n >= 2 * TS_PACKET_SIZE {
+            // Before accepting the very first TS lock on an unknown payload, require a second
+            // 0x47 sync byte when a full following packet exists at `off + TS_PACKET_SIZE`.
+            if !self.snap.has_ts_lock && !parsed_any && off + 2 * TS_PACKET_SIZE <= n {
                 if payload[off + TS_PACKET_SIZE] != TS_SYNC_BYTE {
                     self.snap.non_ts_payloads_total += 1;
                     return;
@@ -237,6 +240,8 @@ impl TsCcState {
                     self.pids[idx].last_cc = cc;
                     self.pids[idx].dup_streak = 0;
                     self.pids[idx].last_payload_hash = 0;
+                } else {
+                    self.snap.pid_table_overflows_total += 1;
                 }
             }
             return;
@@ -251,6 +256,7 @@ impl TsCcState {
         let pay_hash = fast_hash_64(&pkt[payload_start..]);
 
         let Some((idx, existed)) = self.lookup_or_insert_pid(pid) else {
+            self.snap.pid_table_overflows_total += 1;
             return;
         };
 
@@ -302,6 +308,7 @@ struct TsCcShared {
     partial_ts_bytes_total: AtomicU64,
     active_pids: AtomicUsize,
     has_ts_lock: AtomicBool,
+    pid_table_overflows_total: AtomicU64,
 }
 
 /// Lock-free reader handle for publishing MPEG-TS CC snapshots to the read-only HTTP API.
@@ -326,6 +333,7 @@ impl TsCcReader {
             partial_ts_bytes_total: self.shared.partial_ts_bytes_total.load(Ordering::Relaxed),
             active_pids: self.shared.active_pids.load(Ordering::Relaxed),
             has_ts_lock,
+            pid_table_overflows_total: self.shared.pid_table_overflows_total.load(Ordering::Relaxed),
         }
     }
 }
@@ -390,6 +398,7 @@ impl TsCcWriter {
         sync_u64!(null_packets_total);
         sync_u64!(non_ts_payloads_total);
         sync_u64!(partial_ts_bytes_total);
+        sync_u64!(pid_table_overflows_total);
         if cur.active_pids != pub_snap.active_pids {
             self.shared
                 .active_pids
@@ -605,5 +614,30 @@ mod tests {
         assert_eq!(reset.active_pids, 0);
         assert_eq!(reset.ts_packets_total, 3);
         assert_eq!(reset.tei_errors_total, 1);
+    }
+
+    #[test]
+    fn resync_at_last_packet_boundary_never_panics() {
+        let mut st = TsCcState::new();
+        let mut payload = vec![0x00u8; 7 * TS_PACKET_SIZE];
+        let last = payload.len() - TS_PACKET_SIZE;
+        payload[last] = TS_SYNC_BYTE;
+        payload[last + 1] = 0x01;
+        payload[last + 2] = 0x00;
+        payload[last + 3] = 0x10;
+        st.observe_payload(&payload);
+        assert_eq!(st.snap.ts_packets_total, 1);
+        assert!(st.snap.has_ts_lock);
+    }
+
+    #[test]
+    fn pid_table_overflow_is_counted() {
+        let mut st = TsCcState::new();
+        for pid in 0..(MAX_TRACKED_PIDS as u16 + 5) {
+            let pkt = make_ts(pid, 0, 1, false, false, 0xAA);
+            st.observe_payload(&pkt);
+        }
+        assert_eq!(st.snap.active_pids, MAX_TRACKED_PIDS);
+        assert_eq!(st.snap.pid_table_overflows_total, 5);
     }
 }

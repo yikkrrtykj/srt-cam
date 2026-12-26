@@ -362,6 +362,46 @@ impl RingQueue {
         })
     }
 
+    /// Atomically settle a successfully sent packet, recycle its buffer, and pop the next
+    /// queued packet (waiting up to `timeout` if empty) under a single mutex acquisition.
+    pub fn settle_ok_and_pop_next<'a>(
+        &'a self,
+        mut inflight: InflightPacket<'a>,
+        timeout: Duration,
+    ) -> Option<InflightPacket<'a>> {
+        inflight.settled = true;
+        let done_len = inflight.len as u64;
+        let done_buf = std::mem::take(&mut inflight.buf);
+        let mut g = self.inner.lock().unwrap();
+        g.inflight_pkts -= 1;
+        g.inflight_bytes -= done_len;
+        g.tx_ok_pkts += 1;
+        g.tx_ok_bytes += done_len;
+        recycle_buf(&mut g.free_pool, self.cap + 4, done_buf);
+        drop(inflight);
+
+        if g.buf.is_empty() && !g.closed {
+            g.waiters += 1;
+            let (guard, _) = self.not_empty.wait_timeout(g, timeout).unwrap();
+            g = guard;
+            g.waiters = g.waiters.saturating_sub(1);
+        }
+        let item = g.buf.pop_front()?;
+        let len_u64 = item.len as u64;
+        g.queue_pending_pkts -= 1;
+        g.queue_pending_bytes -= len_u64;
+        g.inflight_pkts += 1;
+        g.inflight_bytes += len_u64;
+        Some(InflightPacket {
+            queue: self,
+            buf: item.buf,
+            len: item.len,
+            rx_ns: item.rx_ns,
+            enqueued_ns: item.enqueued_ns,
+            settled: false,
+        })
+    }
+
     /// Flush stale buffered packets when a fresh egress session connects so the decoder starts
     /// cleanly at the live edge, recording exact flushed packet and byte counts separately from queue overflow.
     pub fn flush_for_reconnect(&self) -> (u64, u64) {
@@ -573,21 +613,29 @@ mod tests {
     fn concurrent_sampling_never_violates_packet_or_byte_conservation() {
         let q = Arc::new(RingQueue::new(32));
         let done = Arc::new(AtomicBool::new(false));
+        let start = Arc::new(std::sync::Barrier::new(3));
 
         let q_prod = Arc::clone(&q);
+        let start_p = Arc::clone(&start);
         let prod = thread::spawn(move || {
+            start_p.wait();
             for i in 0..4000u32 {
                 let sz = 188 * ((i as usize % 7) + 1);
                 q_prod.enqueue_rx(Arc::from(vec![0x47u8; sz]), i as i64, i as i64);
                 if i % 500 == 250 {
                     let _ = q_prod.flush_for_reconnect();
                 }
+                if i % 64 == 0 {
+                    thread::yield_now();
+                }
             }
         });
 
         let q_cons = Arc::clone(&q);
         let done_c = Arc::clone(&done);
+        let start_c = Arc::clone(&start);
         let cons = thread::spawn(move || {
+            start_c.wait();
             let mut n = 0u64;
             while !done_c.load(Ordering::Relaxed) || q_cons.accounting_snapshot().queue_pending_pkts > 0 {
                 if let Some(pkt) = q_cons.pop_for_send(Duration::from_millis(5)) {
@@ -603,7 +651,9 @@ mod tests {
 
         let q_obs = Arc::clone(&q);
         let done_o = Arc::clone(&done);
+        let start_o = Arc::clone(&start);
         let obs = thread::spawn(move || {
+            start_o.wait();
             let mut checks = 0u64;
             while !done_o.load(Ordering::Relaxed) {
                 let s = q_obs.accounting_snapshot();
@@ -666,5 +716,30 @@ mod tests {
         assert_eq!(snap.tx_ok_pkts, 200);
         assert_eq!(snap.queue_drop_pkts, 6);
         assert_eq!(snap.reconnect_flush_pkts, 4);
+    }
+
+    #[test]
+    fn settle_ok_and_pop_next_preserves_conservation() {
+        let q = RingQueue::new(8);
+        let mut buf = q.take_buf();
+        for i in 0..5u64 {
+            buf[..188].fill(i as u8);
+            let (_, next) = q.enqueue_rx_buf(buf, 188, i as i64, i as i64);
+            buf = next;
+        }
+        let mut cur = q.pop_for_send(Duration::from_millis(5));
+        let mut sent = 0u64;
+        while let Some(inf) = cur {
+            assert_eq!(inf.payload()[0], sent as u8);
+            sent += 1;
+            cur = q.settle_ok_and_pop_next(inf, Duration::from_millis(2));
+        }
+        let snap = q.accounting_snapshot();
+        assert_eq!(sent, 5);
+        assert!(snap.conservation_ok, "snap={snap:?}");
+        assert_eq!(snap.rx_ok_pkts, 5);
+        assert_eq!(snap.tx_ok_pkts, 5);
+        assert_eq!(snap.inflight_pkts, 0);
+        assert_eq!(snap.queue_pending_pkts, 0);
     }
 }

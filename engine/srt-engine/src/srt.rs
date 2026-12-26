@@ -14,9 +14,16 @@ static SRT_INIT: Once = Once::new();
 pub fn ensure_srt_started() {
     SRT_INIT.call_once(|| unsafe {
         let rc = srt_startup();
-        assert_eq!(rc, 0, "srt_startup failed");
+        assert!(rc >= 0, "srt_startup failed with rc={rc}");
         srt_setloglevel(SRT_LOG_CRIT);
     });
+}
+
+/// Tear down libsrt cleanly right before process exit (after all engine handles stopped).
+pub fn cleanup_srt() {
+    unsafe {
+        let _ = srt_cleanup();
+    }
 }
 
 /// Format runtime libsrt version (e.g. `1.5.4`).
@@ -126,6 +133,7 @@ pub struct GroupMemberInfo {
     pub socket_id: SRTSOCKET,
     pub token: i32,
     pub peer_ip: String,
+    pub peer_addr: Option<SocketAddr>,
     pub sock_state: i32,
     pub member_state: i32,
     pub weight: u16,
@@ -175,10 +183,12 @@ impl SrtSocket {
     }
 
     pub fn from_raw(raw: SRTSOCKET) -> Self {
-        Self {
-            raw,
-            group_type: None,
-        }
+        let group_type = if (raw & SRTGROUP_MASK) != 0 {
+            get_raw_i32(raw, SRTO_GROUPTYPE).ok()
+        } else {
+            None
+        };
+        Self { raw, group_type }
     }
 
     #[inline]
@@ -249,7 +259,9 @@ impl SrtSocket {
     pub fn apply_common_live_opts(&self, opts: &SocketOpts, is_listener: bool) -> Result<(), SrtError> {
         self.apply_base_live_opts(opts, is_listener)?;
         self.set_bool(SRTO_NAKREPORT, true)?;
-        self.set_i32(SRTO_PAYLOADSIZE, SRT_LIVE_DEF_PLSIZE)?;
+        // Accept/relay up to SRT_LIVE_MAX_PLSIZE (1456B) so >1316B live senders never trigger SRT_ELARGEMSG;
+        // 7x188 MPEG-TS frames are still transmitted at exact 1316B.
+        self.set_i32(SRTO_PAYLOADSIZE, SRT_LIVE_MAX_PLSIZE)?;
         self.set_i32(SRTO_PEERIDLETIMEO, 5000)?;
         if is_listener {
             self.set_bool(SRTO_REUSEADDR, true)?;
@@ -436,13 +448,13 @@ impl SrtSocket {
         }
         let mut out = Vec::with_capacity(len.min(buf.len()));
         for item in &buf[..len.min(buf.len())] {
-            let peer_ip = from_sockaddr(&item.peeraddr)
-                .map(|a| a.ip().to_string())
-                .unwrap_or_default();
+            let peer_addr = from_sockaddr(&item.peeraddr);
+            let peer_ip = peer_addr.map(|a| a.ip().to_string()).unwrap_or_default();
             out.push(GroupMemberInfo {
                 socket_id: item.id,
                 token: item.token,
                 peer_ip,
+                peer_addr,
                 sock_state: item.sockstate,
                 member_state: item.memberstate,
                 weight: item.weight,
@@ -615,11 +627,22 @@ pub fn create_live_listener(addr: SocketAddr, opts: &SocketOpts) -> Result<SrtSo
     Ok(sock)
 }
 
-/// Connect an SRT Caller (single or native `SRT_GROUP` Bonding Caller).
+/// Connect an SRT Caller (single or native `SRT_GROUP` Bonding Caller) with default stability timeout.
 pub fn connect_live_caller(
     targets: &[SocketAddr],
     bonding_mode: BondingMode,
     opts: &SocketOpts,
+) -> Result<SrtSocket, SrtError> {
+    let min_stable = (opts.latency_ms / 2).clamp(60, 2000);
+    connect_live_caller_with_stable(targets, bonding_mode, opts, min_stable)
+}
+
+/// Connect an SRT Caller (single or native `SRT_GROUP` Bonding Caller) with explicit `SRTO_GROUPMINSTABLETIMEO`.
+pub fn connect_live_caller_with_stable(
+    targets: &[SocketAddr],
+    bonding_mode: BondingMode,
+    opts: &SocketOpts,
+    group_min_stable_ms: i32,
 ) -> Result<SrtSocket, SrtError> {
     assert!(!targets.is_empty());
 
@@ -645,9 +668,35 @@ pub fn connect_live_caller(
     let group = SrtSocket::new_group(gtype)?;
     // Apply group-level options before connect_group.
     group.apply_base_live_opts(opts, false)?;
+    group.set_i32(SRTO_PAYLOADSIZE, SRT_LIVE_MAX_PLSIZE)?;
+    group.set_i32(SRTO_GROUPMINSTABLETIMEO, group_min_stable_ms.clamp(60, 2000))?;
     group.set_i32(SRTO_CONNTIMEO, 3000)?;
 
-    // Build per-member endpoint configs with optional weight (for Backup mode, descending priority).
+    connect_targets_into_group(group.raw(), targets, opts, None)?;
+    group.set_io_timeouts(opts.rcv_timeout_ms, opts.snd_timeout_ms);
+    Ok(group)
+}
+
+/// Re-dial missing `(addr, weight)` targets into an already-connected `SRT_GROUP` caller socket.
+pub fn connect_missing_group_members(
+    group_fd: SRTSOCKET,
+    targets: &[(SocketAddr, u16)],
+    opts: &SocketOpts,
+) -> Result<(), SrtError> {
+    if targets.is_empty() {
+        return Ok(());
+    }
+    let addrs: Vec<SocketAddr> = targets.iter().map(|(a, _)| *a).collect();
+    let weights: Vec<u16> = targets.iter().map(|(_, w)| *w).collect();
+    connect_targets_into_group(group_fd, &addrs, opts, Some(&weights))
+}
+
+fn connect_targets_into_group(
+    group_fd: SRTSOCKET,
+    targets: &[SocketAddr],
+    opts: &SocketOpts,
+    explicit_weights: Option<&[u16]>,
+) -> Result<(), SrtError> {
     let mut cfgs: Vec<SRT_SOCKGROUPCONFIG> = Vec::with_capacity(targets.len());
     let mut opt_handles: Vec<*mut SRT_SOCKOPT_CONFIG> = Vec::with_capacity(targets.len());
 
@@ -660,7 +709,9 @@ pub fn connect_live_caller(
                 len,
             )
         };
-        ep.weight = (targets.len() - idx) as u16;
+        ep.weight = explicit_weights
+            .and_then(|ws| ws.get(idx).copied())
+            .unwrap_or((targets.len() - idx) as u16);
         let mcfg = unsafe { srt_create_config() };
         if !mcfg.is_null() {
             unsafe {
@@ -678,15 +729,13 @@ pub fn connect_live_caller(
         cfgs.push(ep);
     }
 
-    let rc = unsafe { srt_connect_group(group.raw(), cfgs.as_mut_ptr(), cfgs.len() as c_int) };
+    let rc = unsafe { srt_connect_group(group_fd, cfgs.as_mut_ptr(), cfgs.len() as c_int) };
 
     for handle in opt_handles {
         unsafe { srt_delete_config(handle) };
     }
 
-    check_rc(rc)?;
-    group.set_io_timeouts(opts.rcv_timeout_ms, opts.snd_timeout_ms);
-    Ok(group)
+    check_rc(rc)
 }
 
 /// RAII wrapper around `srt_epoll`.

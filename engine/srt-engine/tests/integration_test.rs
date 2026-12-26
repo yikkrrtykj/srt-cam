@@ -30,6 +30,7 @@ fn test_engine_config(queue_cap: usize) -> EngineConfig {
         stats_interval_ms: 100,
         max_preview_viewers: 4,
         preview_timeout_sec: 5,
+        ..EngineConfig::default()
     }
 }
 
@@ -1039,4 +1040,166 @@ fn process_restart_produces_distinct_instance_id() {
     e2.stop();
 
     assert_ne!(id1, id2, "each engine process startup must mint a unique instance_id");
+}
+
+#[test]
+fn relays_live_payload_larger_than_1316_bytes() {
+    let mut engine = EngineHandle::start(test_engine_config(64)).expect("start engine");
+    let ingest_addr = engine.ingest_addr();
+    let egress_addr = engine.egress_listen_addr().expect("egress listener addr");
+    let api_addr = engine.api_addr();
+
+    let opts = test_client_opts();
+    let sender = connect_live_caller(&[ingest_addr], BondingMode::None, &opts).expect("sender");
+    let receiver =
+        connect_live_caller(&[egress_addr], BondingMode::None, &opts).expect("receiver");
+
+    assert!(wait_until(Duration::from_secs(4), || {
+        let s = fetch_stats(api_addr);
+        s.ingest.connected && s.egress.connected
+    }));
+
+    let mut payload = vec![0x5Au8; 1400];
+    payload[0..4].copy_from_slice(&0xDEADBEEFu32.to_be_bytes());
+    let expected = payload.clone();
+
+    let recv_th = thread::spawn(move || {
+        let mut buf = vec![0u8; 2048];
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < deadline {
+            match receiver.recv_msg(&mut buf) {
+                Ok(n) => return Some(buf[..n].to_vec()),
+                Err(e) if e.is_timeout_or_wouldblock() => continue,
+                Err(_) => return None,
+            }
+        }
+        None
+    });
+
+    sender
+        .send_msg(&payload)
+        .expect("send 1400B payload without SRT_ELARGEMSG");
+    let received = recv_th.join().unwrap().expect("receive 1400B payload");
+    assert_eq!(received, expected, "1400B live payload must relay verbatim");
+
+    drop(sender);
+    engine.stop();
+}
+
+#[test]
+fn http_api_head_healthz_keep_alive_and_prompt_shutdown() {
+    let mut engine = EngineHandle::start(test_engine_config(32)).expect("start engine");
+    let api_addr = engine.api_addr();
+
+    let mut stream = TcpStream::connect(api_addr).expect("connect api");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("set read timeout");
+
+    // 1. HEAD /v1/healthz returns headers with empty body over Keep-Alive.
+    stream
+        .write_all(b"HEAD /v1/healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n")
+        .expect("write HEAD");
+    let (status1, body1) = read_one_http_response(&mut stream, false);
+    assert_eq!(status1, 200);
+    assert!(body1.is_empty(), "HEAD /v1/healthz must have empty body");
+
+    // 2. Reuse the exact same TCP connection for two consecutive GET /v1/stats calls.
+    for _ in 0..2 {
+        stream
+            .write_all(b"GET /v1/stats HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n")
+            .expect("write GET /v1/stats");
+        let (status, body) = read_one_http_response(&mut stream, true);
+        assert_eq!(status, 200);
+        let snap: StatsSnapshot = serde_json::from_slice(&body).expect("parse stats json");
+        assert!(snap.app.conservation_ok);
+    }
+
+    // 3. Engine stop must return promptly even while an idle Keep-Alive socket remains open.
+    let stop_start = Instant::now();
+    engine.stop();
+    let elapsed = stop_start.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "engine.stop() took {elapsed:?} with an idle Keep-Alive connection open"
+    );
+    drop(stream);
+}
+
+fn read_one_http_response(stream: &mut TcpStream, expect_body: bool) -> (u16, Vec<u8>) {
+    let mut raw = Vec::with_capacity(4096);
+    let mut tmp = [0u8; 1024];
+    let header_end = loop {
+        let n = stream.read(&mut tmp).expect("read http header");
+        assert!(n > 0, "unexpected EOF waiting for HTTP header");
+        raw.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+    };
+    let head = String::from_utf8_lossy(&raw[..header_end]);
+    let mut lines = head.split("\r\n");
+    let status_line = lines.next().expect("status line");
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .expect("status code")
+        .parse()
+        .expect("parse status code");
+    let mut content_len: usize = 0;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                content_len = v.trim().parse().expect("content-length");
+            }
+        }
+    }
+    if !expect_body {
+        assert!(content_len > 0, "HEAD /v1/healthz must advertise Content-Length");
+        return (status, raw[header_end..].to_vec());
+    }
+    let mut body = raw[header_end..].to_vec();
+    while body.len() < content_len {
+        let n = stream.read(&mut tmp).expect("read http body");
+        assert!(n > 0, "unexpected EOF reading HTTP body");
+        body.extend_from_slice(&tmp[..n]);
+    }
+    if body.len() > content_len {
+        body.truncate(content_len);
+    }
+    (status, body)
+}
+
+#[test]
+fn disconnected_leg_clears_stats_valid_peer_ip_encrypted_and_max_bw() {
+    let mut cfg = test_engine_config(32);
+    cfg.passphrase = Some("supersecretpassphrase".to_string());
+    cfg.pbkeylen = 16;
+    let mut engine = EngineHandle::start(cfg).expect("start encrypted engine");
+    let ingest_addr = engine.ingest_addr();
+    let api_addr = engine.api_addr();
+
+    let mut opts = test_client_opts();
+    opts.passphrase = Some("supersecretpassphrase".to_string());
+    opts.pbkeylen = 16;
+    let sender = connect_live_caller(&[ingest_addr], BondingMode::None, &opts).expect("sender");
+
+    assert!(wait_until(Duration::from_secs(4), || {
+        let s = fetch_stats(api_addr);
+        s.ingest.connected && s.ingest.stats_valid && s.ingest.encrypted && !s.ingest.peer_ip.is_empty()
+    }));
+
+    drop(sender);
+    assert!(wait_until(Duration::from_secs(5), || {
+        let s = fetch_stats(api_addr);
+        !s.ingest.connected
+    }));
+
+    let s = fetch_stats(api_addr);
+    assert!(!s.ingest.stats_valid, "stats_valid must reset on disconnect");
+    assert!(s.ingest.peer_ip.is_empty(), "peer_ip must reset on disconnect");
+    assert!(!s.ingest.encrypted, "encrypted must reset on disconnect");
+    assert_eq!(s.ingest.max_bw_mbps, 0.0, "max_bw_mbps must reset on disconnect");
+
+    engine.stop();
 }

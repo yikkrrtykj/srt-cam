@@ -334,6 +334,21 @@ impl LatencyTracker {
         g.srt_send.record_ns(now_ms, srt_send_ns);
     }
 
+    pub fn record_batch(&self, samples: &[(i64, i64, i64, Option<i64>)]) {
+        if samples.is_empty() {
+            return;
+        }
+        let mut g = self.inner.lock().unwrap();
+        for &(now_ns, queue_wait_ns, srt_send_ns, total_ns_opt) in samples {
+            let now_ms = self.elapsed_ms(now_ns);
+            g.queue_wait.record_ns(now_ms, queue_wait_ns);
+            g.srt_send.record_ns(now_ms, srt_send_ns);
+            if let Some(total_ns) = total_ns_opt {
+                g.ingest_to_egress.record_ns(now_ms, total_ns);
+            }
+        }
+    }
+
     #[cfg(test)]
     pub fn record_tx_ok(&self, queue_wait_ns: i64, srt_send_ns: i64, total_ns: i64) {
         self.record_tx_ok_at(monotonic_now_ns(), queue_wait_ns, srt_send_ns, total_ns);
@@ -429,5 +444,20 @@ mod tests {
         assert!((snap.queue_wait.p95_ms.unwrap() - 0.96).abs() < 0.02);
         assert!((snap.queue_wait.p99_ms.unwrap() - 0.99).abs() < 0.02);
         assert!((snap.ingest_to_egress.max_ms.unwrap() - 3.5).abs() < 0.01);
+    }
+
+    #[test]
+    fn record_batch_matches_single_samples() {
+        let t = LatencyTracker::new();
+        let now = monotonic_now_ns();
+        let batch = [
+            (now, 100_000, 200_000, Some(300_000)),
+            (now, 200_000, 300_000, None),
+        ];
+        t.record_batch(&batch);
+        let snap = t.snapshot(2);
+        assert_eq!(snap.queue_wait.samples_total, 2);
+        assert_eq!(snap.srt_send.samples_total, 2);
+        assert_eq!(snap.ingest_to_egress.samples_total, 1);
     }
 }
