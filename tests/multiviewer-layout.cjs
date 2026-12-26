@@ -265,7 +265,14 @@ async function run() {
           assert.ok(delta >= 25 && delta <= 30, "unexpected paired strip increase: " + delta);
           assert.deepEqual(layout.clippedMetrics, []);
         }
-        else assert.deepEqual(layout, a[index]);
+        else {
+          // Flex viewport fill reclaims 8px left by V4.0.4's calc(100vh-48px) under a 40px (3rem@13px) header,
+          // shifting vertical centering by +4px while keeping all single-tile dimensions identical.
+          const { y: ay, ...aDim } = a[index];
+          const { y: by, ...bDim } = layout;
+          assert.deepEqual(bDim, aDim);
+          assert.ok(Math.abs(by - ay) <= 5, `unexpected single-tile vertical shift: ${by} vs ${ay}`);
+        }
       }
       assert.equal(await after.page.getByTestId("wall-route").count(), paired ? count * 2 : 0);
       assert.equal(await after.page.getByTestId("wall-preview").count(), count);
