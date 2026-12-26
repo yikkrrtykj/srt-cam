@@ -1,8 +1,7 @@
 import { useMemo, type ReactNode } from "react";
 import { version as frontendVersion } from "../../package.json";
-import { roleLabel } from "@/api";
 import type { BondingGroupStatus, ChannelSample, FaultEvent, LegLiveView, SignalGroupLiveView } from "@/types";
-import { currentAvailable, currentBitrate, currentRTT, directionAvailable, directionalRange, fieldFindings, selectedRangeCoverage, streamState, transportRange, type Range, type Tone } from "@/lib/broadcastTelemetry";
+import { currentAvailable, currentRTT, directionAvailable, directionalRange, fieldFindings, selectedRangeCoverage, transportRange, type Range, type Tone } from "@/lib/broadcastTelemetry";
 import { relayPercent, summarizeRelay } from "@/lib/relayDisposition";
 
 const colors: Record<Tone, string> = { ok: "text-emerald-300", warn: "text-amber-300", bad: "text-red-400", unknown: "text-[#aab4c3]" };
@@ -18,8 +17,8 @@ const timeFormatter = new Intl.DateTimeFormat("en-GB", {
 });
 const fixed = (n: number | null | undefined, decimals: number, unit: string) =>
   n == null || !Number.isFinite(n) ? "N/A" : `${n.toFixed(decimals)} ${unit}`;
-export const count = (n: number | null | undefined) => n == null || !Number.isFinite(n) ? "N/A" : numeric.format(n);
-export const rate = (n: number | null | undefined) => fixed(n, 2, "Mb/s");
+const count = (n: number | null | undefined) => n == null || !Number.isFinite(n) ? "N/A" : numeric.format(n);
+const rate = (n: number | null | undefined) => fixed(n, 2, "Mb/s");
 const ms = (n: number | null | undefined) => fixed(n, 1, "ms");
 const bytes = (n: number | null | undefined) => {
   if (n == null || !Number.isFinite(n)) return "N/A";
@@ -41,26 +40,6 @@ function describeTransportCoverage(
     (input.observations > 0 && input.partial && !input.errors) ||
     (output.observations > 0 && output.partial && !output.errors);
   return { tsPartial, noErrorsInObservedTS };
-}
-
-export function StreamOverview({ group, leg }: { group: SignalGroupLiveView; leg: LegLiveView }) {
-  const input = streamState(group, leg, true);
-  const output = streamState(group, leg, false);
-  const inputAvailable = directionAvailable(leg, true);
-  const fps = positive(leg.sample.video_fps);
-
-  return <div aria-label="Stream Overview" className="flex flex-wrap gap-x-5 gap-y-2 text-xs tabular-nums">
-    <OverviewValue label="Stream State"><span className={colors[input.tone]}>Input {input.label}</span><span className="text-[#7c8797]"> / </span><span className={colors[output.tone]}>Output {output.label}</span></OverviewValue>
-    <OverviewValue label="Input Bitrate">{rate(currentBitrate(leg, true))}</OverviewValue>
-    <OverviewValue label="Output Bitrate">{rate(currentBitrate(leg, false))}</OverviewValue>
-    <OverviewValue label="Video Frame Rate">{fixed(inputAvailable ? fps : null, 2, "fps")}{inputAvailable && fps != null && <span className="ml-1 text-[#aab4c3]">估算</span>}</OverviewValue>
-    <OverviewValue label="Route">{roleLabel(leg.role)} · {leg.node_name || leg.node_id}</OverviewValue>
-    <OverviewValue label="Mode">{leg.sample.ingest_bonding?.enabled || leg.sample.egress_bonding?.enabled ? "SRT Bonding Relay" : "SRT Relay"}</OverviewValue>
-  </div>;
-}
-
-function OverviewValue({ label, children }: { label: string; children: ReactNode }) {
-  return <div><div className="text-[#aab4c3]">{label}</div><div className="mt-0.5 font-medium">{children}</div></div>;
 }
 
 function Section({ title, hint, scope, children, testId }: { title: string; hint?: string; scope?: string; children: ReactNode; testId?: string }) {
@@ -169,7 +148,7 @@ function RelayStats({ relay, relayBytes, leg, partial, sinceReset }: { relay: Ac
   </Section>;
 }
 
-function TransportStats({ leg, input, output, technical, hasObservedMedia }: { leg: LegLiveView; input: ReturnType<typeof transportRange>; output: ReturnType<typeof transportRange>; technical: boolean; hasObservedMedia?: boolean }) {
+function TransportStats({ leg, input, output, technical, hasObservedMedia, sinceReset }: { leg: LegLiveView; input: ReturnType<typeof transportRange>; output: ReturnType<typeof transportRange>; technical: boolean; hasObservedMedia?: boolean; sinceReset?: boolean }) {
   const a = currentAvailable(leg) && leg.sample.src_connected ? leg.sample.ingest_ts : undefined;
   const b = currentAvailable(leg) && leg.sample.dst_connected ? leg.sample.egress_ts : undefined;
   const { tsPartial, noErrorsInObservedTS } = describeTransportCoverage(input, output, Boolean(technical && hasObservedMedia));
@@ -189,7 +168,7 @@ function TransportStats({ leg, input, output, technical, hasObservedMedia }: { l
     ] : []),
   ] as [string, number | null, number | null][];
   const tsLock = (s: typeof a) => s ? s.has_ts_lock ? "Locked" : "No Lock" : "N/A";
-  return <Section title="MPEG-TS Statistics" scope="Selected Range · TS Packets" testId="mpeg-ts">
+  return <Section title="MPEG-TS Statistics" scope={sinceReset ? "自清零累计 · TS Packets" : "Selected Range · TS Packets"} testId="mpeg-ts">
     {tsPartial && <p data-testid="ts-partial-data" className="px-3 pt-1.5 text-xs text-amber-300">
       Partial TS Data
       {!input.observations && " · Input MPEG-TS 暂无观测"}
@@ -215,7 +194,7 @@ function TransportStats({ leg, input, output, technical, hasObservedMedia }: { l
   </Section>;
 }
 
-function BondingStats({ group, input, drops, available }: { group?: BondingGroupStatus; input: boolean; drops: number | null; available: boolean }) {
+function BondingStats({ group, input, drops, available, sinceReset }: { group?: BondingGroupStatus; input: boolean; drops: number | null; available: boolean; sinceReset?: boolean }) {
   if (!group?.enabled) return null;
   const live = available && group.valid;
   const g = group.native_group;
@@ -227,7 +206,7 @@ function BondingStats({ group, input, drops, available }: { group?: BondingGroup
       { label: "Group State", value: available ? group.group_state || "N/A" : "N/A" },
       { label: "Group Bitrate", value: rate(native ? g.unique_mbps : null) },
       { label: "Group Unique Packets / Bytes · Latest Sample", value: native ? `${count(g.unique_pkts)} / ${bytes(g.unique_bytes)}` : "N/A" },
-      { label: "Group Drops · Selected Range", value: count(drops), tone: (drops ?? 0) > 0 ? "bad" : undefined },
+      { label: sinceReset ? "Group Drops · 自清零累计" : "Group Drops · Selected Range", value: count(drops), tone: (drops ?? 0) > 0 ? "bad" : undefined },
     ]} />
     {group.members?.length ? <table className="workbench-table">
       <thead><tr><th scope="col">Member Path</th>{group.members.map((m, i) => <th scope="col" key={String(m.socket_id) + "/" + m.token}>Path {i + 1}</th>)}</tr></thead>
@@ -307,18 +286,18 @@ export function BroadcastStatistics({ group, leg, points, relayPoints, range, lo
               {tsPartial && !b.observations && " · Output MPEG-TS 暂无观测"}
               {noErrorsInObservedTS && " · MPEG-TS 已观测数据未见异常，部分时段缺少统计"}
             </p>}
-            {findings.map(({ segment, name, tone, evidence, check, scope, first, last, timeSource, incidentId }) => <p key={[segment, name, scope, timeSource, incidentId].join("/")} className="break-words border-t border-[#252a33] pt-1 text-[#c7d0dd]">
+            {findings.map(({ segment, name, tone, evidence, check, scope, first, last, timeSource, incidentId }, idx) => <p key={[segment, name, scope, timeSource, incidentId, first, last, idx].join("/")} className="break-words border-t border-[#252a33] pt-1 text-[#c7d0dd]">
               <strong className={colors[tone]}>{segment} · {name}</strong><span> · {severityLabels[tone]} ·{" "}
                 {scope === "Current" ? "Current · " + time(s.sampled_at_ms || s.ts * 1000) : first != null ?
                   (timeSource === "incident" ? "Recorded incident" : timeSource === "legacy" ? "Legacy observation" : "Observed sample") +
                   " · " + time(first * 1000) + (last == null ? " · 无恢复记录" : last === first ? "" : " → " + time(last * 1000)) :
-                  "Selected Range total"} · {evidence}</span> <span className="text-[#aab4c3]">{check}</span>
+                  (sinceReset ? "自清零累计" : "Selected Range total")} · {evidence}</span> <span className="text-[#aab4c3]">{check}</span>
             </p>)}
           </div>
         </Section>
       </div>
-      <TechnicalDetails leg={leg} relay={relay} relayBytes={relayBytes} />
-      <TransportStats leg={leg} input={a} output={b} technical hasObservedMedia={hasObservedMedia} />
+      <TechnicalDetails leg={leg} relay={relay} relayBytes={relayBytes} sinceReset={sinceReset} />
+      <TransportStats leg={leg} input={a} output={b} technical hasObservedMedia={hasObservedMedia} sinceReset={sinceReset} />
     </div>;
   }
 
@@ -327,19 +306,19 @@ export function BroadcastStatistics({ group, leg, points, relayPoints, range, lo
       <LinkStats leg={leg} input data={input} sinceReset={sinceReset} />
       <LinkStats leg={leg} input={false} data={output} sinceReset={sinceReset} />
       <RelayStats leg={leg} relay={relay} relayBytes={relayBytes} partial={relay.state === "incomplete" || (coverage.edges && !coverage.offset)} sinceReset={sinceReset} />
-      {comparison && <TransportStats leg={leg} input={a} output={b} technical={false} />}
+      {comparison && <TransportStats leg={leg} input={a} output={b} technical={false} sinceReset={sinceReset} />}
     </div>
     {(s.ingest_bonding?.enabled || s.egress_bonding?.enabled) && <Section title="Bonding Statistics" scope="Native Group / Separate Member Paths" testId="bonding-statistics">
       <div className="grid min-w-0 gap-2 lg:grid-cols-2">
-        <BondingStats group={s.ingest_bonding} input drops={input.groupDropped} available={fresh} />
-        <BondingStats group={s.egress_bonding} input={false} drops={output.groupDropped} available={fresh} />
+        <BondingStats group={s.ingest_bonding} input drops={input.groupDropped} available={fresh} sinceReset={sinceReset} />
+        <BondingStats group={s.egress_bonding} input={false} drops={output.groupDropped} available={fresh} sinceReset={sinceReset} />
       </div>
     </Section>}
     <p className="px-1 text-xs text-[#aab4c3]">Remote playback must be verified at the decoder.</p>
   </div>;
 }
 
-function TechnicalDetails({ leg, relay, relayBytes }: { leg: LegLiveView; relay: Accounting; relayBytes: Accounting }) {
+function TechnicalDetails({ leg, relay, relayBytes, sinceReset }: { leg: LegLiveView; relay: Accounting; relayBytes: Accounting; sinceReset?: boolean }) {
   const s = leg.sample;
   const host = leg.node_online && leg.host?.ts > 0 ? leg.host : undefined;
   const fresh = currentAvailable(leg);
@@ -366,7 +345,7 @@ function TechnicalDetails({ leg, relay, relayBytes }: { leg: LegLiveView; relay:
         { label: "Socket / Application Errors", value: fresh ? [s.last_connect_error, s.last_rx_error, s.last_send_error].filter(Boolean).join(" · ") || "N/A" : "N/A" },
       ]} />
     </Section>
-    <Section title="Application Accounting" scope="Selected Range" testId="relay-accounting">
+    <Section title="Application Accounting" scope={sinceReset ? "自清零累计" : "Selected Range"} testId="relay-accounting">
       <Rows rows={[
         { label: "Observed Coverage", id: "relay-coverage", value: relay.from != null && relay.to != null ? `${time(relay.from)} – ${time(relay.to)}` : "N/A" },
         { label: "Opening / Closing Messages", value: `${count(relay.beginning)} / ${count(relay.totals.closing)}` },

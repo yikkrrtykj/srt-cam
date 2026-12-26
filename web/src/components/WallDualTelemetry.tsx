@@ -161,6 +161,12 @@ export function wallGroupStatus(group: SignalGroupLiveView, primary: RouteTeleme
   }
   if (!a.issue && b.waitingFor) return { label: "备路" + b.waitingFor, tone: "warn" as const };
   if (a.unknown && b.unknown) return { label: "主备遥测未知", tone: "warn" as const };
+  if (!a.unknown && a.issue && b.unknown) {
+    return {
+      label: a.tone === "crit" ? "主路中断 · 备路遥测未知" : "主路异常 · 备路遥测未知",
+      tone: "warn" as const,
+    };
+  }
   const label = b.unknown ? "备路遥测未知" : a.issue ? "主备异常" : "备路异常";
   return { label, tone: base.tone === "crit" ? "crit" as const : "warn" as const };
 }

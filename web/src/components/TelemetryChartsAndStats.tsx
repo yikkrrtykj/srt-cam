@@ -6,7 +6,8 @@ import type { GroupTimelineResponse, LegLiveView, SignalGroupLiveView } from "@/
 import { api, formatTime, getCachedTimeline, setCachedTimeline, timelineRoutes } from "@/api";
 import { cn } from "@/lib/utils";
 import { mergeLiveTimeline, retainFailedTimelineLegs } from "@/lib/rollingTimeline.ts";
-import { BroadcastStatistics, HistoryStatus, StreamOverview } from "@/components/BroadcastStatistics";
+import { BroadcastStatistics, HistoryStatus } from "@/components/BroadcastStatistics";
+import { StreamOverview } from "@/components/StreamOverview";
 import {
   CLOCK_SKEW_LIMIT_MS,
   observedBitrate,
@@ -288,15 +289,20 @@ export function TelemetryChartsAndStats({ group, legIdx, technical, compare = fa
           activeResetTs + 1,
         );
       }
-      const next = mergeLiveTimeline(prev, null, group, windowSec);
-      if (next !== prev) setCachedTimeline(group.id, windowSec, next, true);
-      return next;
+      return mergeLiveTimeline(prev, null, group, windowSec);
     });
   }, [group, windowSec, isCustom, isSinceReset, activeResetTs, loadedScope, scopeKey, liveUnavailable, historyFailed]);
+
+  // Keep the timeline cache aligned outside the setTimeline updater (StrictMode-safe).
+  useEffect(() => {
+    if (!timeline || isCustom || isSinceReset || loadedScope !== scopeKey || timeline.group.id !== group.id) return;
+    setCachedTimeline(group.id, windowSec, timeline, true);
+  }, [timeline, group.id, windowSec, isCustom, isSinceReset, loadedScope, scopeKey]);
 
   // Manage ECharts instances and ResizeObserver strictly on chart mount/unmount.
   useEffect(() => {
     if (!showCharts) {
+      echarts.disconnect(REALTIME_SYNC_GROUP);
       leftInstRef.current?.dispose();
       rightInstRef.current?.dispose();
       leftInstRef.current = null;
@@ -324,6 +330,7 @@ export function TelemetryChartsAndStats({ group, legIdx, technical, compare = fa
 
     return () => {
       ro.disconnect();
+      echarts.disconnect(REALTIME_SYNC_GROUP);
       cLeft.dispose();
       cRight.dispose();
       leftInstRef.current = null;
@@ -373,14 +380,16 @@ export function TelemetryChartsAndStats({ group, legIdx, technical, compare = fa
     let leftHasPositive = false;
     let maxRate = 0;
     let maxFps = 0;
-    const firstDt = samples.length > 1 ? Math.max(samples[1].ts - samples[0].ts, cadenceSec) : cadenceSec;
+    const firstEndTs = samples[0]?.timeline_bucket?.latest_ts ?? samples[0]?.ts ?? 0;
+    const firstDt = samples.length > 1 ? Math.max(samples[1].ts - firstEndTs, cadenceSec) : cadenceSec;
 
     for (let i = 0; i < samples.length; i++) {
       const s = samples[i];
       const tsMs = s.ts * 1000;
-      const isGap = i > 0 && s.ts - samples[i - 1].ts > gapThresholdSec;
-      const gapMs = isGap ? (samples[i - 1].ts + 1) * 1000 : 0;
-      const dt = i > 0 ? Math.max(s.ts - samples[i - 1].ts, cadenceSec) : firstDt;
+      const prevEndTs = i > 0 ? (samples[i - 1].timeline_bucket?.latest_ts ?? samples[i - 1].ts) : 0;
+      const isGap = i > 0 && s.ts - prevEndTs > gapThresholdSec;
+      const gapMs = isGap ? (prevEndTs + 1) * 1000 : 0;
+      const dt = i > 0 ? Math.max(s.ts - prevEndTs, cadenceSec) : firstDt;
       const bondingEnabled = isInput ? s.ingest_bonding?.enabled : s.egress_bonding?.enabled;
       const dirLinked = observedSRTLink(s, isInput);
 
@@ -500,7 +509,7 @@ export function TelemetryChartsAndStats({ group, legIdx, technical, compare = fa
         },
         series: leftSeries,
       },
-      { notMerge: true }
+      { replaceMerge: ["series"] }
     );
 
     // Chart 2: Bitrate (Mb/s), Live Video FPS (fps), Retransmit (Mb/s), Dropped (Mb/s) — 2 Y-axes only
@@ -585,7 +594,7 @@ export function TelemetryChartsAndStats({ group, legIdx, technical, compare = fa
         yAxis: rightYAxis,
         series: rightSeries,
       },
-      { notMerge: true }
+      { replaceMerge: ["series"] }
     );
   }, [
     showCharts,

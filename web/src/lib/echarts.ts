@@ -2,8 +2,6 @@ import * as echarts from "echarts/core";
 import { BarChart, LineChart } from "echarts/charts";
 import {
   AxisPointerComponent,
-  DataZoomInsideComponent,
-  DataZoomSliderComponent,
   GridComponent,
   LegendComponent,
   TooltipComponent,
@@ -18,8 +16,6 @@ echarts.use([
   TooltipComponent,
   AxisPointerComponent,
   LegendComponent,
-  DataZoomInsideComponent,
-  DataZoomSliderComponent,
   CanvasRenderer,
 ]);
 

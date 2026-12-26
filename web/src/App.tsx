@@ -1,10 +1,11 @@
-import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { LogOut, Pencil, Radio } from "lucide-react";
 import { Toaster, toast } from "sonner";
 import type { AuthStatus, OverviewResponse } from "@/types";
 import { api } from "@/api";
 import { LoginPage } from "@/pages/LoginPage";
 import { MonitorPage } from "@/pages/MonitorPage";
+import { wallGroupStatus, wallRouteTelemetry, wallRoutes } from "@/components/WallDualTelemetry";
 const EventSheetPage = lazy(() => import("@/pages/EventSheetPage").then((m) => ({ default: m.EventSheetPage })));
 const AlertsPage = lazy(() => import("@/pages/AlertsPage").then((m) => ({ default: m.AlertsPage })));
 const NodesPage = lazy(() => import("@/pages/NodesPage").then((m) => ({ default: m.NodesPage })));
@@ -17,12 +18,20 @@ import { cn } from "@/lib/utils";
 
 type NavTab = "monitor" | "sheet" | "alerts" | "nodes";
 
+function safeDecode(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
 function parseHash(): { tab: NavTab; groupId: string; openDiagnosis: boolean } {
   const hash = window.location.hash.replace(/^#\/?/, "");
   if (hash.startsWith("timeline/")) {
     return {
       tab: "monitor",
-      groupId: decodeURIComponent(hash.slice("timeline/".length)),
+      groupId: safeDecode(hash.slice("timeline/".length)),
       openDiagnosis: true,
     };
   }
@@ -55,16 +64,19 @@ const INITIAL_BOOT = readBootData();
 export function App() {
   const initial = parseHash();
   const [auth, setAuth] = useState<AuthStatus | null>(() => INITIAL_BOOT?.auth ?? null);
+  const [authError, setAuthError] = useState("");
   const [overview, setOverview] = useState<OverviewResponse | null>(
     () => INITIAL_BOOT?.overview ?? null
   );
   const [sseLive, setSseLive] = useState(false);
   const [liveUnavailable, setLiveUnavailable] = useState(false);
+  const [sseEpoch, setSseEpoch] = useState(0);
   const [tab, setTab] = useState<NavTab>(initial.tab);
   const [selectedGroupId, setSelectedGroupId] = useState<string>(initial.groupId);
-  const [monitorSubTab, setMonitorSubTab] = useState<"realtime" | "diagnosis" | "logs">(
+  const [monitorSubTab, setMonitorSubTab] = useState<"realtime" | "diagnosis">(
     initial.openDiagnosis ? "diagnosis" : "realtime"
   );
+  const [deepLinkSeq, setDeepLinkSeq] = useState(() => (initial.openDiagnosis ? 1 : 0));
   const [cleanView, setCleanView] = useState(false);
   const [wallFullscreen, setWallFullscreen] = useState(false);
 
@@ -77,11 +89,23 @@ export function App() {
 
   const overviewLoadedRef = useRef(Boolean(INITIAL_BOOT?.overview));
 
-  const loadOverview = useCallback(async () => {
+  const loadBootstrap = useCallback(async () => {
+    setAuthError("");
+    try {
+      const st = await api.authStatus();
+      setAuth(st);
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : "无法连接播控服务");
+    }
+  }, []);
+
+  const loadOverview = useCallback(async (reviveSse = false) => {
     try {
       const ov = await api.overview();
       overviewLoadedRef.current = true;
       setOverview(ov);
+      setLiveUnavailable(false);
+      if (reviveSse) setSseEpoch((n) => n + 1);
     } catch {
       // handled via SSE/auth
     }
@@ -91,8 +115,13 @@ export function App() {
     let active = true;
     if (!INITIAL_BOOT?.auth) {
       api.authStatus().then((st) => {
-        if (active) setAuth(st);
-      }).catch(() => {});
+        if (active) {
+          setAuth(st);
+          setAuthError("");
+        }
+      }).catch((err) => {
+        if (active) setAuthError(err instanceof Error ? err.message : "无法连接播控服务");
+      });
       // Speculatively fetch overview in parallel when not hydrated via server bootstrap
       api.overview().then((ov) => {
         if (active) {
@@ -107,7 +136,10 @@ export function App() {
       const parsed = parseHash();
       setTab(parsed.tab);
       if (parsed.groupId) setSelectedGroupId(parsed.groupId);
-      if (parsed.openDiagnosis) setMonitorSubTab("diagnosis");
+      if (parsed.openDiagnosis) {
+        setMonitorSubTab("diagnosis");
+        setDeepLinkSeq((n) => n + 1);
+      }
     };
     window.addEventListener("hashchange", onHash);
     return () => {
@@ -155,33 +187,111 @@ export function App() {
       void loadOverview();
     }
 
+    let disposed = false;
     let staleTimer: number | undefined;
+    let retryTimer: number | undefined;
+    let retryDelayMs = 2000;
+    let es: EventSource | null = null;
+    let probingAuth = false;
+
     const markPending = () => {
       if (staleTimer !== undefined) window.clearTimeout(staleTimer);
-      staleTimer = window.setTimeout(() => setLiveUnavailable(true), 12000);
+      staleTimer = window.setTimeout(() => {
+        if (!disposed) setLiveUnavailable(true);
+      }, 12000);
     };
-    markPending();
-    const es = new EventSource("/api/v1/stream", { withCredentials: true });
-    es.addEventListener("overview", (ev) => {
-      try {
-        const parsed = JSON.parse((ev as MessageEvent).data) as OverviewResponse;
-        overviewLoadedRef.current = true;
-        setOverview(parsed);
-        setSseLive(true);
-        setLiveUnavailable(false);
-        markPending();
-      } catch {
-        // ignore
+
+    const scheduleReconnect = () => {
+      if (disposed || retryTimer !== undefined) return;
+      const delay = retryDelayMs;
+      retryDelayMs = Math.min(15000, Math.round(retryDelayMs * 1.8));
+      retryTimer = window.setTimeout(() => {
+        retryTimer = undefined;
+        connect();
+      }, delay);
+    };
+
+    const probeAuthAndReconnect = () => {
+      if (disposed || probingAuth) return;
+      probingAuth = true;
+      api.authStatus()
+        .then((st) => {
+          if (disposed) return;
+          if (st.auth_enabled && !st.authenticated) {
+            setAuth(st);
+            return;
+          }
+          scheduleReconnect();
+        })
+        .catch(() => {
+          if (!disposed) scheduleReconnect();
+        })
+        .finally(() => {
+          probingAuth = false;
+        });
+    };
+
+    const connect = () => {
+      if (disposed) return;
+      if (es) {
+        es.close();
+        es = null;
       }
-    });
-    es.onerror = () => setSseLive(false);
+      markPending();
+      const source = new EventSource("/api/v1/stream", { withCredentials: true });
+      es = source;
+      source.addEventListener("overview", (ev) => {
+        if (disposed || es !== source) return;
+        try {
+          const parsed = JSON.parse((ev as MessageEvent).data) as OverviewResponse;
+          overviewLoadedRef.current = true;
+          retryDelayMs = 2000;
+          setOverview(parsed);
+          setSseLive(true);
+          setLiveUnavailable(false);
+          markPending();
+        } catch {
+          // ignore
+        }
+      });
+      source.onerror = () => {
+        if (disposed || es !== source) return;
+        setSseLive(false);
+        if (source.readyState === EventSource.CLOSED) {
+          source.close();
+          es = null;
+          setLiveUnavailable(true);
+          probeAuthAndReconnect();
+        }
+      };
+    };
+
+    const reviveIfStale = () => {
+      if (disposed || document.hidden) return;
+      if (!es || es.readyState === EventSource.CLOSED) {
+        if (retryTimer !== undefined) {
+          window.clearTimeout(retryTimer);
+          retryTimer = undefined;
+        }
+        retryDelayMs = 2000;
+        connect();
+      }
+    };
+
+    connect();
+    window.addEventListener("online", reviveIfStale);
+    document.addEventListener("visibilitychange", reviveIfStale);
     return () => {
-      es.close();
+      disposed = true;
+      window.removeEventListener("online", reviveIfStale);
+      document.removeEventListener("visibilitychange", reviveIfStale);
+      if (es) es.close();
       if (staleTimer !== undefined) window.clearTimeout(staleTimer);
+      if (retryTimer !== undefined) window.clearTimeout(retryTimer);
       setLiveUnavailable(false);
       setSseLive(false);
     };
-  }, [auth?.authenticated, loadOverview]);
+  }, [auth?.authenticated, loadOverview, sseEpoch]);
 
   function navigate(nextTab: NavTab) {
     setCleanView(false);
@@ -230,10 +340,36 @@ export function App() {
     setAuth((prev) => (prev ? { ...prev, authenticated: false, username: "" } : prev));
   }
 
+  const alertCount = useMemo(() => {
+    if (!overview) return 0;
+    const highRttMs = overview.high_rtt_ms && overview.high_rtt_ms > 0 ? overview.high_rtt_ms : 250;
+    return overview.groups.filter((g) => {
+      if (!g.enabled) return false;
+      const routes = wallRoutes(g);
+      const primary = routes && wallRouteTelemetry(routes.primary, g, liveUnavailable, highRttMs);
+      const backup = routes && wallRouteTelemetry(routes.backup, g, liveUnavailable, highRttMs);
+      const single = !routes && (g.legs.find((l) => l.node_online && l.sample.src_mbps >= 0.1) ?? g.legs[0]);
+      const readings = primary && backup ? [primary, backup] : single ?
+        [wallRouteTelemetry(single, g, liveUnavailable, highRttMs)] : [];
+      const st = wallGroupStatus(g, readings[0], readings[1]);
+      return st.tone === "warn" || st.tone === "crit";
+    }).length;
+  }, [overview, liveUnavailable]);
+
   if (!auth) {
     return (
-      <main className="min-h-screen flex items-center justify-center bg-[#0A0B0D] text-[12.5px] text-[#7C8596]">
-        正在连接播控服务...
+      <main className="min-h-screen flex items-center justify-center bg-[#0A0B0D] p-6 text-[12.5px] text-[#7C8596]">
+        {authError ? (
+          <div className="max-w-sm space-y-3 rounded-lg border border-[#2C3240] bg-[#111316] p-5 text-center">
+            <div className="text-[13.5px] font-medium text-[#F1F3F6]">连接播控服务失败</div>
+            <div className="text-[12px] text-[#98A1B0] break-words">{authError}</div>
+            <Button variant="secondary" size="sm" onClick={() => void loadBootstrap()}>
+              重试连接
+            </Button>
+          </div>
+        ) : (
+          "正在连接播控服务..."
+        )}
       </main>
     );
   }
@@ -247,12 +383,8 @@ export function App() {
     );
   }
 
-  const alertCount =
-    overview?.groups.filter(
-      (g) => g.enabled && g.severity !== "HEALTHY" && g.severity !== "IDLE" && g.severity !== "STOPPED"
-    ).length ?? 0;
-
   const isTvWallMode = wallFullscreen && tab === "monitor";
+  const isFixedMonitorViewport = tab === "monitor" && !cleanView;
   const hideTopHeader = cleanView || isTvWallMode;
 
   return (
@@ -260,7 +392,7 @@ export function App() {
       <div
         className={cn(
           "flex flex-col bg-[#0A0B0D] text-[#F1F3F6]",
-          isTvWallMode ? "h-screen overflow-hidden" : "min-h-screen"
+          isFixedMonitorViewport ? "h-screen overflow-hidden" : "min-h-screen"
         )}
       >
         {/* Thin 48px Hardware Top Navigation Bar (Hidden in TV Wall Fullscreen & Evidence Clean Mode) */}
@@ -416,7 +548,7 @@ export function App() {
         )}
 
         {/* Main Workspace */}
-        <main className={cn("flex-1 min-h-0", isTvWallMode && "flex flex-col overflow-hidden")}>
+        <main className={cn("flex-1 min-h-0", isFixedMonitorViewport && "flex flex-col overflow-hidden")}>
           {!overview ? (
             <div className="p-6 text-[12.5px] text-[#7C8596]">正在连接中转服务器...</div>
           ) : tab === "monitor" ? (
@@ -426,11 +558,12 @@ export function App() {
               selectedGroupId={selectedGroupId}
               onSelectGroupId={setSelectedGroupId}
               initialSubTab={monitorSubTab}
+              deepLinkSeq={deepLinkSeq}
               cleanView={cleanView}
               onToggleCleanView={setCleanView}
               wallFullscreen={wallFullscreen}
               onToggleWallFullscreen={(next) => void toggleWallFullscreen(next)}
-              onRefresh={() => void loadOverview()}
+              onRefresh={() => void loadOverview(true)}
             />
           ) : (
             <Suspense fallback={<div className="p-6 text-[12.5px] text-[#7C8596]">正在加载页面...</div>}>

@@ -1,14 +1,14 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import { Camera, Download, RefreshCw } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { Camera, Download, RefreshCw, RotateCcw } from "lucide-react";
 import type { GroupTimelineResponse, LegLiveView, SignalGroupLiveView } from "@/types";
-import { api, faultLayerLabel, formatDateTime, getCachedTimeline, matchesTimelineGroup, redundancyText, severityMeta, timelineRoutes } from "@/api";
+import { api, faultLayerLabel, formatDateTime, getCachedTimeline, matchesTimelineGroup, redundancyText, roleLabel, severityMeta, timelineRoutes } from "@/api";
 import { SyncedTimeline, type SyncedTimelineHandle } from "@/components/SyncedTimeline";
-import { SignalHealthPanel, type LegWindowStats } from "@/components/SignalHealthPanel";
+import { wallRouteTelemetry } from "@/components/WallDualTelemetry";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
-import { StatusBadge } from "@/components/ui/badge";
-import { CLOCK_SKEW_LIMIT_MS, sameRoute } from "@/lib/broadcastTelemetry";
+import { StatusBadge, TallyDot } from "@/components/ui/badge";
+import { CLOCK_SKEW_LIMIT_MS, currentBitrate, currentRTT, sameRoute } from "@/lib/broadcastTelemetry";
 import { cn } from "@/lib/utils";
 
 interface Props {
@@ -31,6 +31,82 @@ const PRESETS = [
   { label: "72小时", sec: 72 * 3600 },
   { label: "7天", sec: 7 * 86400 },
 ];
+
+function LiveLegStrip({
+  group,
+  highRttMs,
+  onRestartLeg,
+}: {
+  group: SignalGroupLiveView;
+  highRttMs: number;
+  onRestartLeg?: (leg: LegLiveView) => void;
+}) {
+  return (
+    <section
+      data-testid="live-leg-strip"
+      className="rounded-lg border border-[#232730] bg-[#111316] overflow-hidden text-[12px] tabular-nums"
+    >
+      <div className="flex items-center justify-between border-b border-[#1E222B] bg-[#14171C] px-3.5 py-1.5 text-[11px] text-[#8B94A5]">
+        <span className="font-medium text-[#E6E9EF]">当前实时链路状态</span>
+        <span>入站 · 出站 · 转发引擎</span>
+      </div>
+      <div className="divide-y divide-[#1A1E26]">
+        {group.legs.map((leg) => {
+          const rt = wallRouteTelemetry(leg, group, false, highRttMs);
+          const inMbps = currentBitrate(leg, true);
+          const outMbps = currentBitrate(leg, false);
+          const inRtt = currentRTT(leg, true);
+          const outRtt = currentRTT(leg, false);
+          return (
+            <div
+              key={`${leg.node_id}/${leg.channel_id}`}
+              className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5 px-3.5 py-2"
+            >
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 min-w-0">
+                <span className="inline-flex items-center gap-1.5 font-medium text-[#F1F3F6]">
+                  <TallyDot tone={rt.state.tone} className="h-2 w-2 shrink-0" />
+                  {roleLabel(leg.role)} · {leg.node_name || leg.node_id}/{leg.channel_id}
+                </span>
+                {rt.unavailable ? (
+                  <span className={rt.state.tone === "crit" ? "text-[#F87171]" : "text-amber-300"}>
+                    {rt.unavailable}
+                  </span>
+                ) : (
+                  <>
+                    <span className="text-[#C8CFD9]">
+                      入站 {inMbps != null ? `${inMbps.toFixed(2)} Mb/s` : "N/A"}
+                    </span>
+                    <span className="text-[#C8CFD9]">
+                      {inRtt != null ? `RTT ${inRtt.toFixed(0)}ms` : "RTT N/A"}
+                    </span>
+                    <span className="text-[#98A1B0]">
+                      出站 {outMbps != null ? `${outMbps.toFixed(2)} Mb/s` : "N/A"}
+                      {outRtt != null ? ` · ${outRtt.toFixed(0)}ms` : ""}
+                    </span>
+                    <span className="text-[#8B94A5]">
+                      {rt.state.issue || rt.relay}
+                    </span>
+                  </>
+                )}
+              </div>
+              {onRestartLeg && (
+                <Button
+                  variant="ghost"
+                  size="xs"
+                  disabled={!group.enabled}
+                  onClick={() => onRestartLeg(leg)}
+                >
+                  <RotateCcw className="h-3 w-3" />
+                  重置通道
+                </Button>
+              )}
+            </div>
+          );
+        })}
+      </div>
+    </section>
+  );
+}
 
 export function DiagnosisPanel({ group, liveUnavailable, highRttMs, cleanView, onToggleCleanView, onRestartLeg }: Props) {
   const [rangeSec, setRangeSec] = useState(5 * 60);
@@ -115,19 +191,6 @@ export function DiagnosisPanel({ group, liveUnavailable, highRttMs, cleanView, o
     ];
     chartRef.current.exportReportPNG(headerLines);
   }
-
-  const legWindowStats = useMemo<Record<string, LegWindowStats>>(() => {
-    if (!data) return {};
-    const out: Record<string, LegWindowStats> = {};
-    for (const lt of data.legs) {
-      if (lt.error) continue;
-      const key = `${lt.leg.node_id}/${lt.leg.channel_id}`;
-      const maxRestarts = lt.samples.reduce((m, s) => Math.max(m, s.restart_count), 0);
-      const udpDrops = lt.host.reduce((sum, h) => sum + h.udp_rcvbuf_errors, 0);
-      out[key] = { maxRestarts, udpDrops };
-    }
-    return out;
-  }, [data]);
 
   return (
     <div className="space-y-4">
@@ -233,10 +296,9 @@ export function DiagnosisPanel({ group, liveUnavailable, highRttMs, cleanView, o
         <p role="status" data-testid="history-live-unavailable" className="text-xs text-amber-300">
           实时遥测中断，当前线路状态未知。下方仅显示所选时段的历史数据。
         </p>
-      ) : <SignalHealthPanel
+      ) : <LiveLegStrip
         group={group}
-        legStats={legWindowStats}
-        highRttMs={highRttMs ?? data?.high_rtt_ms}
+        highRttMs={highRttMs ?? data?.high_rtt_ms ?? 250}
         onRestartLeg={cleanView ? undefined : onRestartLeg}
       />}
 
@@ -260,6 +322,7 @@ export function DiagnosisPanel({ group, liveUnavailable, highRttMs, cleanView, o
           <SyncedTimeline
             ref={chartRef}
             data={data}
+            liveLegs={group.legs}
             showBackupOverlay={showBackupOverlay}
             cleanView={cleanView}
           />
@@ -293,7 +356,8 @@ export function DiagnosisPanel({ group, liveUnavailable, highRttMs, cleanView, o
                   </thead>
                   <tbody className="divide-y divide-[#1A1E26]">
                     {data.events.map((ev) => {
-                      const sm = severityMeta(ev.severity);
+                      const managementOnly = ev.fault_code === "NODE_UNREACHABLE";
+                      const sm = severityMeta(managementOnly ? "TELEMETRY_UNKNOWN" : ev.severity);
                       return (
                         <tr key={ev.id} className="hover:bg-white/[0.02]">
                           <td className="tabular px-4 py-2 text-[#C8CFD9] whitespace-nowrap">
@@ -311,7 +375,9 @@ export function DiagnosisPanel({ group, liveUnavailable, highRttMs, cleanView, o
                           <td className="px-3 py-2 text-[#98A1B0] whitespace-nowrap">
                             {faultLayerLabel(ev.fault_layer)}
                           </td>
-                          <td className="px-4 py-2 text-[#D3D8E0]">{ev.summary}</td>
+                          <td className="px-4 py-2 text-[#D3D8E0]">
+                            {managementOnly ? "管理遥测不可达，媒体状态待确认" : ev.summary}
+                          </td>
                         </tr>
                       );
                     })}
