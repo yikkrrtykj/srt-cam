@@ -613,21 +613,29 @@ mod tests {
     fn concurrent_sampling_never_violates_packet_or_byte_conservation() {
         let q = Arc::new(RingQueue::new(32));
         let done = Arc::new(AtomicBool::new(false));
+        let start = Arc::new(std::sync::Barrier::new(3));
 
         let q_prod = Arc::clone(&q);
+        let start_p = Arc::clone(&start);
         let prod = thread::spawn(move || {
+            start_p.wait();
             for i in 0..4000u32 {
                 let sz = 188 * ((i as usize % 7) + 1);
                 q_prod.enqueue_rx(Arc::from(vec![0x47u8; sz]), i as i64, i as i64);
                 if i % 500 == 250 {
                     let _ = q_prod.flush_for_reconnect();
                 }
+                if i % 64 == 0 {
+                    thread::yield_now();
+                }
             }
         });
 
         let q_cons = Arc::clone(&q);
         let done_c = Arc::clone(&done);
+        let start_c = Arc::clone(&start);
         let cons = thread::spawn(move || {
+            start_c.wait();
             let mut n = 0u64;
             while !done_c.load(Ordering::Relaxed) || q_cons.accounting_snapshot().queue_pending_pkts > 0 {
                 if let Some(pkt) = q_cons.pop_for_send(Duration::from_millis(5)) {
@@ -643,7 +651,9 @@ mod tests {
 
         let q_obs = Arc::clone(&q);
         let done_o = Arc::clone(&done);
+        let start_o = Arc::clone(&start);
         let obs = thread::spawn(move || {
+            start_o.wait();
             let mut checks = 0u64;
             while !done_o.load(Ordering::Relaxed) {
                 let s = q_obs.accounting_snapshot();
