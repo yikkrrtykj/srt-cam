@@ -287,6 +287,21 @@ async function run() {
       await extBadge.getByRole("button", { name: "返回 5 分钟实时" }).click();
       await extBadge.waitFor({ state: "detached" });
       assert.equal(await page.getByRole("button", { name: "5分钟", exact: true }).getAttribute("aria-pressed"), "true");
+      // A successful 5-minute read must not count as retained data for a new reset.
+      await textMatches(page.getByTestId("relay-received"), "100");
+      await page.route("**/api/v1/timeline/**", route =>
+        route.fulfill({ status: 503, json: { error: "history unavailable" } }));
+      await page.getByTestId("reset-stats-btn").click();
+      await sinceResetBtn.waitFor();
+      const failedHistory = page.getByTestId("history-failed");
+      await failedHistory.waitFor();
+      assert.equal(await failedHistory.innerText(), "历史读取失败 · 无已保留数据");
+      assert.equal(await page.getByTestId("selected-bounds").count(), 0);
+      await textMatches(page.getByTestId("relay-received"), "N/A");
+      assert.equal(timelineFroms.at(-1), resetTs + 1);
+      await page.screenshot({ path: join(out, "reset-history-unavailable.png") });
+      await page.getByRole("tab", { name: "Diagnostics" }).click();
+      await textMatches(page.getByTestId("fault-diagnostics").getByTestId("history-failed"), "无已保留数据");
       assert.deepEqual(errors, []);
       await page.close();
       console.log("Broadcast browser fixture passed: stats-reset");
