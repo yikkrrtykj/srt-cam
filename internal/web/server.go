@@ -126,15 +126,15 @@ type ThresholdConfigUpdate struct {
 // AlertConfigUpdate is the payload accepted by PUT /api/v1/alerts/config.
 type AlertConfigUpdate struct {
 	Feishu struct {
-		Enabled          bool   `json:"enabled"`
-		WebhookURL       string `json:"webhook_url"`
-		ClearWebhook     bool   `json:"clear_webhook,omitempty"`
-		Secret           string `json:"secret"`
-		ClearSecret      bool   `json:"clear_secret,omitempty"`
-		DebounceSec      int    `json:"debounce_sec"`
-		CooldownSec      int    `json:"cooldown_sec"`
-		WatchdogSec      int    `json:"watchdog_sec"`
-		DashboardBaseURL string `json:"dashboard_base_url"`
+		Enabled          *bool   `json:"enabled,omitempty"`
+		WebhookURL       string  `json:"webhook_url"`
+		ClearWebhook     bool    `json:"clear_webhook,omitempty"`
+		Secret           string  `json:"secret"`
+		ClearSecret      bool    `json:"clear_secret,omitempty"`
+		DebounceSec      int     `json:"debounce_sec"`
+		CooldownSec      int     `json:"cooldown_sec"`
+		WatchdogSec      int     `json:"watchdog_sec"`
+		DashboardBaseURL *string `json:"dashboard_base_url,omitempty"`
 	} `json:"feishu"`
 	Thresholds ThresholdConfigUpdate `json:"thresholds"`
 }
@@ -1282,7 +1282,9 @@ func (s *Server) handlePutAlertConfig(w http.ResponseWriter, r *http.Request, us
 	allowLocal := s.allowLocalWebhookForTest
 	s.mu.RUnlock()
 
-	nextFeishu.Enabled = body.Feishu.Enabled
+	if body.Feishu.Enabled != nil {
+		nextFeishu.Enabled = *body.Feishu.Enabled
+	}
 	if body.Feishu.ClearWebhook {
 		nextFeishu.WebhookURL = ""
 	} else if u := strings.TrimSpace(body.Feishu.WebhookURL); u != "" {
@@ -1318,7 +1320,9 @@ func (s *Server) handlePutAlertConfig(w http.ResponseWriter, r *http.Request, us
 		}
 		nextFeishu.WatchdogSec = body.Feishu.WatchdogSec
 	}
-	nextFeishu.DashboardBaseURL = strings.TrimRight(strings.TrimSpace(body.Feishu.DashboardBaseURL), "/")
+	if body.Feishu.DashboardBaseURL != nil {
+		nextFeishu.DashboardBaseURL = strings.TrimRight(strings.TrimSpace(*body.Feishu.DashboardBaseURL), "/")
+	}
 
 	if nextFeishu.Enabled && strings.TrimSpace(nextFeishu.WebhookURL) == "" {
 		writeError(w, http.StatusBadRequest, "启用飞书告警前请先填写 Webhook 地址")

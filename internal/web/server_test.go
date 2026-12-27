@@ -293,6 +293,25 @@ func TestAPIAuthOverviewRestartAndEventSheet(t *testing.T) {
 		t.Fatalf("callback did not receive updated values: %+v %+v", savedFeishu, savedTh)
 	}
 
+	// A thresholds-only PUT must not change alert delivery settings.
+	beforeFeishu := savedFeishu
+	reqThreshold := httptest.NewRequest(http.MethodPut, "/api/v1/alerts/config", bytes.NewBufferString(`{"thresholds":{"high_rtt_ms":195}}`))
+	reqThreshold.AddCookie(cookie)
+	recThreshold := httptest.NewRecorder()
+	handler.ServeHTTP(recThreshold, reqThreshold)
+	if recThreshold.Code != http.StatusOK || savedTh.HighRTTMs != 195 || savedFeishu != beforeFeishu {
+		t.Fatalf("threshold-only update changed alert settings: status=%d rtt=%v enabled=%t dashboard=%q", recThreshold.Code, savedTh.HighRTTMs, savedFeishu.Enabled, savedFeishu.DashboardBaseURL)
+	}
+
+	// Explicit false and an empty URL still disable notifications and remove links.
+	reqDisable := httptest.NewRequest(http.MethodPut, "/api/v1/alerts/config", bytes.NewBufferString(`{"feishu":{"enabled":false,"dashboard_base_url":""}}`))
+	reqDisable.AddCookie(cookie)
+	recDisable := httptest.NewRecorder()
+	handler.ServeHTTP(recDisable, reqDisable)
+	if recDisable.Code != http.StatusOK || savedFeishu.Enabled || savedFeishu.DashboardBaseURL != "" || savedTh.HighRTTMs != 195 {
+		t.Fatal("explicit disable or URL removal failed, or changed the RTT threshold")
+	}
+
 	// Partial update omitting webhook_url & secret keeps existing secrets intact
 	partialBytes := bytes.NewBufferString(`{"feishu":{"enabled":true,"debounce_sec":15,"cooldown_sec":120,"watchdog_sec":25,"dashboard_base_url":"https://cam.example.com"},"thresholds":{"min_flow_mbps":0.25,"high_rtt_ms":200,"high_loss_per_sample":15,"high_retrans":25,"high_nak_lost":15,"udp_buf_drop_trigger":5}}`)
 	reqPartial := httptest.NewRequest(http.MethodPut, "/api/v1/alerts/config", partialBytes)
