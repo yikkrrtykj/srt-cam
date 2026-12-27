@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { echarts, type ECharts, type SeriesOption, type YAXisComponentOption } from "@/lib/echarts";
 import { RotateCcw, X } from "lucide-react";
 import { toast } from "sonner";
@@ -155,6 +155,17 @@ export function TelemetryChartsAndStats({ group, legIdx, technical, compare = fa
       setRangeMode("window");
       setWindowSec(5 * 60);
     }
+  }
+
+  // A reset can be applied and cleared by another operator while the first
+  // HTTP response is in flight. Compare committed state by identity so a
+  // round trip from 0 to a timestamp and back to 0 also counts as a change.
+  const committedReset = useRef(prevGroup);
+  useLayoutEffect(() => { committedReset.current = prevGroup; }, [prevGroup]);
+
+  function superseded(ts: number) {
+    const current = committedReset.current;
+    return current.id !== group.id || (current !== prevGroup && current.resetTs !== ts);
   }
 
   const activeResetTs = localResetOverride?.groupId === group.id ? localResetOverride.ts : serverResetTs;
@@ -675,11 +686,10 @@ export function TelemetryChartsAndStats({ group, legIdx, technical, compare = fa
     setResetBusy(true);
     try {
       const res = await api.resetSignalStats(targetGroupId, false);
-      if (latestGroup.current.id === targetGroupId) {
-        setLocalResetOverride({ groupId: targetGroupId, ts: res.stats_reset_ts });
-        setCustomRange(null);
-        setRangeMode("since_reset");
-      }
+      if (superseded(res.stats_reset_ts)) return;
+      setLocalResetOverride({ groupId: targetGroupId, ts: res.stats_reset_ts });
+      setCustomRange(null);
+      setRangeMode("since_reset");
       toast.success(`已清零 ${targetGroupName} 统计计数（历史库保留）`);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "清零统计计数失败");
@@ -694,12 +704,11 @@ export function TelemetryChartsAndStats({ group, legIdx, technical, compare = fa
     setResetBusy(true);
     try {
       await api.resetSignalStats(targetGroupId, true);
-      if (latestGroup.current.id === targetGroupId) {
-        setLocalResetOverride({ groupId: targetGroupId, ts: 0 });
-        if (rangeMode === "since_reset") {
-          setRangeMode("window");
-          setWindowSec(5 * 60);
-        }
+      if (superseded(0)) return;
+      setLocalResetOverride({ groupId: targetGroupId, ts: 0 });
+      if (rangeMode === "since_reset") {
+        setRangeMode("window");
+        setWindowSec(5 * 60);
       }
       toast.success(`已清除 ${targetGroupName} 清零起点`);
     } catch (err) {

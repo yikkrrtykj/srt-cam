@@ -232,13 +232,15 @@ export function HistoryStatus({
   sinceResetTs,
   hasSamples = true,
 }: Pick<Props, "loadedRange" | "historyFailed" | "sinceResetTs"> & { hasSamples?: boolean }) {
+  // A reset timestamp alone does not establish that this scope has retained data.
+  const hasRetainedData = loadedRange != null && hasSamples;
   const bounds = sinceResetTs != null && sinceResetTs > 0
     ? `自清零 · ${time(sinceResetTs * 1000)} – ${hasSamples && loadedRange && loadedRange.to > sinceResetTs ? time(loadedRange.to * 1000) : "等待新采样"}`
     : loadedRange ? `统计时段 · ${time(loadedRange.from * 1000)} – ${time(loadedRange.to * 1000)}` : "";
   return <span className="inline-flex flex-wrap items-baseline gap-x-3 gap-y-0.5 text-xs tabular-nums text-[#aab4c3]">
-    {bounds && <span data-testid="selected-bounds">{bounds}</span>}
+    {bounds && (!historyFailed || hasRetainedData) && <span data-testid="selected-bounds">{bounds}</span>}
     {!bounds && !historyFailed && <span>等待历史统计</span>}
-    {historyFailed && <strong data-testid="history-failed" className={colors.warn}>{bounds ? "历史读取失败 · 保留所示范围的上次成功数据" : "历史读取失败 · 无已保留数据"}</strong>}
+    {historyFailed && <strong data-testid="history-failed" className={colors.warn}>{hasRetainedData ? "历史读取失败 · 保留所示范围的上次成功数据" : "历史读取失败 · 无已保留数据"}</strong>}
   </span>;
 }
 
