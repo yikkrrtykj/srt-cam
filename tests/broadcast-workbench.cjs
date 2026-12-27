@@ -307,6 +307,40 @@ async function run() {
       console.log("Broadcast browser fixture passed: stats-reset");
     }
 
+    // Exercise real SSE and HTTP independently. The reset reaches the server
+    // immediately, but A receives its POST response only after B has cleared it.
+    {
+      const a = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+      const b = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+      let release;
+      const gate = new Promise(resolve => { release = resolve; });
+      const clear = page => page.getByTestId("clear-reset-btn");
+      const reset = a.getByTestId("reset-stats-btn");
+      try {
+        await workbench(a, candidate);
+        await workbench(b, candidate);
+        await a.route("**/api/v1/signal-groups/*/stats-reset", async route => {
+          const response = await route.fetch();
+          await gate;
+          await route.fulfill({ response });
+        });
+        await reset.click();
+        await Promise.all([a, b].map(page => clear(page).waitFor()));
+        await clear(b).click();
+        await Promise.all([a, b].map(page => clear(page).waitFor({ state: "detached" })));
+        release();
+        await a.locator('[data-testid="reset-stats-btn"]:enabled').waitFor();
+        for (const page of [a, b]) {
+          assert.equal(await clear(page).count(), 0, "late POST must not restore a cleared reset");
+          assert.equal(await page.getByRole("button", { name: "5分钟", exact: true }).getAttribute("aria-pressed"), "true");
+        }
+      } finally {
+        release();
+        await Promise.all([a.close(), b.close()]);
+      }
+      console.log("Broadcast browser fixture passed: stats-reset-response-order");
+    }
+
     await writeFile(join(out, "browser-performance.json"), JSON.stringify(perf, null, 2));
   } finally {
     await browser.close();
