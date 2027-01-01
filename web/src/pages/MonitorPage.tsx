@@ -42,7 +42,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { cn } from "@/lib/utils";
 import { useCopyFeedback } from "@/lib/clipboard";
 import { useStreamPowerControl } from "@/lib/useStreamPowerControl";
-import { currentBitrate, currentRTT, directionAvailable, withLiveAvailability } from "@/lib/broadcastTelemetry";
+import { currentBitrate, currentRTT, directionAvailable, isHighRTT, withLiveAvailability } from "@/lib/broadcastTelemetry";
 
 type ViewMode = "workbench" | "multiviewer";
 type SubTab = "realtime" | "diagnosis" | "technical" | "compare" | "logs";
@@ -162,7 +162,7 @@ export function MonitorPage({
   const hasVenueToHub = overview.groups.some((g) => g.direction === "venue_to_hub");
   const hasHubToVenue = overview.groups.some((g) => g.direction === "hub_to_venue");
   const hasMultipleDirections = hasVenueToHub && hasHubToVenue;
-  const highRttMs = overview.high_rtt_ms && overview.high_rtt_ms > 0 ? overview.high_rtt_ms : 250;
+  const highRttMs = overview.high_rtt_ms ?? 250; // 0 disables the threshold
 
   const wallStatus = useMemo(() => new Map(overview.groups.map(group => {
     const routes = wallRoutes(group);
@@ -1020,7 +1020,7 @@ export function MonitorPage({
                           value={rtt != null ? `${rtt.toFixed(0)} ms` : "N/A"}
                           title="当前入站 SRT 会话 RTT"
                           tone={
-                            rtt != null && rtt >= highRttMs
+                            isHighRTT(rtt, highRttMs)
                               ? "warn"
                               : rtt != null
                               ? "active"

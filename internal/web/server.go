@@ -322,9 +322,6 @@ func (s *Server) UpdateSnapshot(local model.NodeLiveStatus, sheet config.EventSh
 	for i := range groups {
 		groups[i].StatsResetTS = s.statsResets[groups[i].ID]
 	}
-	if highRTT <= 0 {
-		highRTT = 250
-	}
 	ov := OverviewResponse{
 		EventName: sheet.EventName,
 		Sites:     sheet.Sites,
@@ -738,9 +735,6 @@ func (s *Server) handleTimeline(w http.ResponseWriter, r *http.Request, _ string
 		}
 	}
 	highRTT := s.cfg.Thresholds.HighRTTMs
-	if highRTT <= 0 {
-		highRTT = 250
-	}
 	for i, l := range legs {
 		if l.NodeID == s.cfg.NodeID {
 			legNames[i] = s.cfg.DisplayName
@@ -1382,10 +1376,8 @@ func (s *Server) handlePutAlertConfig(w http.ResponseWriter, r *http.Request, us
 	s.mu.Lock()
 	s.cfg.Feishu = nextFeishu
 	s.cfg.Thresholds = nextTh
-	if nextTh.HighRTTMs > 0 {
-		s.overview.HighRTTMs = nextTh.HighRTTMs
-		s.overviewJSON = nil
-	}
+	s.overview.HighRTTMs = nextTh.HighRTTMs
+	s.overviewJSON = nil
 	s.testFeishu = NewFeishuTestFunc(s.cfg)
 	view := s.buildAlertConfigViewLocked()
 	s.mu.Unlock()

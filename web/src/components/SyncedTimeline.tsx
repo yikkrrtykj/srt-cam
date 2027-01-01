@@ -13,6 +13,7 @@ import {
   createDarkTooltipBase,
   createTimeAxis,
 } from "@/lib/chartUtils";
+import { carryZoomWindow, insideZoom, readZoomWindow, type TimelineSpan, type ZoomWindow } from "@/lib/chartRefresh";
 
 echarts.use([DataZoomInsideComponent, DataZoomSliderComponent]);
 
@@ -218,6 +219,7 @@ function buildDirectionLayerOption(
   primaryLabel: string | undefined,
   backupLabel: string | undefined,
   cleanView: boolean,
+  zoom: ZoomWindow | null,
   opts: {
     rateSuffix: string;
     retransSuffix: string;
@@ -288,7 +290,7 @@ function buildDirectionLayerOption(
     legend: { top: 2, left: 6, textStyle: { fontSize: 11, color: LEGEND_COLOR } },
     grid: BASE_GRID,
     xAxis: commonTimeAxis,
-    dataZoom: cleanView ? [] : [{ type: "inside", xAxisIndex: 0 }],
+    dataZoom: insideZoom(zoom, !cleanView),
     yAxis: [
       { type: "value", name: "Mb/s", min: 0, minInterval: 1, splitLine: { lineStyle: { color: CHART_SPLIT_COLOR } }, axisLabel: { fontSize: 10.5, color: CHART_LABEL_COLOR }, nameTextStyle: { color: CHART_LABEL_COLOR } },
       { type: "value", name: "ms", position: "right", min: 0, minInterval: 1, max: (v: { max: number }) => Math.max(v.max, 10), splitLine: { show: false }, axisLabel: { fontSize: 10.5, color: CHART_LABEL_COLOR }, nameTextStyle: { color: CHART_LABEL_COLOR } },
@@ -323,6 +325,14 @@ export const SyncedTimeline = forwardRef<SyncedTimelineHandle, Props>(function S
   const layer3Ref = useRef<HTMLDivElement>(null);
   const layer4Ref = useRef<HTMLDivElement>(null);
   const chartsRef = useRef<ECharts[]>([]);
+  const drawnSpanRef = useRef<TimelineSpan | null>(null);
+
+  // Live updates replace `liveLegs` every few seconds. Only the resulting clock-alignment verdict
+  // matters here, so the charts are not rebuilt (and a drag not interrupted) unless it changes.
+  const skewSource = liveLegs ?? data.live_group?.legs ?? [];
+  const alignedLegs = data.legs.map(({ leg }) =>
+    Math.abs(skewSource.find((live) => sameRoute(live, leg))?.clock_skew_ms ?? 0) < CLOCK_SKEW_LIMIT_MS ? "1" : "0"
+  ).join("");
 
   useImperativeHandle(ref, () => ({
     exportReportPNG(headerLines: string[]) {
@@ -411,10 +421,7 @@ export const SyncedTimeline = forwardRef<SyncedTimelineHandle, Props>(function S
     const instances = chartsRef.current;
     if (instances.length !== 4) return;
 
-    const skewSource = liveLegs ?? data.live_group?.legs ?? [];
-    const timeAligned = (leg: { node_id: string; channel_id: string }) =>
-      Math.abs(skewSource.find((live) => sameRoute(live, leg))?.clock_skew_ms ?? 0) < CLOCK_SKEW_LIMIT_MS;
-    const visibleLegs = data.legs.filter(({ leg, error }) => !error && timeAligned(leg));
+    const visibleLegs = data.legs.filter(({ error }, i) => !error && alignedLegs[i] === "1");
     const primaryLeg = data.legs.length === 1 ? visibleLegs[0]
       : visibleLegs.find(({ leg }) => leg.role === "primary");
     const backupLeg = data.legs.length > 1 && showBackupOverlay
@@ -423,6 +430,9 @@ export const SyncedTimeline = forwardRef<SyncedTimelineHandle, Props>(function S
     const spanSec = Math.max(data.to_ts - data.from_ts, 300);
     const gapThresholdSec = computeGapThresholdSec(spanSec);
     const commonTimeAxis = createTimeAxis(data.from_ts, data.to_ts, spanSec, 10.5);
+    const span = { groupId: data.group.id, from: data.from_ts, to: data.to_ts };
+    const zoom = carryZoomWindow(readZoomWindow(instances[3]), drawnSpanRef.current, span);
+    drawnSpanRef.current = span;
 
     const pLabel = primaryLeg ? legLabel(primaryLeg) : undefined;
     const bLabel = backupLeg ? legLabel(backupLeg) : undefined;
@@ -431,7 +441,7 @@ export const SyncedTimeline = forwardRef<SyncedTimelineHandle, Props>(function S
 
     // Layer 1: Ingest
     instances[0].setOption(
-      buildDirectionLayerOption(commonTimeAxis, pLabel, bLabel, cleanView, {
+      buildDirectionLayerOption(commonTimeAxis, pLabel, bLabel, cleanView, zoom, {
         rateSuffix: "推流 Mb/s",
         retransSuffix: "重传接收",
         dropSuffix: "SRT 接收丢弃",
@@ -506,7 +516,7 @@ export const SyncedTimeline = forwardRef<SyncedTimelineHandle, Props>(function S
         legend: { top: 2, left: 6, textStyle: { fontSize: 11, color: LEGEND_COLOR } },
         grid: BASE_GRID,
         xAxis: commonTimeAxis,
-        dataZoom: cleanView ? [] : [{ type: "inside", xAxisIndex: 0 }],
+        dataZoom: insideZoom(zoom, !cleanView),
         yAxis: [
           {
             type: "value",
@@ -533,7 +543,7 @@ export const SyncedTimeline = forwardRef<SyncedTimelineHandle, Props>(function S
 
     // Layer 3: Egress
     instances[2].setOption(
-      buildDirectionLayerOption(commonTimeAxis, pLabel, bLabel, cleanView, {
+      buildDirectionLayerOption(commonTimeAxis, pLabel, bLabel, cleanView, zoom, {
         rateSuffix: "拉流 Mb/s",
         retransSuffix: "重传发送",
         dropSuffix: "SRT 发送丢弃",
@@ -631,11 +641,12 @@ export const SyncedTimeline = forwardRef<SyncedTimelineHandle, Props>(function S
           splitLine: { lineStyle: { color: CHART_SPLIT_COLOR } },
         },
         dataZoom: cleanView
-          ? []
+          ? insideZoom(zoom, false)
           : [
-              { type: "inside", xAxisIndex: 0 },
+              ...insideZoom(zoom, true),
               {
                 type: "slider",
+                ...zoom,
                 height: 16,
                 bottom: 6,
                 borderColor: CHART_AXIS_COLOR,
@@ -650,7 +661,7 @@ export const SyncedTimeline = forwardRef<SyncedTimelineHandle, Props>(function S
       { notMerge: true }
     );
     instances[3].resize();
-  }, [data, liveLegs, showBackupOverlay, cleanView]);
+  }, [data, alignedLegs, showBackupOverlay, cleanView]);
 
   const layers = [
     { ref: layer1Ref, name: "推流段 · 发端 → 中转服务器", meta: "码率 / 往返时延 / 重传与 SRT 丢弃", h: 156 },

@@ -7,6 +7,119 @@ const { chromium } = require(process.env.PLAYWRIGHT_PACKAGE);
 const url = "http://127.0.0.1:18891";
 const camd = spawn(process.env.SRT_CAMD, ["--demo", "--listen", "127.0.0.1:18891"], { stdio: "inherit" });
 
+// Stopping a stream from the channel sheet must not touch edits the operator has not saved yet.
+async function emergencyStopKeepsDraft(browser) {
+  const page = await browser.newPage({ viewport: { width: 1600, height: 900 } });
+  const savedSheet = () => fetch(url + "/api/v1/event-sheet").then((response) => response.json());
+  await page.goto(url + "/#/sheet");
+  const eventName = page.getByPlaceholder("例如：周末联赛直播回传");
+  const signals = page.locator("section").filter({ has: page.getByPlaceholder("信号名（如 PGM）") });
+  await eventName.waitFor();
+  const count = await signals.count();
+  const savedName = await eventName.inputValue();
+  await eventName.fill("未保存的场次名");
+  await signals.nth(1).getByPlaceholder("信号名（如 PGM）").fill("未保存的信号名");
+  await page.getByRole("button", { name: "新增信号通道" }).click();
+  await page.getByText("有未保存修改", { exact: true }).waitFor();
+
+  const stopped = page.waitForResponse((response) => response.url().endsWith("/enabled") && response.ok());
+  await signals.nth(0).getByRole("switch").first().click();
+  const confirm = page.getByRole("button", { name: "确认停止信号流" });
+  await Promise.race([stopped, confirm.click().catch(() => {})]);
+  await stopped;
+  await signals.nth(0).getByText("已停止", { exact: true }).waitFor();
+
+  assert.equal(await eventName.inputValue(), "未保存的场次名", "emergency stop discarded the event name");
+  assert.equal(await signals.nth(1).getByPlaceholder("信号名（如 PGM）").inputValue(), "未保存的信号名");
+  assert.equal(await signals.count(), count + 1, "emergency stop discarded the new signal");
+  assert.equal(await page.getByText("有未保存修改", { exact: true }).count(), 1);
+  assert.equal((await savedSheet()).event_name, savedName, "emergency stop must not save unrelated edits");
+
+  // The merged draft still passes the server's edit lock and can be saved afterwards.
+  await signals.nth(count).getByRole("button", { name: "删除" }).click();
+  await page.getByRole("button", { name: "保存生效" }).click();
+  await page.getByText("有未保存修改", { exact: true }).waitFor({ state: "detached" });
+  const after = await savedSheet();
+  assert.equal(after.event_name, "未保存的场次名");
+  assert.equal(after.signal_groups[0].enabled, false);
+  assert.equal(after.signal_groups[1].name, "未保存的信号名");
+  await page.close();
+}
+
+// Opens the history charts of one signal. The last chart owns the zoom slider and the lowest time
+// axis, so its pixels show the selected window.
+async function openHistoryCharts(browser) {
+  const page = await browser.newPage({ viewport: { width: 1600, height: 1100 } });
+  const overview = () => fetch(url + "/api/v1/overview").then((response) => response.json());
+  const history = page.waitForResponse((response) => response.url().includes("/api/v1/timeline/") && response.ok());
+  await page.goto(`${url}/#/timeline/${(await overview()).groups[2].id}`);
+  await history;
+  const charts = page.locator("canvas");
+  await charts.nth(3).waitFor();
+  const picture = () => charts.nth(3).evaluate((canvas) => canvas.toDataURL());
+  const settled = async () => {
+    await page.mouse.move(2, 2);
+    await sleep(300);
+    let last = await picture();
+    for (let i = 0; i < 20; i++) {
+      await sleep(250);
+      const next = await picture();
+      if (next === last) return next;
+      last = next;
+    }
+    throw new Error("history charts never settled");
+  };
+  const zoomIn = async () => {
+    const box = await charts.nth(0).boundingBox();
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+    for (let i = 0; i < 4; i++) await page.mouse.wheel(0, -240);
+    return settled();
+  };
+  return { page, overview, picture, settled, zoomIn };
+}
+
+// Overview updates arrive every two seconds and must not reset a zoom on the history charts.
+async function timelineZoomSurvivesLiveUpdates(browser) {
+  const { page, overview, picture, settled, zoomIn } = await openHistoryCharts(browser);
+  const full = await settled();
+  const zoomed = await zoomIn();
+  assert.notEqual(zoomed, full, "the mouse wheel did not zoom the history charts");
+
+  const from = (await overview()).updated_at;
+  while ((await overview()).updated_at < from + 6) await sleep(500);
+  assert.equal(await picture(), zoomed, "live updates reset the history zoom");
+  await page.close();
+}
+
+// A snapshot shows the window the operator zoomed to, and leaving it returns to the same window.
+async function timelineZoomSurvivesSnapshot(browser) {
+  const { page, settled, zoomIn } = await openHistoryCharts(browser);
+  const enter = async () => {
+    await page.getByRole("button", { name: "全屏快照" }).click();
+    await page.getByRole("button", { name: "退出快照" }).waitFor();
+    return settled();
+  };
+  const leave = async () => {
+    await page.getByRole("button", { name: "退出快照" }).click();
+    await page.getByRole("button", { name: "全屏快照" }).waitFor();
+    return settled();
+  };
+  const full = await settled();
+  const fullSnapshot = await enter();
+  assert.equal(await leave(), full, "an unzoomed chart changed after a snapshot");
+
+  const zoomed = await zoomIn();
+  assert.notEqual(zoomed, full, "the mouse wheel did not zoom the history charts");
+  const zoomedSnapshot = await enter();
+  const restored = await leave();
+  const lost = [
+    zoomedSnapshot === fullSnapshot && "the snapshot shows the full range",
+    restored !== zoomed && "leaving the snapshot reset the zoom",
+  ].filter(Boolean);
+  assert.deepEqual(lost, []);
+  await page.close();
+}
+
 async function run() {
   let ready = false;
   for (let attempt = 0; attempt < 120; attempt++) {
@@ -76,6 +189,18 @@ async function run() {
     assert.equal(await tiles.getByText("备路接管", { exact: true }).count(), 0);
     assert.deepEqual(errors, []);
     console.log("Browser smoke passed: multiviewer, workbench and history request");
+
+    const failed = [];
+    for (const check of [timelineZoomSurvivesLiveUpdates, timelineZoomSurvivesSnapshot, emergencyStopKeepsDraft]) {
+      try {
+        await check(browser);
+        console.log("Browser regression passed:", check.name);
+      } catch (error) {
+        console.error("Browser regression failed:", check.name, error);
+        failed.push(check.name);
+      }
+    }
+    assert.deepEqual(failed, []);
   } finally {
     await browser.close();
   }

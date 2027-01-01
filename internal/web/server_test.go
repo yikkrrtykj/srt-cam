@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -301,6 +302,34 @@ func TestAPIAuthOverviewRestartAndEventSheet(t *testing.T) {
 	handler.ServeHTTP(recThreshold, reqThreshold)
 	if recThreshold.Code != http.StatusOK || savedTh.HighRTTMs != 195 || savedFeishu != beforeFeishu {
 		t.Fatalf("threshold-only update changed alert settings: status=%d rtt=%v enabled=%t dashboard=%q", recThreshold.Code, savedTh.HighRTTMs, savedFeishu.Enabled, savedFeishu.DashboardBaseURL)
+	}
+
+	// Zero disables RTT diagnosis; the dashboard must see 0 instead of a 250 ms fallback.
+	for _, want := range []float64{0, 195} {
+		req := httptest.NewRequest(http.MethodPut, "/api/v1/alerts/config",
+			bytes.NewBufferString(fmt.Sprintf(`{"thresholds":{"high_rtt_ms":%v}}`, want)))
+		req.AddCookie(cookie)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK || savedTh.HighRTTMs != want {
+			t.Fatalf("PUT high_rtt_ms=%v: status=%d saved=%v", want, rec.Code, savedTh.HighRTTMs)
+		}
+		reqOv := httptest.NewRequest(http.MethodGet, "/api/v1/overview", nil)
+		reqOv.AddCookie(cookie)
+		recOv := httptest.NewRecorder()
+		handler.ServeHTTP(recOv, reqOv)
+		var ov struct {
+			HighRTTMs *float64 `json:"high_rtt_ms"`
+		}
+		if err := json.Unmarshal(recOv.Body.Bytes(), &ov); err != nil || ov.HighRTTMs == nil {
+			t.Fatalf("overview without high_rtt_ms: %v", err)
+		}
+		if *ov.HighRTTMs != want {
+			t.Fatalf("overview high_rtt_ms = %v, want %v", *ov.HighRTTMs, want)
+		}
+		if got := srv.UpdateSnapshot(model.NodeLiveStatus{NodeID: "vps-1"}, evStore.Get()).HighRTTMs; got != want {
+			t.Fatalf("refreshed overview high_rtt_ms = %v, want %v", got, want)
+		}
 	}
 
 	// Explicit false and an empty URL still disable notifications and remove links.

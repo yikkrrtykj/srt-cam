@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"hash/fnv"
 	"io"
 	"net/http"
 	"strconv"
@@ -179,11 +180,13 @@ type AlertManager struct {
 	sender    Sender
 	store     *storage.Store
 
-	dispatchCh chan alertJob
-	wg         sync.WaitGroup
-	inFlightWG sync.WaitGroup
-	closeOnce  sync.Once
-	closed     bool
+	// One FIFO queue per worker. A signal group always maps to the same queue, so its outage,
+	// escalation and recovery cards leave in evaluation order even when the webhook is slow.
+	dispatchChs [alertWorkerNums]chan alertJob
+	wg          sync.WaitGroup
+	inFlightWG  sync.WaitGroup
+	closeOnce   sync.Once
+	closed      bool
 
 	mu             sync.Mutex
 	states         map[string]*groupAlertState
@@ -197,24 +200,24 @@ func NewAlertManager(nodeID string, isPrimary bool, cfg config.FeishuConfig, sto
 		sender = NewWebhookSender(cfg.WebhookURL, cfg.Secret)
 	}
 	a := &AlertManager{
-		cfg:        cfg,
-		nodeID:     nodeID,
-		isPrimary:  isPrimary,
-		sender:     sender,
-		store:      store,
-		dispatchCh: make(chan alertJob, alertQueueCap),
-		states:     make(map[string]*groupAlertState),
+		cfg:       cfg,
+		nodeID:    nodeID,
+		isPrimary: isPrimary,
+		sender:    sender,
+		store:     store,
+		states:    make(map[string]*groupAlertState),
 	}
-	for i := 0; i < alertWorkerNums; i++ {
+	for i := range a.dispatchChs {
+		a.dispatchChs[i] = make(chan alertJob, alertQueueCap/alertWorkerNums)
 		a.wg.Add(1)
-		go a.worker()
+		go a.worker(a.dispatchChs[i])
 	}
 	return a
 }
 
-func (a *AlertManager) worker() {
+func (a *AlertManager) worker(jobs <-chan alertJob) {
 	defer a.wg.Done()
-	for job := range a.dispatchCh {
+	for job := range jobs {
 		func() {
 			defer a.inFlightWG.Done()
 			if job.sender != nil {
@@ -226,7 +229,13 @@ func (a *AlertManager) worker() {
 	}
 }
 
-func (a *AlertManager) enqueue(sender Sender, card FeishuCard) bool {
+func dispatchIndex(groupID string) int {
+	h := fnv.New32a()
+	_, _ = io.WriteString(h, groupID)
+	return int(h.Sum32() % alertWorkerNums)
+}
+
+func (a *AlertManager) enqueue(sender Sender, groupID string, card FeishuCard) bool {
 	if sender == nil {
 		return false
 	}
@@ -237,7 +246,7 @@ func (a *AlertManager) enqueue(sender Sender, card FeishuCard) bool {
 	}
 	a.inFlightWG.Add(1)
 	select {
-	case a.dispatchCh <- alertJob{sender: sender, card: card}:
+	case a.dispatchChs[dispatchIndex(groupID)] <- alertJob{sender: sender, card: card}:
 		a.mu.Unlock()
 		return true
 	default:
@@ -267,7 +276,9 @@ func (a *AlertManager) Close() {
 	a.closeOnce.Do(func() {
 		a.mu.Lock()
 		a.closed = true
-		close(a.dispatchCh)
+		for _, ch := range a.dispatchChs {
+			close(ch)
+		}
 		a.mu.Unlock()
 		a.wg.Wait()
 	})
@@ -375,7 +386,7 @@ func (a *AlertManager) EvaluateWithOnlineNodes(ctx context.Context, now time.Tim
 				}
 				if shouldNotify && cfg.Enabled && sender != nil {
 					dur := now.Sub(startTS).Round(time.Second)
-					a.enqueue(sender, FeishuCard{
+					a.enqueue(sender, grp.ID, FeishuCard{
 						Title:    fmt.Sprintf("[恢复] %s · %s", grp.Name, grp.DirectionLabel),
 						Template: "green",
 						Lines: []string{
@@ -464,7 +475,7 @@ func (a *AlertManager) EvaluateWithOnlineNodes(ctx context.Context, now time.Tim
 				lines = append(lines, fmt.Sprintf("**观测到通流的转发路径**：%s", grp.ProtectedBy))
 			}
 			lines = append(lines, "**制作端切换与最终画面连续性**：未知")
-			if a.enqueue(sender, FeishuCard{
+			if a.enqueue(sender, grp.ID, FeishuCard{
 				Title:    fmt.Sprintf("[%s] %s", severityLabel(grp.Severity), grp.Name),
 				Template: tpl,
 				Lines:    lines,

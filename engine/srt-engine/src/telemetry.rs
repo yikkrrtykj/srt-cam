@@ -688,6 +688,8 @@ impl LegAccumulator {
         let mut max_member_mbps = 0.0f64;
         let mut active_peer_idx: Option<usize> = None;
         let mut running_members = 0usize;
+        // A healthy Backup group keeps its connected spare links idle; Broadcast has no standby role.
+        let mut standby_members = 0usize;
         let mut broken_members = 0usize;
 
         for (idx, (m, mst_opt)) in members.iter().enumerate() {
@@ -711,6 +713,11 @@ impl LegAccumulator {
                 }
             } else if m.member_state == SRT_GST_BROKEN {
                 broken_members += 1;
+            } else if group_type == "backup"
+                && m.member_state == SRT_GST_IDLE
+                && m.sock_state == SRTS_CONNECTED
+            {
+                standby_members += 1;
             }
 
             let mut m_snap = BondingMemberSnapshot {
@@ -841,7 +848,8 @@ impl LegAccumulator {
         self.bonding.enabled = true;
         set_str_if_changed(&mut self.bonding.mode, &self.snap.bonding_mode);
         self.bonding.group_id = group_fd;
-        let missing_expected = expected_members > 1 && running_members < expected_members;
+        let missing_expected =
+            expected_members > 1 && running_members + standby_members < expected_members;
         let next_state = if running_members == 0 {
             "disconnected"
         } else if broken_members > 0 || missing_expected {
@@ -1330,5 +1338,47 @@ mod counter_tests {
         assert_eq!(leg.bonding.group_state, "degraded");
         leg.apply_group(99, "broadcast", None, Some(&members), std::time::Instant::now(), 1500, 1);
         assert_eq!(leg.bonding.group_state, "connected");
+    }
+
+    #[test]
+    fn healthy_backup_standby_counts_toward_expected_members() {
+        use crate::srt::GroupMemberInfo;
+        use srt_sys::{
+            SRTS_BROKEN, SRTS_CONNECTED, SRTS_CONNECTING, SRT_GST_BROKEN, SRT_GST_IDLE,
+            SRT_GST_PENDING, SRT_GST_RUNNING,
+        };
+        let state = |mode: &str, members: &[(i32, i32)]| {
+            let mut leg = LegAccumulator::new(false);
+            let members: Vec<_> = members
+                .iter()
+                .enumerate()
+                .map(|(idx, &(member_state, sock_state))| {
+                    let info = GroupMemberInfo {
+                        socket_id: idx as i32 + 1,
+                        token: idx as i32 + 1,
+                        peer_ip: "127.0.0.1".to_string(),
+                        peer_addr: None,
+                        sock_state,
+                        member_state,
+                        weight: 1,
+                    };
+                    (info, None)
+                })
+                .collect();
+            leg.apply_group(99, mode, None, Some(&members), std::time::Instant::now(), 1000, 2);
+            leg.bonding.group_state
+        };
+        let running = (SRT_GST_RUNNING, SRTS_CONNECTED);
+        let standby = (SRT_GST_IDLE, SRTS_CONNECTED);
+
+        assert_eq!(state("backup", &[running, standby]), "connected");
+        // Everything that is not a connected standby still degrades the group.
+        assert_eq!(state("backup", &[running]), "degraded");
+        assert_eq!(state("backup", &[running, (SRT_GST_PENDING, SRTS_CONNECTING)]), "degraded");
+        assert_eq!(state("backup", &[running, (SRT_GST_BROKEN, SRTS_BROKEN)]), "degraded");
+        assert_eq!(state("backup", &[running, (SRT_GST_IDLE, SRTS_BROKEN)]), "degraded");
+        // Standby links alone carry no media, and Broadcast has no standby role.
+        assert_eq!(state("backup", &[standby, standby]), "disconnected");
+        assert_eq!(state("broadcast", &[running, standby]), "degraded");
     }
 }

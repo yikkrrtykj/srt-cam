@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Check,
   Copy,
@@ -13,6 +13,7 @@ import { toast } from "sonner";
 import type { EventSheet, LegConfig, NodeLiveStatus, SignalGroupConfig } from "@/types";
 import { api, legSrtUrls } from "@/api";
 import { useCopyFeedback } from "@/lib/clipboard";
+import { mergeSavedPower } from "@/lib/eventSheetDraft";
 import { useStreamPowerControl } from "@/lib/useStreamPowerControl";
 import { StopStreamDialog } from "@/components/StopStreamDialog";
 import { Button } from "@/components/ui/button";
@@ -118,6 +119,9 @@ export function EventSheetPage({ nodes, onSaved }: Props) {
   const [loadError, setLoadError] = useState("");
   const [savedGroupIds, setSavedGroupIds] = useState<Set<string>>(new Set());
   const [dirty, setDirty] = useState(false);
+  // A power request can outlive the render that started it, so read the latest value on completion.
+  const dirtyRef = useRef(dirty);
+  useEffect(() => { dirtyRef.current = dirty; }, [dirty]);
   const [saving, setSaving] = useState(false);
   const { copiedKey, copy: copyText } = useCopyFeedback();
 
@@ -166,9 +170,8 @@ export function EventSheetPage({ nodes, onSaved }: Props) {
       return grp ? liveFlowMbpsOfGroup(nodeById, grp) : 0;
     },
     onChanged: (nextSheet) => {
-      setSheet(nextSheet);
+      setSheet((draft) => (draft && dirtyRef.current ? mergeSavedPower(draft, nextSheet) : nextSheet));
       setSavedGroupIds(new Set(nextSheet.signal_groups.map((g) => g.id)));
-      setDirty(false);
       onSaved();
     },
   });
