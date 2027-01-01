@@ -1,6 +1,6 @@
 import { directionLoss, compactResolution, formatAudioSummary, formatVideoFps, groupStatusMeta, legTone, roleLabel, type BroadcastTone } from "@/api";
 import { TallyDot } from "@/components/ui/badge";
-import { abnormalQueueDrops, currentAvailable, currentBitrate, currentObservations, currentRTT, directionAvailable, isLiveSample, successfulConnections } from "@/lib/broadcastTelemetry";
+import { abnormalQueueDrops, currentAvailable, currentBitrate, currentObservations, currentRTT, directionAvailable, isHighRTT, isLiveSample, successfulConnections } from "@/lib/broadcastTelemetry";
 import { srtRetransCount } from "@/lib/historicalTelemetry";
 import { cn } from "@/lib/utils";
 import type { LegLiveView, SignalGroupLiveView } from "@/types";
@@ -38,7 +38,7 @@ function linkReading(leg: LegLiveView, input: boolean, threshold: number, observ
   const loss = directionLoss(leg, input);
   const mbps = currentBitrate(leg, input);
   const rtt = currentRTT(leg, input);
-  const highRtt = has("rtt") || (rtt != null && rtt >= threshold);
+  const highRtt = has("rtt") || isHighRTT(rtt, threshold);
   const connected = input ? s.src_connected : s.dst_connected;
   const offline = s.fault_code === (input ? "UPSTREAM_OFFLINE" : "DOWNSTREAM_OFFLINE");
   const degraded = s.fault_code === (input ? "UPSTREAM_DEGRADED" : "DOWNSTREAM_DEGRADED");

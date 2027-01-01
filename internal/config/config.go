@@ -230,7 +230,9 @@ func LoadNodeConfig(path string) (NodeConfig, error) {
 	if cfg.Thresholds.MinFlowMbps <= 0 {
 		cfg.Thresholds.MinFlowMbps = 0.10
 	}
-	if cfg.Thresholds.HighRTTMs <= 0 {
+	// Defaults are loaded before the file, so an omitted value is already 250 here.
+	// An explicit 0 disables RTT diagnosis and must survive a reload.
+	if cfg.Thresholds.HighRTTMs < 0 {
 		cfg.Thresholds.HighRTTMs = 250
 	}
 	return cfg, nil

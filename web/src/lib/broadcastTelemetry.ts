@@ -101,6 +101,11 @@ export function currentRTT(leg: LegLiveView, input: boolean) {
   return currentAvailable(leg) && !bonding?.enabled ? observedRTT(s, input) : null;
 }
 
+/** A threshold of 0 means the operator disabled RTT diagnosis. */
+export function isHighRTT(rtt: number | null | undefined, thresholdMs: number): boolean {
+  return rtt != null && thresholdMs > 0 && rtt >= thresholdMs;
+}
+
 export function successfulConnections(s: ChannelSample, input: boolean) {
   return input ? s.connection_totals?.source_success : s.connection_totals?.destination_success;
 }

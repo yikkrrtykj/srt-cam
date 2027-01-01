@@ -342,7 +342,7 @@ export function App() {
 
   const alertCount = useMemo(() => {
     if (!overview) return 0;
-    const highRttMs = overview.high_rtt_ms && overview.high_rtt_ms > 0 ? overview.high_rtt_ms : 250;
+    const highRttMs = overview.high_rtt_ms ?? 250; // 0 disables the threshold
     return overview.groups.filter((g) => {
       if (!g.enabled) return false;
       const routes = wallRoutes(g);

@@ -239,3 +239,49 @@ func TestValidateChannelIDAllowlist(t *testing.T) {
 		}
 	}
 }
+
+func TestHighRTTThresholdZeroSurvivesReload(t *testing.T) {
+	load := func(raw string) NodeConfig {
+		t.Helper()
+		path := filepath.Join(t.TempDir(), "config.json")
+		if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := LoadNodeConfig(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cfg
+	}
+	for raw, want := range map[string]float64{
+		`{"node_id":"vps-1"}`: 250,
+		`{"node_id":"vps-1","thresholds":{"min_flow_mbps":0.2}}`: 250,
+		`{"node_id":"vps-1","thresholds":{"high_rtt_ms":null}}`:  250,
+		`{"node_id":"vps-1","thresholds":{"high_rtt_ms":-5}}`:    250,
+		`{"node_id":"vps-1","thresholds":{"high_rtt_ms":0}}`:     0,
+		`{"node_id":"vps-1","thresholds":{"high_rtt_ms":180}}`:   180,
+	} {
+		if got := load(raw).Thresholds.HighRTTMs; got != want {
+			t.Errorf("%s: high_rtt_ms = %v, want %v", raw, got, want)
+		}
+	}
+
+	// An unrelated settings save reloads the file, edits one field and writes it back.
+	path := filepath.Join(t.TempDir(), "config.json")
+	cfg := DefaultNodeConfig()
+	cfg.Thresholds.HighRTTMs = 0
+	for i := 0; i < 2; i++ {
+		if err := SaveNodeConfig(path, cfg); err != nil {
+			t.Fatal(err)
+		}
+		next, err := LoadNodeConfig(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		next.DisplayName = "renamed"
+		cfg = next
+	}
+	if cfg.Thresholds.HighRTTMs != 0 {
+		t.Fatalf("disabled RTT threshold became %v after a save and reload", cfg.Thresholds.HighRTTMs)
+	}
+}

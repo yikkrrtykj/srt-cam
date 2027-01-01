@@ -178,3 +178,76 @@ func TestBackupWatchdogDeterministicLeader(t *testing.T) {
 		t.Fatalf("expected non-leader vps-3 to suppress alert, got %d", len(fake3.snapshot()))
 	}
 }
+
+// gatedSender blocks the first card of every signal until the test releases it, like a slow webhook.
+type gatedSender struct {
+	fakeSender
+	release chan struct{}
+	started chan string
+}
+
+func (g *gatedSender) Send(ctx context.Context, card FeishuCard) error {
+	if !strings.Contains(card.Title, "[恢复]") {
+		g.started <- card.Title
+		<-g.release
+	}
+	return g.fakeSender.Send(ctx, card)
+}
+
+func TestSlowWebhookKeepsCardOrderPerSignal(t *testing.T) {
+	gate := &gatedSender{release: make(chan struct{}), started: make(chan string, 8)}
+	am := NewAlertManager("vps-1", true, config.FeishuConfig{Enabled: true, CooldownSec: 180}, nil, gate)
+	defer am.Close()
+	ctx := context.Background()
+	t0 := time.Now()
+	view := func(sev model.GroupSeverity) []model.SignalGroupLiveView {
+		return []model.SignalGroupLiveView{{ID: "cam1", Name: "CAM1", ExpectedActive: true, Severity: sev}}
+	}
+
+	am.Evaluate(ctx, t0, "e", view(model.SeverityDegradedSingle), true)
+	<-gate.started // the first card is now stuck inside the webhook call
+	am.Evaluate(ctx, t0.Add(2*time.Second), "e", view(model.SeverityCriticalOutage), true)
+	am.Evaluate(ctx, t0.Add(4*time.Second), "e", view(model.SeverityHealthy), true)
+	time.Sleep(100 * time.Millisecond) // an unordered worker would deliver the recovery here
+	if early := gate.snapshot(); len(early) != 0 {
+		t.Fatalf("card overtook a pending one of the same signal: %s", early[0].Title)
+	}
+	close(gate.release)
+	_ = am.Flush(ctx)
+
+	var got []string
+	for _, c := range gate.snapshot() {
+		got = append(got, c.Template)
+	}
+	if strings.Join(got, ",") != "orange,red,green" {
+		t.Fatalf("delivery order = %v, want outage, escalation, recovery", got)
+	}
+}
+
+func TestSlowWebhookForOneSignalDoesNotBlockTheOtherQueue(t *testing.T) {
+	blocked, other := "cam1", ""
+	for _, id := range []string{"cam2", "cam3", "cam4", "cam5"} {
+		if dispatchIndex(id) != dispatchIndex(blocked) {
+			other = id
+			break
+		}
+	}
+	if other == "" {
+		t.Fatal("common signal ids must spread over both dispatch queues")
+	}
+	gate := &gatedSender{release: make(chan struct{}), started: make(chan string, 8)}
+	am := NewAlertManager("vps-1", true, config.FeishuConfig{Enabled: true, CooldownSec: 180}, nil, gate)
+	defer am.Close()
+	defer close(gate.release)
+	bad := func(id string) model.SignalGroupLiveView {
+		return model.SignalGroupLiveView{ID: id, Name: id, ExpectedActive: true, Severity: model.SeverityCriticalOutage}
+	}
+	am.Evaluate(context.Background(), time.Now(), "e", []model.SignalGroupLiveView{bad(blocked), bad(other)}, true)
+	for i := 0; i < 2; i++ {
+		select {
+		case <-gate.started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("a slow card for one signal blocked the other queue")
+		}
+	}
+}
