@@ -46,8 +46,9 @@ async function emergencyStopKeepsDraft(browser) {
   await page.close();
 }
 
-// Overview updates arrive every two seconds and must not reset a zoom on the history charts.
-async function timelineZoomSurvivesLiveUpdates(browser) {
+// Opens the history charts of one signal. The last chart owns the zoom slider and the lowest time
+// axis, so its pixels show the selected window.
+async function openHistoryCharts(browser) {
   const page = await browser.newPage({ viewport: { width: 1600, height: 1100 } });
   const overview = () => fetch(url + "/api/v1/overview").then((response) => response.json());
   const history = page.waitForResponse((response) => response.url().includes("/api/v1/timeline/") && response.ok());
@@ -55,9 +56,10 @@ async function timelineZoomSurvivesLiveUpdates(browser) {
   await history;
   const charts = page.locator("canvas");
   await charts.nth(3).waitFor();
-  // The last chart owns the zoom slider; its pixels show the selected window.
   const picture = () => charts.nth(3).evaluate((canvas) => canvas.toDataURL());
   const settled = async () => {
+    await page.mouse.move(2, 2);
+    await sleep(300);
     let last = await picture();
     for (let i = 0; i < 20; i++) {
       await sleep(250);
@@ -67,18 +69,54 @@ async function timelineZoomSurvivesLiveUpdates(browser) {
     }
     throw new Error("history charts never settled");
   };
+  const zoomIn = async () => {
+    const box = await charts.nth(0).boundingBox();
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+    for (let i = 0; i < 4; i++) await page.mouse.wheel(0, -240);
+    return settled();
+  };
+  return { page, overview, picture, settled, zoomIn };
+}
+
+// Overview updates arrive every two seconds and must not reset a zoom on the history charts.
+async function timelineZoomSurvivesLiveUpdates(browser) {
+  const { page, overview, picture, settled, zoomIn } = await openHistoryCharts(browser);
   const full = await settled();
-  const box = await charts.nth(0).boundingBox();
-  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
-  for (let i = 0; i < 4; i++) await page.mouse.wheel(0, -240);
-  await page.mouse.move(2, 2);
-  await sleep(300);
-  const zoomed = await settled();
+  const zoomed = await zoomIn();
   assert.notEqual(zoomed, full, "the mouse wheel did not zoom the history charts");
 
   const from = (await overview()).updated_at;
   while ((await overview()).updated_at < from + 6) await sleep(500);
   assert.equal(await picture(), zoomed, "live updates reset the history zoom");
+  await page.close();
+}
+
+// A snapshot shows the window the operator zoomed to, and leaving it returns to the same window.
+async function timelineZoomSurvivesSnapshot(browser) {
+  const { page, settled, zoomIn } = await openHistoryCharts(browser);
+  const enter = async () => {
+    await page.getByRole("button", { name: "全屏快照" }).click();
+    await page.getByRole("button", { name: "退出快照" }).waitFor();
+    return settled();
+  };
+  const leave = async () => {
+    await page.getByRole("button", { name: "退出快照" }).click();
+    await page.getByRole("button", { name: "全屏快照" }).waitFor();
+    return settled();
+  };
+  const full = await settled();
+  const fullSnapshot = await enter();
+  assert.equal(await leave(), full, "an unzoomed chart changed after a snapshot");
+
+  const zoomed = await zoomIn();
+  assert.notEqual(zoomed, full, "the mouse wheel did not zoom the history charts");
+  const zoomedSnapshot = await enter();
+  const restored = await leave();
+  const lost = [
+    zoomedSnapshot === fullSnapshot && "the snapshot shows the full range",
+    restored !== zoomed && "leaving the snapshot reset the zoom",
+  ].filter(Boolean);
+  assert.deepEqual(lost, []);
   await page.close();
 }
 
@@ -153,7 +191,7 @@ async function run() {
     console.log("Browser smoke passed: multiviewer, workbench and history request");
 
     const failed = [];
-    for (const check of [timelineZoomSurvivesLiveUpdates, emergencyStopKeepsDraft]) {
+    for (const check of [timelineZoomSurvivesLiveUpdates, timelineZoomSurvivesSnapshot, emergencyStopKeepsDraft]) {
       try {
         await check(browser);
         console.log("Browser regression passed:", check.name);
