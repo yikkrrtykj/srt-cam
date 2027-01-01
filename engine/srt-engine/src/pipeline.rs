@@ -6,7 +6,8 @@ use std::time::{Duration, Instant};
 
 use srt_sys::*;
 
-use crate::config::{resolve_socket_addr, BondingMode, EgressMode, EngineConfig};
+use crate::caller_addr::{system_resolver, CallerAddrCache, ResolveFn};
+use crate::config::{BondingMode, EgressMode, EngineConfig};
 use crate::fps::TsFpsMeter;
 use crate::http_api::{HttpApiDeps, HttpApiServer};
 use crate::latency::LatencyTracker;
@@ -17,7 +18,7 @@ use crate::srt::{
     ensure_srt_started, recv_msg_raw, send_msg_raw, srt_version_string, state_raw, SessionMeta,
     SocketOpts, SrtEpoll, SrtSocket,
 };
-use crate::telemetry::{collect_raw_leg_sample, monotonic_now_ns, EngineTelemetry};
+use crate::telemetry::{collect_raw_leg_sample, monotonic_now_ns, EngineTelemetry, RawLegSample};
 use crate::ts_cc::TsCcWriter;
 
 const LATENCY_BATCH_CAP: usize = 32;
@@ -36,7 +37,7 @@ impl Drop for WorkerAliveGuard {
     }
 }
 
-struct ShutdownWait {
+pub(crate) struct ShutdownWait {
     lock: Mutex<bool>,
     cv: Condvar,
 }
@@ -54,7 +55,7 @@ impl ShutdownWait {
         self.cv.notify_all();
     }
 
-    fn wait_timeout(&self, dur: Duration) -> bool {
+    pub(crate) fn wait_timeout(&self, dur: Duration) -> bool {
         let g = self.lock.lock().unwrap();
         if *g {
             return true;
@@ -134,17 +135,6 @@ fn cleanup_partial_start(
     }
 }
 
-fn resolve_caller_addrs(fallback: &[SocketAddr], specs: &[String]) -> Vec<SocketAddr> {
-    if specs.len() != fallback.len() {
-        return fallback.to_vec();
-    }
-    specs
-        .iter()
-        .zip(fallback.iter())
-        .map(|(spec, fb)| resolve_socket_addr(spec, "egress caller address", spec).unwrap_or(*fb))
-        .collect()
-}
-
 /// Running native point-to-point SRT media engine instance (1-in -> 1-out, zero local UDP hops).
 pub struct EngineHandle {
     ingest_addr: SocketAddr,
@@ -159,6 +149,11 @@ pub struct EngineHandle {
 
 impl EngineHandle {
     pub fn start(cfg: EngineConfig) -> Result<Self, String> {
+        Self::start_with_resolver(cfg, system_resolver())
+    }
+
+    /// Like `start`, with an injectable hostname lookup for egress caller targets.
+    pub fn start_with_resolver(cfg: EngineConfig, resolve: ResolveFn) -> Result<Self, String> {
         cfg.validate()?;
         ensure_srt_started();
 
@@ -300,6 +295,7 @@ impl EngineHandle {
                         egress_epoll,
                         egress_mode,
                         caller_specs,
+                        resolve,
                         bonding_mode,
                         group_min_stable_ms,
                         opts,
@@ -514,6 +510,7 @@ fn egress_loop(
     epoll_opt: Option<SrtEpoll>,
     mode: EgressMode,
     caller_specs: Vec<String>,
+    resolve: ResolveFn,
     bonding_mode: BondingMode,
     group_min_stable_ms: i32,
     opts: SocketOpts,
@@ -551,9 +548,11 @@ fn egress_loop(
             }
         }
         EgressMode::Caller(targets) => {
+            let caller_addrs =
+                CallerAddrCache::start(&targets, &caller_specs, resolve, &shutdown_wait);
             let mut backoff_ms = 300u64;
             while !shutdown.load(Ordering::Acquire) {
-                let resolved = resolve_caller_addrs(&targets, &caller_specs);
+                let resolved = caller_addrs.current();
                 match connect_live_caller_with_stable(
                     &resolved,
                     bonding_mode,
@@ -564,7 +563,7 @@ fn egress_loop(
                         backoff_ms = 300;
                         let peer_hint = resolved.first().map(|a| a.ip().to_string());
                         let reconnect_ctx = if sock.is_group() && targets.len() > 1 {
-                            Some((targets.as_slice(), caller_specs.as_slice()))
+                            Some(&caller_addrs)
                         } else {
                             None
                         };
@@ -597,8 +596,7 @@ fn egress_loop(
 
 fn try_reconnect_missing_members(
     active_egress: &Arc<RwLock<Option<SrtSocket>>>,
-    fallback: &[SocketAddr],
-    specs: &[String],
+    caller_addrs: &CallerAddrCache,
     opts: &SocketOpts,
     in_flight: &Arc<AtomicBool>,
     shutdown: &Arc<AtomicBool>,
@@ -617,7 +615,7 @@ fn try_reconnect_missing_members(
         let Ok(members) = sock.group_data() else {
             return;
         };
-        let resolved = resolve_caller_addrs(fallback, specs);
+        let resolved = caller_addrs.current();
         let mut missing: Vec<(SocketAddr, u16)> = Vec::new();
         for (idx, addr) in resolved.iter().enumerate() {
             let present = members.iter().any(|m| {
@@ -678,7 +676,7 @@ fn try_reconnect_missing_members(
 fn run_egress_session(
     sock: SrtSocket,
     peer_hint: Option<String>,
-    reconnect_ctx: Option<(&[SocketAddr], &[String])>,
+    reconnect_ctx: Option<&CallerAddrCache>,
     opts: &SocketOpts,
     telemetry: &Arc<EngineTelemetry>,
     ring: &Arc<RingQueue>,
@@ -734,12 +732,11 @@ fn run_egress_session(
     if state_raw(raw_fd) < SRTS_BROKEN {
         let mut pending_inflight: Option<InflightPacket<'_>> = None;
         while !shutdown.load(Ordering::Acquire) {
-            if let Some((fallback, specs)) = reconnect_ctx {
+            if let Some(caller_addrs) = reconnect_ctx {
                 if last_member_check.elapsed() >= BONDING_RECONNECT_INTERVAL {
                     try_reconnect_missing_members(
                         active_egress,
-                        fallback,
-                        specs,
+                        caller_addrs,
                         opts,
                         &reconnect_in_flight,
                         shutdown,
@@ -855,21 +852,161 @@ fn stats_loop(
         if shutdown_wait.wait_timeout(interval) || shutdown.load(Ordering::Acquire) {
             break;
         }
-        let (app_rx_bytes, app_tx_bytes) = ring.rx_tx_bytes();
-        // Collect native libsrt FFI stats outside telemetry.inner so /v1/stats never blocks behind FFI locks.
-        let ingest_raw = {
-            let in_guard = active_ingest.read().unwrap();
-            in_guard.as_ref().map(collect_raw_leg_sample)
-        };
-        let egress_raw = {
-            let out_guard = active_egress.read().unwrap();
-            out_guard.as_ref().map(collect_raw_leg_sample)
-        };
-        telemetry.apply_tick(
-            ingest_raw.as_ref(),
-            egress_raw.as_ref(),
-            app_rx_bytes,
-            app_tx_bytes,
+        sample_legs(
+            &telemetry,
+            &ring,
+            &active_ingest,
+            &active_egress,
+            collect_raw_leg_sample,
+            || {},
         );
+    }
+}
+
+/// Collect and apply one periodic sample as a single step with respect to session changes.
+///
+/// Both slot read guards stay held until the sample is applied. A worker must take the slot's write
+/// lock before it reads its final counters or publishes a new session, so an older sample can never
+/// land after the final one (which would count the whole session again) or in the next session.
+/// libsrt is still read outside `telemetry.inner`, so `/v1/stats` never waits on FFI locks.
+fn sample_legs(
+    telemetry: &EngineTelemetry,
+    ring: &RingQueue,
+    active_ingest: &RwLock<Option<SrtSocket>>,
+    active_egress: &RwLock<Option<SrtSocket>>,
+    collect: impl Fn(&SrtSocket) -> RawLegSample,
+    before_apply: impl FnOnce(),
+) {
+    // Egress first: a member redial can hold that slot for a connect timeout, and waiting for it
+    // while holding the ingest slot would delay an incoming ingest session.
+    let out_guard = active_egress.read().unwrap();
+    let in_guard = active_ingest.read().unwrap();
+    let (app_rx_bytes, app_tx_bytes) = ring.rx_tx_bytes();
+    let ingest_raw = in_guard.as_ref().map(&collect);
+    let egress_raw = out_guard.as_ref().map(&collect);
+    before_apply();
+    telemetry.apply_tick(
+        ingest_raw.as_ref(),
+        egress_raw.as_ref(),
+        app_rx_bytes,
+        app_tx_bytes,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::srt::SocketBufInspect;
+    use crate::telemetry::{LegStatsSnapshot, StatsSnapshot};
+    use std::sync::mpsc;
+
+    fn leg(telemetry: &EngineTelemetry, ring: &RingQueue, ingest: bool) -> LegStatsSnapshot {
+        let (_, ts) = TsCcWriter::new();
+        let snap: StatsSnapshot = telemetry.stats_snapshot(
+            0.0,
+            0,
+            ring.accounting_snapshot(),
+            ts.snapshot(),
+            ts.snapshot(),
+            LatencyTracker::new().snapshot(0),
+        );
+        if ingest {
+            snap.ingest
+        } else {
+            snap.egress
+        }
+    }
+
+    fn native(ingest: bool, pkts: i64) -> RawLegSample {
+        let mut st = SRT_TRACEBSTATS::default();
+        if ingest {
+            st.pktRecvTotal = pkts;
+            st.pktRecvUniqueTotal = pkts;
+            st.pktRcvDropTotal = (pkts / 10) as i32;
+        } else {
+            st.pktSentTotal = pkts;
+            st.pktSentUniqueTotal = pkts;
+            st.pktSndDropTotal = (pkts / 10) as i32;
+        }
+        RawLegSample::Single(Some(st))
+    }
+
+    /// A session ends, and optionally the next one starts, exactly between the sampler reading
+    /// libsrt (100 packets) and applying it. The final sample of the ended session has 150 packets.
+    fn race_session_change(ingest: bool, reconnect: bool) -> LegStatsSnapshot {
+        let telemetry = Arc::new(EngineTelemetry::new("race".to_string(), "1.5.4".to_string()));
+        let ring = Arc::new(RingQueue::new(8));
+        let slot = Arc::new(RwLock::new(Some(SrtSocket::new_single().expect("socket"))));
+        let other = RwLock::new(None);
+
+        fn connected(telemetry: &EngineTelemetry, ingest: bool) {
+            let buf = SocketBufInspect::default();
+            if ingest {
+                telemetry.on_ingest_connected(1, "192.0.2.1".into(), false, false, String::new(), buf);
+            } else {
+                telemetry.on_egress_connected(1, "192.0.2.1".into(), false, false, String::new(), buf);
+            }
+        }
+        connected(&telemetry, ingest);
+
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let worker = {
+            let telemetry = Arc::clone(&telemetry);
+            let slot = Arc::clone(&slot);
+            thread::spawn(move || {
+                go_rx.recv().unwrap();
+                // Same sequence as the tail of ingest_loop / run_egress_session.
+                let finished = slot.write().unwrap().take();
+                if ingest {
+                    telemetry.on_ingest_disconnected(Some(&native(true, 150)), 0);
+                } else {
+                    telemetry.on_egress_disconnected(Some(&native(false, 150)), 0);
+                }
+                drop(finished);
+                if reconnect {
+                    let mut slot = slot.write().unwrap();
+                    connected(&telemetry, ingest);
+                    *slot = Some(SrtSocket::new_single().expect("socket"));
+                }
+                let _ = done_tx.send(());
+            })
+        };
+
+        let (ai, ae) = if ingest { (&*slot, &other) } else { (&other, &*slot) };
+        sample_legs(
+            &telemetry,
+            &ring,
+            ai,
+            ae,
+            |_| native(ingest, 100),
+            || {
+                go_tx.send(()).unwrap();
+                // Long enough for an unsynchronized worker to finish its whole session change.
+                let _ = done_rx.recv_timeout(Duration::from_millis(300));
+            },
+        );
+        worker.join().unwrap();
+        leg(&telemetry, &ring, ingest)
+    }
+
+    #[test]
+    fn sample_racing_a_disconnect_is_counted_once_and_leaves_the_leg_disconnected() {
+        for ingest in [true, false] {
+            let s = race_session_change(ingest, false);
+            assert_eq!(s.pkt_total, 150, "ingest={ingest}: session counted more than once");
+            assert_eq!(s.pkt_dropped_total, 15, "ingest={ingest}");
+            assert!(!s.connected && !s.stats_valid, "ingest={ingest}: stale sample revived the leg");
+        }
+    }
+
+    #[test]
+    fn sample_racing_a_reconnect_is_not_attributed_to_the_new_session() {
+        for ingest in [true, false] {
+            let s = race_session_change(ingest, true);
+            assert_eq!(s.pkt_total, 150, "ingest={ingest}: old session leaked into the new one");
+            assert_eq!(s.pkt_dropped_total, 15, "ingest={ingest}");
+            assert!(s.connected && !s.stats_valid, "ingest={ingest}: new session has no sample yet");
+        }
     }
 }

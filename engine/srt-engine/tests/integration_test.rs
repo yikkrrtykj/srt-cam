@@ -1203,3 +1203,202 @@ fn disconnected_leg_clears_stats_valid_peer_ip_encrypted_and_max_bw() {
 
     engine.stop();
 }
+
+/// Accept one SRT group and record `(packet id, arrival time)` until `stop`.
+fn spawn_group_receiver(
+    listener: srt_engine::srt::SrtSocket,
+    stop: Arc<AtomicBool>,
+) -> thread::JoinHandle<Vec<(u32, Instant)>> {
+    thread::spawn(move || {
+        let (sock, _) = listener.accept().expect("accept bonded caller");
+        sock.set_io_timeouts(100, 100);
+        let mut got = Vec::new();
+        let mut buf = vec![0u8; 2048];
+        while !stop.load(Ordering::Relaxed) {
+            match sock.recv_msg(&mut buf) {
+                Ok(1316) => got.push((
+                    u32::from_be_bytes([buf[18], buf[19], buf[20], buf[21]]),
+                    Instant::now(),
+                )),
+                Ok(_) => {}
+                Err(e) if e.is_timeout_or_wouldblock() => {}
+                Err(_) => break,
+            }
+        }
+        got
+    })
+}
+
+/// Hostname bonding targets whose DNS never answers must not delay a single send.
+#[test]
+fn hanging_dns_never_pauses_egress_sends_or_shutdown() {
+    use std::sync::{Condvar, Mutex};
+
+    let listener = create_live_listener("127.0.0.1:0".parse().unwrap(), &test_client_opts())
+        .expect("receiver listener");
+    let target = listener.local_addr().expect("receiver addr");
+    let stop_recv = Arc::new(AtomicBool::new(false));
+    let receiver = spawn_group_receiver(listener, Arc::clone(&stop_recv));
+
+    let mut cfg = test_engine_config(64);
+    cfg.egress = EgressMode::Caller(vec![target, target]);
+    cfg.egress_caller_specs = vec!["main.test:9000".to_string(), "spare.test:9000".to_string()];
+    cfg.bonding_mode = BondingMode::Broadcast;
+
+    // Lookups hang until the end of the test and report which thread was blocked.
+    let callers: Arc<Mutex<Vec<String>>> = Arc::default();
+    let released = Arc::new((Mutex::new(false), Condvar::new()));
+    let resolver = {
+        let callers = Arc::clone(&callers);
+        let released = Arc::clone(&released);
+        Arc::new(move |_: &str| {
+            let name = thread::current().name().unwrap_or("?").to_string();
+            callers.lock().unwrap().push(name);
+            let (lock, cv) = &*released;
+            let _g = cv
+                .wait_timeout_while(lock.lock().unwrap(), Duration::from_secs(20), |r| !*r)
+                .unwrap();
+            None
+        })
+    };
+    let mut engine = EngineHandle::start_with_resolver(cfg, resolver).expect("start engine");
+    let api_addr = engine.api_addr();
+    let sender = connect_live_caller(&[engine.ingest_addr()], BondingMode::None, &test_client_opts())
+        .expect("sender");
+    assert!(
+        wait_until(Duration::from_secs(3), || fetch_stats(api_addr).egress.connected),
+        "egress must connect from the startup addresses without waiting for DNS"
+    );
+
+    // 8 s of media spans at least two of the 3 s refresh ticks.
+    let gop = [0usize, 3, 1, 2];
+    let sending = Instant::now();
+    let mut sent = 0usize;
+    while sending.elapsed() < Duration::from_secs(8) {
+        sender.send_msg(&make_mpegts_video_datagram(sent, &gop)).expect("send");
+        sent += 1;
+        thread::sleep(Duration::from_millis(10));
+    }
+    thread::sleep(Duration::from_millis(400));
+    let snap = fetch_stats(api_addr);
+
+    let stopping = Instant::now();
+    engine.stop();
+    let stop_took = stopping.elapsed();
+    stop_recv.store(true, Ordering::Relaxed);
+    let got = receiver.join().expect("receiver");
+    *released.0.lock().unwrap() = true;
+    released.1.notify_all();
+
+    let callers = callers.lock().unwrap().clone();
+    assert!(!callers.is_empty(), "the hanging resolver was never exercised");
+    assert!(
+        callers.iter().all(|name| name.starts_with("srt-dns-")),
+        "name resolution ran outside the DNS threads: {callers:?}"
+    );
+    let max_gap = got.windows(2).map(|w| w[1].1 - w[0].1).max().unwrap_or_default();
+    eprintln!(
+        "hanging DNS: sent={sent} received={} max_gap={max_gap:?} dropped={} stop={stop_took:?} lookups={callers:?}",
+        got.len(),
+        snap.app.queue_drop_pkts
+    );
+    assert!(max_gap < Duration::from_millis(1000), "media paused for {max_gap:?}");
+    assert_eq!(snap.app.queue_drop_pkts, 0, "ring overflowed while DNS was hanging");
+    assert!(got.len() + 5 >= sent, "received {} of {sent}", got.len());
+    assert!(stop_took < Duration::from_secs(3), "shutdown waited for DNS: {stop_took:?}");
+}
+
+/// The cached address still follows DNS: a changed record is used for the next connection.
+#[test]
+fn refreshed_dns_address_is_used_for_the_next_connect() {
+    let listener = create_live_listener("127.0.0.1:0".parse().unwrap(), &test_client_opts())
+        .expect("receiver listener");
+    let moved_to = listener.local_addr().expect("receiver addr");
+    // The startup address has no SRT peer; a bound UDP socket keeps the port reserved.
+    let dead = UdpSocket::bind("127.0.0.1:0").expect("reserve port");
+
+    let mut cfg = test_engine_config(64);
+    cfg.egress = EgressMode::Caller(vec![dead.local_addr().unwrap()]);
+    cfg.egress_caller_specs = vec!["moved.test:9000".to_string()];
+    cfg.bonding_mode = BondingMode::None;
+    let mut engine =
+        EngineHandle::start_with_resolver(cfg, Arc::new(move |_: &str| Some(moved_to))).expect("start");
+    let api_addr = engine.api_addr();
+    assert!(
+        wait_until(Duration::from_secs(12), || fetch_stats(api_addr).egress.connected),
+        "egress never followed the changed DNS record"
+    );
+    engine.stop();
+}
+
+/// One running plus one idle standby link is the normal state of a Backup caller.
+#[test]
+fn backup_caller_with_idle_standby_reports_connected_until_a_link_is_lost() {
+    let listener = create_live_listener("127.0.0.1:0".parse().unwrap(), &test_client_opts())
+        .expect("receiver listener");
+    let target = listener.local_addr().expect("receiver addr");
+    // The second path runs through a UDP proxy so the test can cut it for good.
+    let proxy = UdpImpairmentProxy::start(
+        target,
+        ImpairmentProfile {
+            drop_every_n: 0,
+            burst_start: 0,
+            burst_end: 0,
+            reorder_every_m: 0,
+            jitter_ms: 0,
+        },
+    );
+    let stop_recv = Arc::new(AtomicBool::new(false));
+    let receiver = spawn_group_receiver(listener, Arc::clone(&stop_recv));
+
+    let mut cfg = test_engine_config(128);
+    cfg.egress = EgressMode::Caller(vec![target, proxy.addr()]);
+    cfg.bonding_mode = BondingMode::Backup;
+    let mut engine = EngineHandle::start(cfg).expect("start engine");
+    let api_addr = engine.api_addr();
+    let sender = connect_live_caller(&[engine.ingest_addr()], BondingMode::None, &test_client_opts())
+        .expect("sender");
+
+    let gop = [0usize, 3, 1, 2];
+    let stop_send = Arc::new(AtomicBool::new(false));
+    let media = {
+        let stop_send = Arc::clone(&stop_send);
+        thread::spawn(move || {
+            let mut i = 0;
+            while !stop_send.load(Ordering::Relaxed) {
+                let _ = sender.send_msg(&make_mpegts_video_datagram(i, &gop));
+                i += 1;
+                thread::sleep(Duration::from_millis(10));
+            }
+        })
+    };
+
+    let statuses = |s: &StatsSnapshot| {
+        let mut v: Vec<String> = s.egress_bonding.members.iter().map(|m| m.status.clone()).collect();
+        v.sort();
+        v
+    };
+    // Backup may briefly run both links while it qualifies the main one.
+    let connected = wait_until(Duration::from_secs(8), || {
+        let s = fetch_stats(api_addr);
+        statuses(&s) == ["idle", "running"] && s.egress_bonding.group_state == "connected"
+    });
+    let healthy = fetch_stats(api_addr);
+
+    drop(proxy);
+    let degraded = wait_until(Duration::from_secs(12), || {
+        fetch_stats(api_addr).egress_bonding.group_state == "degraded"
+    });
+    stop_send.store(true, Ordering::Relaxed);
+    media.join().unwrap();
+    engine.stop();
+    stop_recv.store(true, Ordering::Relaxed);
+    let _ = receiver.join();
+    assert!(
+        connected,
+        "healthy main + standby reported as {} {:?}",
+        healthy.egress_bonding.group_state,
+        statuses(&healthy)
+    );
+    assert!(degraded, "losing the standby link must still degrade the group");
+}
