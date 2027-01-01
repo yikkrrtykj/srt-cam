@@ -25,6 +25,7 @@ import {
   createDarkTooltipBase,
   createTimeAxis,
 } from "@/lib/chartUtils";
+import { delayAxisMax } from "@/lib/chartRefresh";
 import { wallRoutes } from "@/components/WallDualTelemetry";
 
 interface Props {
@@ -514,7 +515,7 @@ export function TelemetryChartsAndStats({ group, legIdx, technical, compare = fa
           nameTextStyle: { color: CHART_LABEL_COLOR, fontSize: 10 },
           min: 0,
           minInterval: 1,
-          ...(!leftHasPositive ? { max: 100 } : {}),
+          max: delayAxisMax(leftHasPositive),
           splitLine: { lineStyle: { color: CHART_SPLIT_COLOR } },
           axisLabel: { color: CHART_LABEL_COLOR, fontSize: 10 },
         },
