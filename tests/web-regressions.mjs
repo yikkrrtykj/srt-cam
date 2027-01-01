@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import * as echarts from "../web/node_modules/echarts/dist/echarts.esm.mjs";
-import { carryZoomWindow, delayAxisMax, readZoomWindow } from "../web/src/lib/chartRefresh.ts";
+import { carryZoomWindow, delayAxisMax, insideZoom, readZoomWindow } from "../web/src/lib/chartRefresh.ts";
 import { isHighRTT } from "../web/src/lib/broadcastTelemetry.ts";
 import { mergeSavedPower } from "../web/src/lib/eventSheetDraft.ts";
 
@@ -48,24 +48,29 @@ test("the delay axis leaves its 100 ms placeholder once positive values arrive",
 test("timeline zoom survives a redraw of the same range and resets for a new one", (t) => {
   const c = chart(t);
   let drawn = null;
-  const draw = (span) => {
+  const draw = (span, snapshot = false) => {
     const zoom = carryZoomWindow(readZoomWindow(c), drawn, span);
     drawn = span;
     c.setOption({
       animation: false,
       xAxis: { type: "time", min: span.from * 1000, max: span.to * 1000 }, yAxis: {},
-      dataZoom: [{ type: "inside", xAxisIndex: 0, ...zoom }, { type: "slider", ...zoom }],
+      dataZoom: snapshot ? insideZoom(zoom, false) : [...insideZoom(zoom, true), { type: "slider", ...zoom }],
       series: [{ type: "line", data: Array.from({ length: 31 }, (_, i) => [(span.from + i * 10) * 1000, i]) }],
     }, { notMerge: true });
   };
   const span = { groupId: "cam1", from: 10_000, to: 10_300 };
   draw(span);
   assert.equal(readZoomWindow(c), null, "an untouched chart shows the whole range");
+  assert.deepEqual(insideZoom(null, false), [], "an unzoomed snapshot needs no zoom component");
   c.dispatchAction({ type: "dataZoom", startValue: 10_100_000, endValue: 10_200_000 });
   assert.deepEqual(axisExtent(c, "xAxis"), [10_100_000, 10_200_000]);
 
   draw({ ...span });
   assert.deepEqual(axisExtent(c, "xAxis"), [10_100_000, 10_200_000]);
+  draw(span, true);
+  assert.deepEqual(axisExtent(c, "xAxis"), [10_100_000, 10_200_000], "a snapshot shows the zoomed window");
+  draw(span);
+  assert.deepEqual(axisExtent(c, "xAxis"), [10_100_000, 10_200_000], "leaving a snapshot keeps the window");
   draw({ ...span, from: 10_150, to: 10_450 });
   assert.deepEqual(axisExtent(c, "xAxis"), [10_150_000, 10_200_000], "a refreshed range keeps what is still visible");
   draw({ ...span, from: 9_000, to: 10_450 });

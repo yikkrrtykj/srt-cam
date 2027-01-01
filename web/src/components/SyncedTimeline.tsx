@@ -13,7 +13,7 @@ import {
   createDarkTooltipBase,
   createTimeAxis,
 } from "@/lib/chartUtils";
-import { carryZoomWindow, readZoomWindow, type TimelineSpan, type ZoomWindow } from "@/lib/chartRefresh";
+import { carryZoomWindow, insideZoom, readZoomWindow, type TimelineSpan, type ZoomWindow } from "@/lib/chartRefresh";
 
 echarts.use([DataZoomInsideComponent, DataZoomSliderComponent]);
 
@@ -290,7 +290,7 @@ function buildDirectionLayerOption(
     legend: { top: 2, left: 6, textStyle: { fontSize: 11, color: LEGEND_COLOR } },
     grid: BASE_GRID,
     xAxis: commonTimeAxis,
-    dataZoom: cleanView ? [] : [{ type: "inside", xAxisIndex: 0, ...zoom }],
+    dataZoom: insideZoom(zoom, !cleanView),
     yAxis: [
       { type: "value", name: "Mb/s", min: 0, minInterval: 1, splitLine: { lineStyle: { color: CHART_SPLIT_COLOR } }, axisLabel: { fontSize: 10.5, color: CHART_LABEL_COLOR }, nameTextStyle: { color: CHART_LABEL_COLOR } },
       { type: "value", name: "ms", position: "right", min: 0, minInterval: 1, max: (v: { max: number }) => Math.max(v.max, 10), splitLine: { show: false }, axisLabel: { fontSize: 10.5, color: CHART_LABEL_COLOR }, nameTextStyle: { color: CHART_LABEL_COLOR } },
@@ -516,7 +516,7 @@ export const SyncedTimeline = forwardRef<SyncedTimelineHandle, Props>(function S
         legend: { top: 2, left: 6, textStyle: { fontSize: 11, color: LEGEND_COLOR } },
         grid: BASE_GRID,
         xAxis: commonTimeAxis,
-        dataZoom: cleanView ? [] : [{ type: "inside", xAxisIndex: 0, ...zoom }],
+        dataZoom: insideZoom(zoom, !cleanView),
         yAxis: [
           {
             type: "value",
@@ -641,9 +641,9 @@ export const SyncedTimeline = forwardRef<SyncedTimelineHandle, Props>(function S
           splitLine: { lineStyle: { color: CHART_SPLIT_COLOR } },
         },
         dataZoom: cleanView
-          ? []
+          ? insideZoom(zoom, false)
           : [
-              { type: "inside", xAxisIndex: 0, ...zoom },
+              ...insideZoom(zoom, true),
               {
                 type: "slider",
                 ...zoom,

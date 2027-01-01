@@ -40,3 +40,12 @@ export function carryZoomWindow(zoom: ZoomWindow | null, prev: TimelineSpan | nu
   const endValue = Math.min(zoom.endValue, next.to * 1000);
   return endValue > startValue ? { startValue, endValue } : null;
 }
+
+/**
+ * Mouse zoom for one chart. A snapshot is not interactive, but it keeps the operator's window so the
+ * picture shows what they zoomed to and leaving the snapshot returns to it.
+ */
+export function insideZoom(zoom: ZoomWindow | null, interactive: boolean) {
+  if (!interactive && !zoom) return [];
+  return [{ type: "inside" as const, xAxisIndex: 0, disabled: !interactive, ...zoom }];
+}
